@@ -1,7 +1,7 @@
 # sticky-note
 
 Fast, safe sticky notes for macOS, Windows and Linux, written in Rust. Your notes are plain
-Markdown files, and nothing you write is ever lost.
+Markdown files, saved as you type and never overwritten by accident.
 
 ![A sticky note](docs/screenshot.png)
 
@@ -21,20 +21,26 @@ Measured on a KDE Plasma (Wayland) laptop with a 2048×1280 screen:
 | | |
 |---|---|
 | Note on screen after launch | 22–46 ms |
-| Key press to finished frame | 0.07–0.43 ms |
+| Handling a key press and drawing the new frame | 0.07–0.43 ms |
 | Memory | about 11 MB |
 | CPU while idle | 0 |
 
 ## Why it's safe
 
 - Saves 0.3 s after you stop typing, on a background thread.
-- Each save writes a temporary file, flushes it to disk and then swaps it in, so a crash or power
-  cut leaves the old note or the new one, never an empty or half-written file.
+- Each save writes its own temporary file, flushes it to disk and then swaps it in, so a crash
+  or power cut leaves the old note or the new one, never an empty or half-written file. Saves to
+  the same folder take turns, so two at once can't mix.
+- A save never replaces a note that was changed somewhere else since it was opened (another
+  window, a sync tool, an editor). Your version goes to a new file next to it,
+  `<name> (conflict <time>).md`, and the note says so.
 - If a save fails, the note turns red and says why, then keeps retrying.
 
   ![A note showing a failed save](docs/save-failed.png)
 
-- Closing the app saves first.
+- Closing the app saves first. If that save fails, the note stays open and says why; closing
+  again quits without saving.
+- Cut only removes text once it is on the clipboard.
 
 ## Where notes are stored
 

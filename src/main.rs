@@ -14,12 +14,12 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use storage::{SaveResult, Saver};
+use storage::{Expect, SaveResult, Saver};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 /// How long after the last change a note is saved.
@@ -56,6 +56,13 @@ struct NoteWindow {
     save_due: Option<Instant>,
     saved_revision: u64,
     save_error: Option<String>,
+    /// Something to tell about the note that isn't an error, and whether the next edit
+    /// clears it (a clipboard hiccup) or it stays (the note moved to a conflict copy).
+    notice: Option<(String, bool)>,
+    /// Closing was refused because the last save failed; closing again quits anyway.
+    quit_armed: bool,
+    /// How much taller than one line the bar is, to fit a message that wraps.
+    bar_extra: f64,
     label: Buffer,
     scale: f64,
     mouse: PhysicalPosition<f64>,
@@ -89,11 +96,12 @@ impl NoteWindow {
         (logical * self.scale).round()
     }
 
+    fn bar_height(&self) -> f64 {
+        self.px(BAR_HEIGHT) + self.bar_extra
+    }
+
     fn text_origin(&self) -> (f64, f64) {
-        (
-            self.px(PADDING),
-            self.px(BAR_HEIGHT) + self.px(PADDING / 2.0),
-        )
+        (self.px(PADDING), self.bar_height() + self.px(PADDING / 2.0))
     }
 
     fn resize_text_area(&mut self) {
@@ -107,7 +115,7 @@ impl NoteWindow {
     }
 
     fn in_bar(&self, p: PhysicalPosition<f64>) -> bool {
-        p.y < self.px(BAR_HEIGHT)
+        p.y < self.bar_height()
     }
 
     fn in_close(&self, p: PhysicalPosition<f64>) -> bool {
@@ -129,6 +137,9 @@ impl NoteWindow {
     }
 
     fn changed(&mut self) {
+        if self.notice.as_ref().is_some_and(|(_, clears)| *clears) {
+            self.notice = None;
+        }
         self.save_due = Some(Instant::now() + SAVE_DELAY);
         self.window.request_redraw();
     }
@@ -169,12 +180,12 @@ impl App {
     fn open_note(&mut self, event_loop: &ActiveEventLoop) {
         let dir = storage::notes_dir();
         let path = storage::pick_note(&dir);
-        let (text, load_error) = match storage::load_text(&path) {
-            Ok(text) => (text, None),
+        let (text, expect, load_error) = match storage::load(&path) {
+            Ok((text, expect)) => (text, expect, None),
             // Never open a note we couldn't read as empty: the next save would erase it.
             Err(err) => {
                 eprintln!("could not read {}: {err}", path.display());
-                (String::new(), Some(err.to_string()))
+                (String::new(), Expect::Missing, Some(err.to_string()))
             }
         };
         let path = if load_error.is_some() {
@@ -182,6 +193,7 @@ impl App {
         } else {
             path
         };
+        self.saver.track(path.clone(), expect);
 
         let attributes = Window::default_attributes()
             .with_title("Sticky note")
@@ -226,6 +238,9 @@ impl App {
             save_due: None,
             saved_revision: 0,
             save_error: load_error.map(|e| format!("Couldn't open the last note: {e}")),
+            notice: None,
+            quit_armed: false,
+            bar_extra: 0.0,
             label,
             scale,
             mouse: PhysicalPosition::new(0.0, 0.0),
@@ -255,10 +270,24 @@ impl App {
         self.saver.save(nw.path.clone(), text, nw.note.revision());
     }
 
+    /// Saves, then quits, unless the save failed: then the note stays open with the reason
+    /// shown, and only a second close quits without saving.
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
         self.save_now();
-        self.saver.flush();
-        event_loop.exit();
+        let flushed = self.saver.flush();
+        let Some(nw) = self.note.as_mut() else {
+            event_loop.exit();
+            return;
+        };
+        match flushed {
+            Err(err) if !nw.quit_armed => {
+                nw.quit_armed = true;
+                nw.save_error = Some(format!("Not saved: {err}"));
+                nw.save_due.get_or_insert(Instant::now() + RETRY_DELAY);
+                nw.window.request_redraw();
+            }
+            _ => event_loop.exit(),
+        }
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) {
@@ -329,15 +358,16 @@ impl App {
                     }
                 }
             }
-            Key::Character(c) if command => match c.to_lowercase().as_str() {
-                "a" => nw.note.select_all(),
-                "z" if shift => nw.note.redo(),
-                "z" => nw.note.undo(),
-                "y" if !mac => nw.note.redo(),
-                "c" => clipboard_out = nw.note.copy(),
-                "x" => clipboard_out = nw.note.cut(),
-                "v" => paste = true,
-                "q" => quit = true,
+            Key::Character(_) if command => match shortcut_letter(&event) {
+                Some('a') => nw.note.select_all(),
+                Some('z') if shift => nw.note.redo(),
+                Some('z') => nw.note.undo(),
+                Some('y') if !mac => nw.note.redo(),
+                Some('c') => clipboard_out = nw.note.copy().map(|t| (t, false)),
+                // Cut removes the text only once the clipboard has it.
+                Some('x') => clipboard_out = nw.note.copy().map(|t| (t, true)),
+                Some('v') => paste = true,
+                Some('q') => quit = true,
                 _ => moved = false,
             },
             _ => {
@@ -354,10 +384,19 @@ impl App {
             self.quit(event_loop);
             return;
         }
-        if let Some(text) = clipboard_out
-            && let Some(cb) = self.clipboard()
-        {
-            let _ = cb.set_text(text);
+        if let Some((text, cut)) = clipboard_out {
+            let copied = self.clipboard().is_some_and(|cb| cb.set_text(text).is_ok());
+            if let Some(nw) = self.note.as_mut() {
+                if !copied {
+                    nw.notice = Some((
+                        "Couldn't use the clipboard, so nothing was copied.".into(),
+                        true,
+                    ));
+                    nw.window.request_redraw();
+                } else if cut {
+                    nw.note.cut();
+                }
+            }
         }
         if paste {
             let pasted = self.clipboard().and_then(|cb| cb.get_text().ok());
@@ -450,13 +489,36 @@ impl App {
 
     fn draw(&mut self) {
         let Some(nw) = self.note.as_mut() else { return };
+        let message = match (&nw.save_error, &nw.notice) {
+            (Some(err), _) if nw.quit_armed => Some(format!(
+                "{err}. Your text is still here; close again to quit without saving."
+            )),
+            (Some(err), _) => Some(err.clone()),
+            (None, Some((notice, _))) => Some(notice.clone()),
+            (None, None) => None,
+        };
+        let failing = nw.save_error.is_some();
+        // A message that doesn't fit on one line makes the bar taller, never spills into the note.
+        let mut bar_extra = 0.0;
+        if let Some(text) = message.as_deref() {
+            let width = nw.window.inner_size().width as f64 - nw.px(PADDING + CLOSE_WIDTH);
+            nw.label.set_size(Some(width.max(1.0) as f32), None);
+            nw.label
+                .set_text(text, &note::attrs(), Shaping::Advanced, None);
+            nw.label.shape_until_scroll(&mut self.font_system, false);
+            let lines = nw.label.layout_runs().count().max(1);
+            bar_extra = ((lines - 1) as f64 * nw.label.metrics().line_height as f64).round();
+        }
+        if bar_extra != nw.bar_extra {
+            nw.bar_extra = bar_extra;
+            nw.resize_text_area();
+        }
         let NoteWindow {
             window,
             surface,
             note,
             label,
             scale,
-            save_error,
             input_at,
             ..
         } = nw;
@@ -478,8 +540,8 @@ impl App {
         };
         canvas.fill(NOTE_COLOR);
         let full = canvas.full();
-        let bar_h = px(BAR_HEIGHT) as i32;
-        let failing = save_error.is_some();
+        let line_bar_h = px(BAR_HEIGHT) as i32;
+        let bar_h = line_bar_h + bar_extra as i32;
         canvas.blend_rect(
             0,
             0,
@@ -497,11 +559,8 @@ impl App {
         };
 
         // A failed save is shown on the note itself, never only in a log.
-        if let Some(err) = save_error.as_deref() {
-            let width = size.width as f32 - px(PADDING + CLOSE_WIDTH) as f32;
-            label.set_size(Some(width.max(1.0)), Some(bar_h as f32));
-            label.set_text(err, &note::attrs(), Shaping::Advanced, None);
-            let top = (bar_h - label.metrics().line_height as i32) / 2;
+        if message.is_some() {
+            let top = (line_bar_h - label.metrics().line_height as i32) / 2;
             let left = px(PADDING) as i32;
             label.draw(fs, &mut self.swash, label_color, |x, y, w, h, c| {
                 canvas.blend_rect(left + x, top + y, w, h, c, full);
@@ -513,7 +572,7 @@ impl App {
             close.set_text("×", &note::attrs(), Shaping::Advanced, None);
             let cw = px(CLOSE_WIDTH) as i32;
             let left = size.width as i32 - cw / 2 - px(5.0) as i32;
-            let top = (bar_h - close.metrics().line_height as i32) / 2;
+            let top = (line_bar_h - close.metrics().line_height as i32) / 2;
             close.draw(fs, &mut self.swash, label_color, |x, y, w, h, c| {
                 canvas.blend_rect(left + x, top + y, w, h, c, full);
             });
@@ -673,9 +732,21 @@ impl ApplicationHandler<UserEvent> for App {
                 if result.path != nw.path {
                     return;
                 }
+                if let Some(copy) = result.conflict_copy {
+                    let name = copy.file_name().unwrap_or_default().to_string_lossy();
+                    nw.notice = Some((
+                        format!(
+                            "This note was changed somewhere else. Your version is saved as {name}."
+                        ),
+                        false,
+                    ));
+                    nw.path = copy;
+                    nw.window.request_redraw();
+                }
                 match result.result {
                     Ok(()) => {
                         nw.saved_revision = nw.saved_revision.max(result.revision);
+                        nw.quit_armed = false;
                         if nw.save_error.take().is_some() {
                             nw.window.request_redraw();
                         }
@@ -706,8 +777,36 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.save_now();
-        self.saver.flush();
+        // Quitting is already under way (logout, the system closing the app): nothing can
+        // stop it, so the result can't change anything.
+        let _ = self.saver.flush();
     }
+}
+
+/// The letter of a Ctrl/Cmd shortcut. On layouts without Latin letters (Russian, Greek,
+/// Arabic…) the key's position decides, so Ctrl+C still copies.
+fn shortcut_letter(event: &KeyEvent) -> Option<char> {
+    if let Key::Character(c) = &event.logical_key {
+        let mut chars = c.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && ch.is_ascii_alphabetic()
+        {
+            return Some(ch.to_ascii_lowercase());
+        }
+    }
+    let PhysicalKey::Code(code) = event.physical_key else {
+        return None;
+    };
+    Some(match code {
+        KeyCode::KeyA => 'a',
+        KeyCode::KeyC => 'c',
+        KeyCode::KeyQ => 'q',
+        KeyCode::KeyV => 'v',
+        KeyCode::KeyX => 'x',
+        KeyCode::KeyY => 'y',
+        KeyCode::KeyZ => 'z',
+        _ => return None,
+    })
 }
 
 fn main() {

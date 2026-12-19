@@ -187,12 +187,14 @@ impl Note {
         self.editor.set_cursor(end);
     }
 
+    /// The selected text; `None` when nothing is selected, so an empty selection never
+    /// replaces what is on the clipboard.
     pub fn copy(&self) -> Option<String> {
-        self.editor.copy_selection()
+        self.editor.copy_selection().filter(|t| !t.is_empty())
     }
 
     pub fn cut(&mut self) -> Option<String> {
-        let text = self.editor.copy_selection()?;
+        let text = self.copy()?;
         self.record(EditKind::Other, |editor| {
             editor.delete_selection();
         });
@@ -288,6 +290,19 @@ pub(crate) mod tests {
         assert_eq!(n.text(), "");
         n.undo();
         assert_eq!(n.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn an_empty_selection_copies_and_cuts_nothing() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "abc");
+        n.move_cursor(fs, Motion::Left, true);
+        n.move_cursor(fs, Motion::Right, true);
+        let before = n.revision();
+        assert_eq!(n.copy(), None);
+        assert_eq!(n.cut(), None);
+        assert_eq!(n.revision(), before);
+        assert_eq!(n.text(), "abc");
     }
 
     #[test]
