@@ -2,6 +2,7 @@
 
 //! A sticky note that never loses what you write.
 
+mod cli;
 mod fonts;
 mod format;
 mod note;
@@ -257,8 +258,10 @@ impl App {
             .with_min_inner_size(LogicalSize::new(240.0, 140.0));
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let attributes = {
+            // The Wayland app id and the X11 window class (both set here) match the .desktop
+            // file, so the desktop shows the app's name and icon for the window.
             use winit::platform::wayland::WindowAttributesExtWayland;
-            attributes.with_name("sticky-note", "sticky-note")
+            attributes.with_name(cli::APP_ID, "sticky-note")
         };
         #[cfg(target_os = "macos")]
         let attributes = {
@@ -954,6 +957,9 @@ fn shortcut_letter(event: &KeyEvent) -> Option<char> {
 fn main() {
     let started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = cli::run(&args) {
+        std::process::exit(code);
+    }
     if args.first().is_some_and(|a| a == "widget") {
         std::process::exit(widget::run(&args[1..]));
     }

@@ -1,0 +1,34 @@
+# Builds the Arch Linux package from this checkout. Each release already has a ready-made one
+# (sticky-note-x86_64.pkg.tar.zst); this is for building it yourself, or on Arch Linux ARM:
+#   git clone https://github.com/issamarida/sticky-note && cd sticky-note/packaging/arch
+#   makepkg -si
+pkgname=sticky-note
+pkgver=0.1.0 # CI checks this matches Cargo.toml
+pkgrel=1
+pkgdesc='Fast, safe sticky notes that never lose text, with a KDE Plasma widget'
+arch=('x86_64' 'aarch64')
+url='https://github.com/issamarida/sticky-note'
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcursor' 'libxi' 'wayland')
+makedepends=('cargo')
+# The binary is stripped by Cargo's release profile, so there's no debug package to make.
+options=('!debug')
+
+_repo() {
+    cd "$startdir/../.."
+}
+
+build() {
+    _repo
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo build --release --locked
+}
+
+check() {
+    "$srcdir/target/release/sticky-note" --self-test
+}
+
+package() {
+    _repo
+    sh packaging/linux/stage.sh "$srcdir/target/release/sticky-note" "$pkgdir/usr"
+}

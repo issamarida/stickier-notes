@@ -1,0 +1,139 @@
+#!/bin/sh
+# Installs one Linux download on a clean system and checks that it works:
+#   smoke-test.sh <deb|rpm|arch|tarball|appimage> <file> <expected version>
+# Runs as root in a fresh distro container (deb/rpm/arch) or on the CI machine (tarball,
+# appimage). Checks the version, the headless self-test, the desktop files, that a note
+# window opens on X11 (Xvfb) and on Wayland (headless Weston) with only the declared
+# dependencies, and that removing the package removes the program.
+set -eu
+kind=$1
+file=$(realpath "$2")
+version=$3
+id=io.github.issamarida.stickynote
+
+say() { printf '\n== %s\n' "$*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+if [ "$(id -u)" = 0 ]; then sudo=; else sudo=sudo; fi
+tools() { fail "no package manager for the test tools"; }
+if command -v apt-get >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    $sudo apt-get update -q >/dev/null
+    tools() { $sudo apt-get install -yq --no-install-recommends "$@" >/dev/null; }
+    test_tools="xvfb weston desktop-file-utils appstream"
+elif command -v dnf >/dev/null; then
+    tools() { $sudo dnf install -yq "$@" >/dev/null; }
+    test_tools="xorg-x11-server-Xvfb weston desktop-file-utils appstream"
+elif command -v pacman >/dev/null; then
+    $sudo pacman -Syu --noconfirm --needed >/dev/null
+    tools() { $sudo pacman -S --noconfirm --needed "$@" >/dev/null; }
+    test_tools="xorg-server-xvfb weston desktop-file-utils appstream"
+fi
+
+say "install $kind"
+case $kind in
+deb) $sudo apt-get install -yq "$file" ;;
+rpm) $sudo dnf install -yq "$file" ;;
+arch) $sudo pacman -U --noconfirm "$file" ;;
+tarball)
+    prefix=$HOME/.local
+    mkdir -p "$prefix"
+    tar -xzf "$file" -C "$prefix" --strip-components=1
+    export PATH="$prefix/bin:$PATH"
+    ;;
+appimage)
+    mkdir -p "$HOME/bin"
+    cp "$file" "$HOME/bin/sticky-note"
+    chmod +x "$HOME/bin/sticky-note"
+    # CI machines have no FUSE; the AppImage runs from a temporary copy instead.
+    export APPIMAGE_EXTRACT_AND_RUN=1 PATH="$HOME/bin:$PATH"
+    ;;
+*) fail "unknown kind $kind" ;;
+esac
+say "version and self-test, before any test tools are installed"
+out=$(sticky-note --version)
+echo "$out"
+[ "$out" = "sticky-note $version" ] || fail "expected sticky-note $version"
+sticky-note --self-test
+
+# The program loads these libraries when it opens a window. The package must have brought
+# them, before Xvfb and Weston (installed next) bring their own.
+case $kind in
+deb | rpm | arch)
+    say "libraries the window needs came with the package"
+    for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libX11.so.6 libX11-xcb.so.1 \
+        libXcursor.so.1 libXi.so.6 libwayland-client.so.0; do
+        ldconfig -p | grep -q "^[[:space:]]*$lib " || fail "$lib isn't installed"
+        echo "ok  $lib"
+    done
+    ;;
+esac
+
+say "install test tools"
+tools $test_tools
+
+case $kind in
+deb | rpm | arch) share=/usr/share ;;
+tarball) share=$prefix/share ;;
+*) share= ;;
+esac
+if [ -n "$share" ]; then
+    say "desktop integration in $share"
+    for f in "applications/$id.desktop" "metainfo/$id.metainfo.xml" \
+        "icons/hicolor/256x256/apps/$id.png" "icons/hicolor/scalable/apps/$id.svg" \
+        "plasma/plasmoids/$id/metadata.json" "plasma/plasmoids/$id/contents/ui/main.qml" \
+        "plasma/plasmoids/$id/contents/fonts/Inter-Regular.ttf"; do
+        [ -f "$share/$f" ] || fail "missing $share/$f"
+    done
+    desktop-file-validate "$share/applications/$id.desktop"
+    appstreamcli validate --no-net "$share/metainfo/$id.metainfo.xml"
+fi
+
+say "autostart"
+export XDG_CONFIG_HOME="$HOME/smoke-config"
+sticky-note autostart on
+desktop-file-validate "$XDG_CONFIG_HOME/autostart/$id.desktop"
+[ "$(sticky-note autostart status)" = on ] || fail "autostart status isn't on"
+sticky-note autostart off
+[ "$(sticky-note autostart status)" = off ] || fail "autostart status isn't off"
+
+export STICKY_NOTE_DATA_DIR="$HOME/smoke-notes"
+
+say "opens a note window on X11 (Xvfb)"
+Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
+xvfb=$!
+for _ in $(seq 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
+DISPLAY=:99 WAYLAND_DISPLAY= sticky-note --measure-startup 2>&1 | tee "$HOME/x11.txt"
+grep -q "first frame on screen" "$HOME/x11.txt" || fail "no window on X11"
+kill "$xvfb"
+
+say "opens a note window on Wayland (headless Weston)"
+export XDG_RUNTIME_DIR="$HOME/smoke-runtime"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+# Older Weston names the backend by its file, newer by name.
+for backend in headless headless-backend.so; do
+    weston --backend=$backend --socket=smoke-wayland --idle-time=0 >"$HOME/weston.log" 2>&1 &
+    weston=$!
+    for _ in $(seq 50); do
+        [ -e "$XDG_RUNTIME_DIR/smoke-wayland" ] && break
+        kill -0 "$weston" 2>/dev/null || break
+        sleep 0.1
+    done
+    [ -e "$XDG_RUNTIME_DIR/smoke-wayland" ] && break
+done
+[ -e "$XDG_RUNTIME_DIR/smoke-wayland" ] || { cat "$HOME/weston.log"; fail "weston didn't start"; }
+DISPLAY= WAYLAND_DISPLAY=smoke-wayland sticky-note --measure-startup 2>&1 | tee "$HOME/wayland.txt"
+grep -q "first frame on screen" "$HOME/wayland.txt" || fail "no window on Wayland"
+kill "$weston"
+
+say "uninstall"
+case $kind in
+deb) $sudo apt-get remove -yq sticky-note >/dev/null ;;
+rpm) $sudo dnf remove -yq sticky-note >/dev/null ;;
+arch) $sudo pacman -R --noconfirm sticky-note >/dev/null ;;
+*) exit 0 ;;
+esac
+[ ! -e /usr/bin/sticky-note ] || fail "/usr/bin/sticky-note is still there"
+[ ! -e "/usr/share/plasma/plasmoids/$id" ] || fail "the widget is still there"
+echo "all checks passed"

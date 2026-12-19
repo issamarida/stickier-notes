@@ -8,6 +8,75 @@ Markdown files, saved as you type and never overwritten by accident.
 Status: early. One note window for now. The plan is in the
 [issues](https://github.com/issamarida/sticky-note/issues).
 
+## Install
+
+Every [release](https://github.com/issamarida/sticky-note/releases) has a download for each
+system. Before a release goes out, CI installs each download on clean Debian, Ubuntu, Fedora,
+Arch, Windows and macOS machines and checks that it opens a note.
+
+**Debian, Ubuntu, Mint**
+
+```sh
+curl -fLO https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note_amd64.deb && sudo apt install ./sticky-note_amd64.deb
+```
+
+**Fedora**
+
+```sh
+sudo dnf install https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note.x86_64.rpm
+```
+
+**Arch Linux**
+
+```sh
+curl -fLO https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-x86_64.pkg.tar.zst && sudo pacman -U sticky-note-x86_64.pkg.tar.zst
+```
+
+To build the package yourself instead, run `makepkg -si` in `packaging/arch` of a clone.
+
+**Any Linux**, without root: unpack into `~/.local` (menu entry and KDE widget included), or use
+the AppImage.
+
+```sh
+curl -fL https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-linux-x86_64.tar.gz | tar -xz -C ~/.local --strip-components=1
+```
+
+On 64-bit ARM, use `arm64` instead of `amd64` and `aarch64` instead of `x86_64` in the lines
+above (no Arch package; build it with the PKGBUILD).
+
+**Windows 10 and 11** (PowerShell)
+
+```powershell
+irm https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-setup.exe -OutFile $env:TEMP\sticky-note-setup.exe; & $env:TEMP\sticky-note-setup.exe
+```
+
+It installs for your user, with no administrator prompt. A portable
+`sticky-note-windows-x64.zip` is on the release page too. The installer isn't code-signed, so
+if you download it in a browser, SmartScreen says "Windows protected your PC": click **More
+info**, then **Run anyway**. The line above doesn't trigger that.
+
+**macOS 10.13 or later**, Apple silicon and Intel (Terminal)
+
+```sh
+curl -fLo /tmp/sticky-note.dmg https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-macos.dmg && hdiutil attach -nobrowse -quiet /tmp/sticky-note.dmg && cp -R "/Volumes/Sticky Note/Sticky Note.app" /Applications/ && hdiutil detach -quiet "/Volumes/Sticky Note"
+```
+
+The app is signed ad hoc but not notarized by Apple. Installed with the line above it opens
+normally. If you downloaded the `.dmg` in a browser, macOS blocks the first open: on macOS 15
+or later, open **System Settings → Privacy & Security** and click **Open Anyway**; on older
+versions, right-click the app and choose **Open**. Or run
+`xattr -dr com.apple.quarantine "/Applications/Sticky Note.app"`.
+
+**Start at login:** `sticky-note autostart on` (and `off`). On Windows the installer offers it;
+on macOS run `"/Applications/Sticky Note.app/Contents/MacOS/sticky-note" autostart on`.
+
+**Check a download:** each release has `SHA256SUMS`; run `sha256sum -c SHA256SUMS --ignore-missing`
+in the download folder.
+
+**Uninstall** with your package manager (`sudo apt remove sticky-note`, `sudo dnf remove
+sticky-note`, `sudo pacman -R sticky-note`), **Settings → Apps** on Windows, or by moving the app
+to the Trash on macOS. Your notes stay in the notes folder below.
+
 ## Why it's fast
 
 - **Native code.** No browser engine inside, unlike Electron or Tauri apps.
@@ -75,11 +144,13 @@ On KDE Plasma the note also comes as a real desktop widget, like the built-in St
 
 ![The sticky-note widget](docs/widget.png)
 
-```sh
-./widget/install.sh
-```
+The Linux packages and the `~/.local` tarball above include it. Right-click the desktop, choose
+**Add Widgets** and search for "Sticky Note (never loses text)".
 
-The script needs no sudo. It builds the program into `~/.local/bin/sticky-note` and installs the widget for your user. Then right-click the desktop, choose **Add Widgets** and search for "Sticky Note (never loses text)". Run the script again after pulling to update.
+From a clone, `./widget/install.sh` builds the program into `~/.local/bin/sticky-note` and
+installs the widget for your user, no sudo needed. Run it again after pulling to update. The
+widget is also on each release page as `sticky-note-plasma-widget.plasmoid`, for **Add Widgets →
+Get New → Install Widget From Local File**; it needs the program installed too.
 
 The widget uses the program for every read and save, so it gets the same crash-safe saving as the app, 0.3 s after you stop typing. Each widget keeps its note in `notes/widgets/`. **Removing the widget doesn't delete its note**: the file stays there. If a save fails, a red bar says why and it retries every 2 s. Edits made to the file elsewhere show up when you click back into the widget, and a save never replaces them: if the file changed while you were typing, your text goes to a conflict copy and the widget says so. Opening a note never rewrites it; only your edits do.
 
@@ -99,7 +170,9 @@ cargo build --release
 ```
 
 `--measure-startup` opens the note, prints the time to the first frame (and memory on Linux),
-then quits. `STICKY_NOTE_TIMING=1` also prints the time from each key press to the screen.
+then quits. `--self-test` checks the bundled font, saving and formatting without opening a
+window; `--help` lists every option. The release downloads are built by
+`.github/workflows/release.yml` from the scripts in `packaging/`. `STICKY_NOTE_TIMING=1` also prints the time from each key press to the screen.
 `STICKY_NOTE_DATA_DIR` points the app at another notes folder.
 
 ## Licence

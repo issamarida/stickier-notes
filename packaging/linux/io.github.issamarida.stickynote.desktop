@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sticky Note
+GenericName=Sticky Notes
+Comment=Fast sticky notes that never lose text
+Exec=sticky-note
+Icon=io.github.issamarida.stickynote
+Terminal=false
+Categories=Utility;
+Keywords=note;notes;sticky;memo;post-it;
+StartupWMClass=io.github.issamarida.stickynote

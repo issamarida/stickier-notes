@@ -1,0 +1,33 @@
+#!/bin/sh
+# Lays out everything a Linux install needs under a prefix:
+#   stage.sh <sticky-note binary> <prefix>
+# The packages use /usr as the prefix (through a staging folder); the tarball's layout fits
+# ~/.local. The PKGBUILD runs this too, so every Linux build installs the same files.
+set -eu
+bin=$1
+prefix=$2
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+id=io.github.issamarida.stickynote
+
+install -Dm755 "$bin" "$prefix/bin/sticky-note"
+install -Dm644 "$repo/packaging/linux/$id.desktop" "$prefix/share/applications/$id.desktop"
+install -Dm644 "$repo/packaging/linux/$id.metainfo.xml" "$prefix/share/metainfo/$id.metainfo.xml"
+for size in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "$repo/packaging/icons/png/$size.png" \
+        "$prefix/share/icons/hicolor/${size}x${size}/apps/$id.png"
+done
+install -Dm644 "$repo/packaging/icons/sticky-note.svg" "$prefix/share/icons/hicolor/scalable/apps/$id.svg"
+
+# The KDE Plasma widget, with the fonts it shows notes in (as widget/install.sh does).
+widget="$prefix/share/plasma/plasmoids/$id"
+mkdir -p "$widget"
+cp -R "$repo/widget/package/." "$widget/"
+install -Dm644 -t "$widget/contents/fonts" \
+    "$repo/assets/fonts/Inter-Regular.ttf" "$repo/assets/fonts/Inter-Bold.ttf" \
+    "$repo/assets/fonts/Inter-LICENSE.txt"
+find "$widget" -type d -exec chmod 755 {} +
+find "$widget" -type f -exec chmod 644 {} +
+
+install -Dm644 -t "$prefix/share/doc/sticky-note" "$repo/README.md" "$repo/LICENSE" \
+    "$repo/assets/fonts/Inter-LICENSE.txt"
+install -Dm644 "$repo/LICENSE" "$prefix/share/licenses/sticky-note/LICENSE"
