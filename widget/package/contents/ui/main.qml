@@ -543,7 +543,10 @@ PlasmoidItem {
                 // Set while a key is handled, so a change without one (a paste from the menu or
                 // the middle button) can be cleaned up like Ctrl+V.
                 property bool keyChange: false
+                property int keyTextLength: 0
                 property int lastLength: 0
+                // A paste landed while a word was being composed; it is checked once committed.
+                property bool pastedWhileComposing: false
 
                 // Keeps only what a note can store, so the box looks the same before and after
                 // the note is reopened, and its positions match the saved text.
@@ -574,9 +577,11 @@ PlasmoidItem {
                     // A key adds only the characters just before the cursor; anything else (a
                     // paste, an input method's commit) is checked whole. While a word is being
                     // composed, the box is checked once it is committed.
+                    if (inputMethodComposing && !keyChange && grew !== 0)
+                        pastedWhileComposing = true
                     if (!inputMethodComposing) {
                         if (keyChange)
-                            dropObjects(Math.max(0, cursorPosition - Math.max(1, grew)), cursorPosition)
+                            dropObjects(Math.max(0, cursorPosition - Math.max(1, keyTextLength)), cursorPosition)
                         else if (root.loaded)
                             dropObjects(0, length)
                     }
@@ -607,12 +612,17 @@ PlasmoidItem {
                 // A paste made while a word was being composed is checked and cleaned up once
                 // the word is committed or cancelled.
                 onInputMethodComposingChanged: {
-                    if (inputMethodComposing || !root.loaded)
+                    if (inputMethodComposing || !pastedWhileComposing || !root.loaded)
                         return
+                    pastedWhileComposing = false
                     dropObjects(0, length)
                     Qt.callLater(cleanUp)
                 }
                 Component.onDestruction: {
+                    // Closing: a word being composed no longer matters, so the box can be
+                    // cleaned before its last save.
+                    if (root.loaded)
+                        dropObjects(0, length)
                     sync(true)
                     if (root.flushBox === flush)
                         root.flushBox = null
@@ -656,6 +666,7 @@ PlasmoidItem {
 
                 Keys.onPressed: event => {
                     keyChange = true
+                    keyTextLength = event.text.length
                     Qt.callLater(() => area.keyChange = false)
                     note.openTool = ""
                     const ctrl = (event.modifiers & Qt.ControlModifier) && !(event.modifiers & Qt.AltModifier)
@@ -712,9 +723,9 @@ PlasmoidItem {
                     }
                     function endTyping() {
                         pause.stop()
-                        // Never a snapshot of a box in the middle of composing a word: a paste
-                        // made then can still hold characters Qt can't write out.
-                        if (area.inputMethodComposing) {
+                        // Never a snapshot of a box in the middle of composing a word while a
+                        // paste made then still holds characters Qt can't write out.
+                        if (area.inputMethodComposing && area.pastedWhileComposing) {
                             pause.restart()
                             return
                         }
@@ -751,7 +762,13 @@ PlasmoidItem {
                         area.sync()
                         note.refreshShown()
                     }
+                    // Ends a word being composed, so undo and redo start from the text as typed.
+                    function commitWord() {
+                        if (area.inputMethodComposing)
+                            Qt.inputMethod.commit()
+                    }
                     function undo() {
+                        commitWord()
                         endTyping()
                         if (!undoStack.length)
                             return
@@ -759,6 +776,7 @@ PlasmoidItem {
                         restore(undoStack.pop())
                     }
                     function redo() {
+                        commitWord()
                         endTyping()
                         if (!redoStack.length)
                             return
