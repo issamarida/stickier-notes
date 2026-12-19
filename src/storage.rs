@@ -351,10 +351,15 @@ fn run(rx: Receiver<Job>, on_saved: impl Fn(SaveResult)) {
                 }
                 Err(err) => Err(err.to_string()),
             };
+            let saved_to = redirect.get(&path).cloned().unwrap_or_else(|| path.clone());
             match &result {
-                Ok(()) => failing.remove(&path),
-                Err(err) => failing.insert(path.clone(), err.clone()),
-            };
+                // Clears the failure of every name that now saves to the same file, including
+                // the original name of a note that moved to a conflict copy.
+                Ok(()) => failing.retain(|p, _| redirect.get(p).unwrap_or(p) != &saved_to),
+                Err(err) => {
+                    failing.insert(path.clone(), err.clone());
+                }
+            }
             on_saved(SaveResult {
                 path,
                 revision,
@@ -520,6 +525,32 @@ mod tests {
         fs::remove_dir(&blocked).unwrap();
         saver.save(blocked.clone(), "x".into(), 2);
         assert_eq!(saver.flush(), Ok(()));
+    }
+
+    #[test]
+    fn a_failure_before_a_conflict_copy_is_cleared_by_saves_to_the_copy() {
+        let dir = temp_dir("redirect-failure");
+        let path = dir.join("a.md");
+        fs::write(&path, "opened").unwrap();
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let seen = results.clone();
+        let saver = Saver::spawn(move |r| seen.lock().unwrap().push(r));
+        saver.track(path.clone(), Expect::Content(Fingerprint::of(b"opened")));
+        fs::write(&path, "changed elsewhere").unwrap();
+        saver.save(path.clone(), "mine".into(), 1);
+        assert_eq!(saver.flush(), Ok(()));
+        let copy = results.lock().unwrap()[0].conflict_copy.clone().unwrap();
+
+        // The copy can't be written for a moment: the failure is reported...
+        fs::remove_file(&copy).unwrap();
+        fs::create_dir(&copy).unwrap();
+        saver.save(path.clone(), "mine 2".into(), 2);
+        assert!(saver.flush().is_err());
+        // ...and cleared once the app, now on the copy, saves it successfully.
+        fs::remove_dir(&copy).unwrap();
+        saver.save(copy.clone(), "mine 3".into(), 3);
+        assert_eq!(saver.flush(), Ok(()));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "mine 3");
     }
 
     #[test]

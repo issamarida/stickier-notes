@@ -26,6 +26,8 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 /// How long to wait before trying again after a failed save.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How long the "not saved" warning shows before a second close may quit without saving.
+const QUIT_CONFIRM_DELAY: Duration = Duration::from_secs(1);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 const FONT_SIZE: f32 = 16.0;
@@ -59,8 +61,9 @@ struct NoteWindow {
     /// Something to tell about the note that isn't an error, and whether the next edit
     /// clears it (a clipboard hiccup) or it stays (the note moved to a conflict copy).
     notice: Option<(String, bool)>,
-    /// Closing was refused because the last save failed; closing again quits anyway.
-    quit_armed: bool,
+    /// When closing was refused because the last save failed. Closing again quits anyway,
+    /// but only once the message has been on screen for `QUIT_CONFIRM_DELAY`.
+    quit_armed: Option<Instant>,
     /// How much taller than one line the bar is, to fit a message that wraps.
     bar_extra: f64,
     label: Buffer,
@@ -120,7 +123,8 @@ impl NoteWindow {
 
     fn in_close(&self, p: PhysicalPosition<f64>) -> bool {
         !cfg!(target_os = "macos")
-            && self.in_bar(p)
+            // The × sits in the bar's first line, even when a long message makes the bar taller.
+            && p.y < self.px(BAR_HEIGHT)
             && p.x >= self.window.inner_size().width as f64 - self.px(CLOSE_WIDTH)
     }
 
@@ -239,7 +243,7 @@ impl App {
             saved_revision: 0,
             save_error: load_error.map(|e| format!("Couldn't open the last note: {e}")),
             notice: None,
-            quit_armed: false,
+            quit_armed: None,
             bar_extra: 0.0,
             label,
             scale,
@@ -280,8 +284,13 @@ impl App {
             return;
         };
         match flushed {
-            Err(err) if !nw.quit_armed => {
-                nw.quit_armed = true;
+            // A double-click on × or a held Ctrl+Q must not skip past the warning.
+            Err(_)
+                if nw
+                    .quit_armed
+                    .is_some_and(|at| at.elapsed() < QUIT_CONFIRM_DELAY) => {}
+            Err(err) if nw.quit_armed.is_none() => {
+                nw.quit_armed = Some(Instant::now());
                 nw.save_error = Some(format!("Not saved: {err}"));
                 nw.save_due.get_or_insert(Instant::now() + RETRY_DELAY);
                 nw.window.request_redraw();
@@ -291,7 +300,8 @@ impl App {
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) {
-        if event.state != ElementState::Pressed {
+        // Held keys repeat; a held Ctrl+Q must not count as closing twice.
+        if event.state != ElementState::Pressed || event.repeat {
             return;
         }
         let mods = self.modifiers;
@@ -490,7 +500,7 @@ impl App {
     fn draw(&mut self) {
         let Some(nw) = self.note.as_mut() else { return };
         let message = match (&nw.save_error, &nw.notice) {
-            (Some(err), _) if nw.quit_armed => Some(format!(
+            (Some(err), _) if nw.quit_armed.is_some() => Some(format!(
                 "{err}. Your text is still here; close again to quit without saving."
             )),
             (Some(err), _) => Some(err.clone()),
@@ -746,7 +756,7 @@ impl ApplicationHandler<UserEvent> for App {
                 match result.result {
                     Ok(()) => {
                         nw.saved_revision = nw.saved_revision.max(result.revision);
-                        nw.quit_armed = false;
+                        nw.quit_armed = None;
                         if nw.save_error.take().is_some() {
                             nw.window.request_redraw();
                         }
