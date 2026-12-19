@@ -1,7 +1,7 @@
 //! `sticky-note widget …`: the storage side of the KDE Plasma widget.
 //!
 //! A Plasma widget written in QML can't write files itself, so it runs this program for every
-//! read and save. That keeps one crash-safe save path (`storage::write_atomic`) for the app and
+//! read and save. That keeps one crash-safe save path (`storage::write_checked`) for the app and
 //! the widget. Text crosses the command line percent-encoded (`encodeURIComponent` on the QML
 //! side), so quotes, newlines and any language survive the shell. One argument is capped at
 //! 128 KiB on Linux, so a long note arrives in numbered parts that are joined before the note is
@@ -15,9 +15,11 @@
 //! - `widget new`: makes an empty note for a new widget and prints its path.
 //! - `widget read <path>`: prints `<fingerprint> <text, percent-encoded>`. A missing file is an
 //!   error, never an empty note, so a moved or unmounted note can't blank the widget.
-//! - `widget write <path> <fingerprint|any> <part> <parts> <encoded>`: saves part `part` of
-//!   `parts` (counted from 0). After the last part it prints `saved <fingerprint>`, or
-//!   `conflict <fingerprint> <path of the copy>` when the file had changed elsewhere.
+//! - `widget write <path> <fingerprint|any> <save-id> <part> <parts> <encoded>`: saves part
+//!   `part` of `parts` (counted from 0). Parts of one save are gathered in a staging file named
+//!   after its save id, so two saves never share one. After the last part it prints
+//!   `saved <fingerprint>`, or `conflict <fingerprint> <path of the copy>` when the file had
+//!   changed elsewhere.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -31,10 +33,14 @@ pub fn run(args: &[String]) -> i32 {
     let result = match args.as_slice() {
         ["new"] => new_note(&storage::notes_dir()).map(|path| println!("{}", path.display())),
         ["read", path] => read(Path::new(path)).map(|out| print!("{out}")),
-        ["write", path, expect, part, parts, encoded] => {
+        ["write", path, expect, save_id, part, parts, encoded] => {
             match (parse_expect(expect), part.parse(), parts.parse()) {
                 (Some(expect), Ok(part), Ok(parts)) => {
-                    write_part(Path::new(path), expect, part, parts, encoded).map(|done| {
+                    let save = Save {
+                        expect,
+                        id: save_id,
+                    };
+                    write_part(Path::new(path), &save, part, parts, encoded).map(|done| {
                         if let Some(out) = done {
                             println!("{out}");
                         }
@@ -45,7 +51,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         _ => Err(invalid(
             "usage: sticky-note widget new | read <path> | \
-             write <path> <fingerprint|any> <part> <parts> <text>",
+             write <path> <fingerprint|any> <save-id> <part> <parts> <text>",
         )),
     };
     match result {
@@ -105,10 +111,16 @@ fn parse_expect(text: &str) -> Option<Expect> {
     }))
 }
 
+/// One save from the widget: what it expects the file to hold, and an id unique to this save.
+struct Save<'a> {
+    expect: Expect,
+    id: &'a str,
+}
+
 /// Takes one part; after the last one, saves and returns what to print.
 fn write_part(
     path: &Path,
-    expect: Expect,
+    save_info: &Save,
     part: usize,
     parts: usize,
     encoded: &str,
@@ -117,25 +129,43 @@ fn write_part(
     if parts == 0 || part >= parts {
         return Err(invalid("part is out of range"));
     }
+    let id_ok = !save_info.id.is_empty()
+        && save_info
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !id_ok {
+        return Err(invalid(
+            "the save id may only hold letters, digits, - and _",
+        ));
+    }
     let bytes = decode(encoded)?;
     if parts == 1 {
-        return save(path, bytes, expect).map(Some);
+        return save(path, bytes, save_info.expect).map(Some);
     }
 
-    let staging = staging_path(path);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(part > 0)
-        .truncate(part == 0)
-        .open(&staging)?;
+    let staging = staging_path(path, save_info.id);
+    // The first part starts the staging file; later parts only add to it, so a part that
+    // arrives without the ones before it fails instead of saving half a note.
+    let mut file = if part == 0 {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&staging)?
+    } else {
+        OpenOptions::new()
+            .append(true)
+            .open(&staging)
+            .map_err(|_| invalid("earlier parts of this save are missing"))?
+    };
     file.write_all(&bytes)?;
     drop(file);
     if part + 1 < parts {
         return Ok(None);
     }
     let all = fs::read(&staging)?;
-    let result = save(path, all, expect);
+    let result = save(path, all, save_info.expect);
     let _ = fs::remove_file(&staging);
     result.map(Some)
 }
@@ -152,9 +182,9 @@ fn save(path: &Path, bytes: Vec<u8>, expect: Expect) -> io::Result<String> {
     )
 }
 
-fn staging_path(path: &Path) -> PathBuf {
+fn staging_path(path: &Path, save_id: &str) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    path.with_file_name(format!(".{name}.parts"))
+    path.with_file_name(format!(".{name}.{save_id}.parts"))
 }
 
 /// Only Markdown notes: a mistyped path can't overwrite some other file.
@@ -257,7 +287,7 @@ mod tests {
         fs::write(&path, "").unwrap();
         let (expect, text) = split_read(&read(&path).unwrap());
         assert!(text.is_empty());
-        let out = write_part(&path, expect, 0, 1, &encode(SAMPLE))
+        let out = write_part(&path, &Save { expect, id: "t1" }, 0, 1, &encode(SAMPLE))
             .unwrap()
             .unwrap();
         assert!(out.starts_with("saved "), "{out}");
@@ -290,11 +320,18 @@ mod tests {
         // Split mid-character: parts carry bytes and are joined before the UTF-8 check.
         let encoded = encode("héllo wörld");
         let (a, b) = encoded.split_at(encoded.find("%B6").unwrap());
-        assert_eq!(write_part(&path, expect, 0, 2, a).unwrap(), None);
+        assert_eq!(
+            write_part(&path, &Save { expect, id: "t2" }, 0, 2, a).unwrap(),
+            None
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
-        assert!(write_part(&path, expect, 1, 2, b).unwrap().is_some());
+        assert!(
+            write_part(&path, &Save { expect, id: "t2" }, 1, 2, b)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), "héllo wörld");
-        assert!(!staging_path(&path).exists());
+        assert!(!staging_path(&path, "t2").exists());
     }
 
     #[test]
@@ -304,9 +341,15 @@ mod tests {
         fs::write(&path, "seen by the widget").unwrap();
         let (expect, _) = split_read(&read(&path).unwrap());
         fs::write(&path, "edited in another app").unwrap();
-        let out = write_part(&path, expect, 0, 1, "typed%20in%20widget")
-            .unwrap()
-            .unwrap();
+        let out = write_part(
+            &path,
+            &Save { expect, id: "t1" },
+            0,
+            1,
+            "typed%20in%20widget",
+        )
+        .unwrap()
+        .unwrap();
         let rest = out.strip_prefix("conflict ").expect(&out);
         let (_, copy) = rest.split_once(' ').unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "edited in another app");
@@ -318,7 +361,7 @@ mod tests {
         let dir = temp_dir("garbled");
         let path = dir.join("n.md");
         fs::write(&path, "keep me").unwrap();
-        assert!(write_part(&path, Expect::Anything, 0, 1, "%FF%FE").is_err());
+        assert!(write_part(&path, &any(), 0, 1, "%FF%FE").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "keep me");
     }
 
@@ -327,9 +370,61 @@ mod tests {
         let dir = temp_dir("paths");
         let other = dir.join("config.toml");
         fs::write(&other, "x").unwrap();
-        assert!(write_part(&other, Expect::Anything, 0, 1, "y").is_err());
+        assert!(write_part(&other, &any(), 0, 1, "y").is_err());
         assert!(read(&other).is_err());
         assert_eq!(fs::read_to_string(&other).unwrap(), "x");
+    }
+
+    fn any() -> Save<'static> {
+        Save {
+            expect: Expect::Anything,
+            id: "t",
+        }
+    }
+
+    #[test]
+    fn two_long_saves_at_once_never_mix() {
+        let dir = temp_dir("two-saves");
+        let path = dir.join("n.md");
+        let a = encode(&"A".repeat(1000));
+        let b = encode(&"b".repeat(3000));
+        let (a1, a2) = a.split_at(500);
+        let (b1, b2) = b.split_at(1500);
+        let sa = Save {
+            expect: Expect::Anything,
+            id: "a",
+        };
+        let sb = Save {
+            expect: Expect::Anything,
+            id: "b",
+        };
+        // Interleaved: each save's parts stay in its own staging file.
+        write_part(&path, &sa, 0, 2, a1).unwrap();
+        write_part(&path, &sb, 0, 2, b1).unwrap();
+        write_part(&path, &sa, 1, 2, a2).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "A".repeat(1000));
+        write_part(&path, &sb, 1, 2, b2).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "b".repeat(3000));
+    }
+
+    #[test]
+    fn a_later_part_without_the_first_fails_and_leaves_the_note() {
+        let dir = temp_dir("orphan-part");
+        let path = dir.join("n.md");
+        fs::write(&path, "keep").unwrap();
+        assert!(write_part(&path, &any(), 1, 2, "tail").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+    }
+
+    #[test]
+    fn save_ids_cannot_reach_other_files() {
+        let dir = temp_dir("bad-id");
+        let path = dir.join("n.md");
+        let bad = Save {
+            expect: Expect::Anything,
+            id: "../x",
+        };
+        assert!(write_part(&path, &bad, 0, 2, "a").is_err());
     }
 
     #[test]

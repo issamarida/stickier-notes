@@ -32,6 +32,7 @@ PlasmoidItem {
     property string notice: ""      // not an error, such as a conflict copy; click to dismiss
     property bool replacing: false  // true while text from the file replaces what's shown
     property int editCount: 0
+    property int readCount: 0      // numbers each read, so only the newest reply is used
     signal replacedFromDisk()
     // A function, not a bound property: a binding can still hold its old value inside a
     // change handler that runs before it updates, which once skipped the save after a key.
@@ -101,7 +102,12 @@ PlasmoidItem {
 
     function load() {
         const editsAtRequest = editCount
+        readCount += 1
+        const thisRead = readCount
         run("read " + quote(Plasmoid.configuration.notePath), (code, out, err) => {
+            // A newer read was asked for after this one: its reply decides, not this older one.
+            if (thisRead !== readCount)
+                return
             if (code !== 0) {
                 loadFailed = true
                 error = failure(code, err, "Couldn't open the note")
@@ -114,6 +120,10 @@ PlasmoidItem {
             // save checks the file and keeps any version written elsewhere.
             if (editCount !== editsAtRequest || saving || isDirty()) {
                 loaded = true
+                // Unsaved text (a save may have failed while the file couldn't be read):
+                // save it now rather than wait for the next key.
+                if (isDirty() && !saving)
+                    saveSoon.restart()
                 return
             }
             const reply = out.trim()
@@ -161,7 +171,9 @@ PlasmoidItem {
         saving = true
         const path = quote(Plasmoid.configuration.notePath)
         const expect = fingerprint || "any"
-        const send = n => run("write " + path + " " + expect + " " + n + " " + parts.length + " '" + parts[n] + "'", (code, out, err) => {
+        // Names this save's staging file, so the parts of two saves can never mix.
+        const saveId = token.replace(/[^A-Za-z0-9_-]/g, "_") + "-" + commandCount
+        const send = n => run("write " + path + " " + expect + " " + saveId + " " + n + " " + parts.length + " '" + parts[n] + "'", (code, out, err) => {
             if (code !== 0) {
                 saving = false
                 error = failure(code, err, "Not saved")
