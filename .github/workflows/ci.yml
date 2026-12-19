@@ -32,6 +32,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test
+      - name: Widget tests
+        if: runner.os == 'Linux'
+        run: node --test widget/tests/richtext.test.mjs
       - name: Release build
         run: cargo build --release
       - name: Binary size

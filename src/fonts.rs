@@ -9,6 +9,8 @@ use cosmic_text::{FontSystem, fontdb};
 use std::thread;
 
 static INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+/// Real bold for **bold** text; italic is drawn by slanting these.
+static INTER_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
 
 fn locale() -> String {
     sys_locale::get_locale().unwrap_or_else(|| "en-US".into())
@@ -16,6 +18,7 @@ fn locale() -> String {
 
 fn with_bundled(mut db: fontdb::Database) -> fontdb::Database {
     db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(INTER_REGULAR)));
+    db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(INTER_BOLD)));
     db.set_sans_serif_family(crate::note::FONT_FAMILY);
     db
 }

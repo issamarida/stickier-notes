@@ -4,6 +4,9 @@
 // (`sticky-note widget …`, see src/widget.rs). That keeps one crash-safe save for the app and
 // the widget: the note is written to a temporary file and renamed over the old one, never
 // overwritten in place. Removing the widget leaves the note's file where it is.
+//
+// The text box holds rich text. The note travels to and from the program as styled pieces
+// (richtext.js), and the program keeps the file as Markdown, the same as the app.
 
 import QtQuick
 import QtQuick.Controls as QQC2
@@ -12,18 +15,25 @@ import org.kde.plasma.plasmoid
 import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasma5support as P5Support
 import org.kde.kirigami as Kirigami
+import "richtext.js" as RT
 
 PlasmoidItem {
     id: root
 
-    // Same look as the app.
-    readonly property color noteColor: "#fff39e"
+    // Same look and choices as the app (src/toolbar.rs).
+    readonly property color defaultNoteColor: "#fff39e"
     readonly property color textColor: "#202020"
+    readonly property string noteColorHex: RT.wireColor(text)
+    readonly property color noteColor: noteColorHex !== "" ? noteColorHex : defaultNoteColor
+    readonly property var sizes: [13, 0, 20, 26]
+    readonly property var textColors: ["", "#c62828", "#e65100", "#2e7d32", "#1565c0", "#6a1b9a", "#757575"]
+    readonly property var highlights: ["", "#ffd54f", "#b9f6ca", "#ffb3d9", "#b3e5fc", "#e1bee7"]
+    readonly property var noteColors: ["", "#ffd6e7", "#ffe0b2", "#d4f5c9", "#d3ecff", "#e8dcff", "#eeeeee", "#ffffff"]
     // Linux caps one shell argument at 128 KiB, so longer notes are sent in parts.
     readonly property int partSize: 100000
 
-    property string text: ""        // what the note says now
-    property string savedText: ""   // what its file says, as the text box shows it
+    property string text: ""        // the note now: its colour and styled text (richtext.js)
+    property string savedText: ""   // what its file says, in the same form
     property string fingerprint: "" // what the file held when last read or written
     property bool loaded: false     // never save before the file was read: that would wipe it
     property bool loadFailed: false
@@ -31,13 +41,17 @@ PlasmoidItem {
     property string error: ""
     property string notice: ""      // not an error, such as a conflict copy; click to dismiss
     property bool replacing: false  // true while text from the file replaces what's shown
+    // Typed into the box but not yet copied into `text`. Reading the whole box is only done
+    // when a save is due, not on every key, so a long note stays quick to type in.
+    property bool boxEdited: false
+    property var flushBox: null     // copies the box into `text`; set by the box
     property int editCount: 0
     property int readCount: 0      // numbers each read, so only the newest reply is used
     signal replacedFromDisk()
     // A function, not a bound property: a binding can still hold its old value inside a
     // change handler that runs before it updates, which once skipped the save after a key.
     function isDirty() {
-        return loaded && text !== savedText
+        return loaded && (boxEdited || text !== savedText)
     }
 
     // Every command carries this widget's id and a random token: Plasma merges identical
@@ -63,10 +77,9 @@ PlasmoidItem {
         return "'" + s.replace(/'/g, "'\\''") + "'"
     }
 
-    // The text box turns these into plain newlines and spaces; doing it first means opening a
-    // note never counts as a change, so a note is only rewritten when you edit it.
-    function normalize(s) {
-        return s.replace(/\r\n/g, "\n").replace(/[\r\u2028\u2029]/g, "\n").replace(/\u00a0/g, " ")
+    function setNoteColor(color) {
+        if (loaded)
+            text = RT.withColor(text, color)
     }
 
     function run(args, done) {
@@ -104,7 +117,7 @@ PlasmoidItem {
         const editsAtRequest = editCount
         readCount += 1
         const thisRead = readCount
-        run("read " + quote(Plasmoid.configuration.notePath), (code, out, err) => {
+        run("read-styled " + quote(Plasmoid.configuration.notePath), (code, out, err) => {
             // A newer read was asked for after this one: its reply decides, not this older one.
             if (thisRead !== readCount)
                 return
@@ -128,8 +141,14 @@ PlasmoidItem {
             }
             const reply = out.trim()
             const space = reply.indexOf(" ")
-            const onDisk = normalize(decodeURIComponent(space < 0 ? "" : reply.slice(space + 1)))
-            fingerprint = space < 0 ? reply : reply.slice(0, space)
+            const fp = space < 0 ? reply : reply.slice(0, space)
+            // The file still holds what this widget last read or wrote, so the box already
+            // shows it: keep the box and its undo. (It can differ slightly from a fresh read,
+            // such as a space after bold text that the file keeps plain.)
+            if (loaded && fp === fingerprint)
+                return
+            const onDisk = RT.normalizeWire(decodeURIComponent(space < 0 ? "" : reply.slice(space + 1)))
+            fingerprint = fp
             if (onDisk !== text) {
                 replacing = true
                 text = onDisk
@@ -145,6 +164,15 @@ PlasmoidItem {
 
     function save() {
         if (!loaded || saving || !isDirty())
+            return
+        if (boxEdited) {
+            if (flushBox && flushBox() === false) {
+                saveSoon.restart()
+                return
+            }
+            boxEdited = false
+        }
+        if (!isDirty())
             return
         const snapshot = text
         const parts = []
@@ -173,7 +201,7 @@ PlasmoidItem {
         const expect = fingerprint || "any"
         // Names this save's staging file, so the parts of two saves can never mix.
         const saveId = token.replace(/[^A-Za-z0-9_-]/g, "_") + "-" + commandCount
-        const send = n => run("write " + path + " " + expect + " " + saveId + " " + n + " " + parts.length + " '" + parts[n] + "'", (code, out, err) => {
+        const send = n => run("write-styled " + path + " " + expect + " " + saveId + " " + n + " " + parts.length + " '" + parts[n] + "'", (code, out, err) => {
             if (code !== 0) {
                 saving = false
                 error = failure(code, err, "Not saved")
@@ -231,20 +259,198 @@ PlasmoidItem {
     }
 
     fullRepresentation: Rectangle {
+        id: note
         Layout.preferredWidth: Kirigami.Units.gridUnit * 16
         Layout.preferredHeight: Kirigami.Units.gridUnit * 16
-        Layout.minimumWidth: Kirigami.Units.gridUnit * 6
+        // Wide enough for the toolbar and its widest row of colours.
+        Layout.minimumWidth: 250
         Layout.minimumHeight: Kirigami.Units.gridUnit * 6
         color: root.noteColor
         radius: Kirigami.Units.cornerRadius
+
+        // The tool whose row of choices is open: "size", "color", "highlight", "note" or "".
+        property string openTool: ""
+        // What the toolbar shows: the style at the cursor, or of the selection.
+        property var shown: RT.plain()
+        // A style chosen with nothing selected, for the next text typed at `typingAt`.
+        property var typing: null
+        property int typingAt: -1
+        property int typingLength: -1
 
         FontLoader {
             id: inter
             source: Qt.resolvedUrl("../fonts/Inter-Regular.ttf")
         }
+        FontLoader {
+            source: Qt.resolvedUrl("../fonts/Inter-Bold.ttf")
+        }
+
+        // The selection, from its start to its end whichever way it was made.
+        function selection() {
+            return [Math.min(area.selectionStart, area.selectionEnd), Math.max(area.selectionStart, area.selectionEnd)]
+        }
+
+        function refreshShown() {
+            if (typing) {
+                shown = typing
+                return
+            }
+            const [from, to] = selection()
+            // Only the characters around the cursor or selection, not the whole note.
+            const a = Math.max(0, from - 1)
+            const b = Math.min(area.length, Math.max(to, from + 1))
+            const pieces = RT.fromHtml(area.getFormattedText(a, b), root.textColor)
+            shown = RT.shownStyle(pieces, from - a, to - a)
+        }
+
+        // A toolbar button or shortcut: formats the selection, or with nothing selected, what
+        // is typed next.
+        function format(kind, value) {
+            openTool = ""
+            if (!root.loaded)
+                return
+            const [from, to] = selection()
+            if (from === to) {
+                typing = RT.changeFor(kind, value, shown)(RT.copyStyle(shown))
+                typingAt = area.cursorPosition
+                typingLength = area.length
+                refreshShown()
+                return
+            }
+            const pieces = RT.fromHtml(area.text, root.textColor)
+            const change = RT.changeFor(kind, value, RT.shownStyle(pieces, from, to))
+            area.history.beginOwnChange()
+            area.show(RT.restyle(pieces, from, to, change), from, to)
+            area.history.endOwnChange()
+            refreshShown()
+        }
+
+        function chooseFor(tool, value) {
+            if (tool === "note") {
+                openTool = ""
+                root.setNoteColor(value)
+            } else {
+                format(tool, value)
+            }
+        }
+
+        Rectangle {
+            id: toolbar
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            height: 32
+            color: Qt.rgba(0, 0, 0, 0.08)
+            topLeftRadius: note.radius
+            topRightRadius: note.radius
+
+            Row {
+                anchors.left: parent.left
+                anchors.leftMargin: 4
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 2
+
+                ToolbarButton {
+                    tip: "Bold (Ctrl+B)"
+                    checked: note.shown.b
+                    onClicked: note.format("bold")
+                    QQC2.Label {
+                        anchors.centerIn: parent
+                        text: "B"
+                        color: root.textColor
+                        font.family: inter.font.family
+                        font.bold: true
+                        font.pixelSize: 15
+                    }
+                }
+                ToolbarButton {
+                    tip: "Italic (Ctrl+I)"
+                    checked: note.shown.i
+                    onClicked: note.format("italic")
+                    QQC2.Label {
+                        anchors.centerIn: parent
+                        text: "I"
+                        color: root.textColor
+                        font.family: inter.font.family
+                        font.bold: true
+                        font.italic: true
+                        font.pixelSize: 15
+                    }
+                }
+                ToolbarButton {
+                    tip: "Text size"
+                    checked: note.openTool === "size"
+                    onClicked: note.openTool = note.openTool === "size" ? "" : "size"
+                    QQC2.Label {
+                        anchors.centerIn: parent
+                        text: "Aa"
+                        color: root.textColor
+                        font.family: inter.font.family
+                        font.pixelSize: 15
+                    }
+                }
+                ToolbarButton {
+                    tip: "Text colour"
+                    checked: note.openTool === "color"
+                    onClicked: note.openTool = note.openTool === "color" ? "" : "color"
+                    QQC2.Label {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        y: 2
+                        text: "A"
+                        color: root.textColor
+                        font.family: inter.font.family
+                        font.bold: true
+                        font.pixelSize: 15
+                    }
+                    Rectangle {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        y: parent.height - 7
+                        width: parent.width - 12
+                        height: 3
+                        radius: 1
+                        color: note.shown.c || root.textColor
+                    }
+                }
+                ToolbarButton {
+                    tip: "Highlight"
+                    checked: note.openTool === "highlight"
+                    onClicked: note.openTool = note.openTool === "highlight" ? "" : "highlight"
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: 4
+                        anchors.topMargin: 6
+                        anchors.bottomMargin: 6
+                        radius: 3
+                        color: note.shown.h || root.highlights[1]
+                    }
+                    QQC2.Label {
+                        anchors.centerIn: parent
+                        text: "ab"
+                        color: root.textColor
+                        font.family: inter.font.family
+                        font.pixelSize: 15
+                    }
+                }
+                ToolbarButton {
+                    tip: "Note colour"
+                    checked: note.openTool === "note"
+                    onClicked: note.openTool = note.openTool === "note" ? "" : "note"
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 16
+                        height: 16
+                        radius: 8
+                        color: root.noteColor
+                        border.width: 1.5
+                        border.color: Qt.rgba(0, 0, 0, 0.38)
+                    }
+                }
+            }
+        }
 
         QQC2.ScrollView {
             anchors.fill: parent
+            anchors.topMargin: toolbar.height
             anchors.bottomMargin: errorBar.visible ? errorBar.height : 0
             QQC2.ScrollBar.vertical: NoteScrollBar {
                 parent: scroller
@@ -257,21 +463,171 @@ PlasmoidItem {
 
             QQC2.TextArea {
                 id: area
-                text: root.text
-                // Until the box is set up, any change is its own clean-up of the text (line
-                // endings), not typing, so it must not count as an edit.
-                property bool ready: false
-                onTextChanged: if (ready) root.text = text
-                Component.onCompleted: {
-                    if (text !== root.text && !root.isDirty()) {
-                        root.replacing = true
-                        root.text = text
-                        root.savedText = text
-                        root.replacing = false
-                    }
-                    ready = true
+                // True while the box's text is set here rather than typed, so it isn't an edit.
+                property bool settingText: false
+                property alias history: history
+
+                // Shows `pieces`, keeping the selection between `from` and `to`, and makes them
+                // the note's text.
+                function show(pieces, from, to) {
+                    const cursor = cursorPosition
+                    settingText = true
+                    text = RT.toHtml(pieces)
+                    settingText = false
+                    if (from !== to)
+                        select(from, to)
+                    else
+                        cursorPosition = Math.min(cursor, length)
+                    sync()
                 }
-                textFormat: TextEdit.PlainText
+
+                // The note's text from what the box shows.
+                // Returns false when it has to wait: a paste during a word being composed left
+                // characters in the box that are only removed once the word is committed
+                // (`finishing`, when the box closes, never waits).
+                function sync(finishing) {
+                    if (!root.loaded)
+                        return true
+                    const shown = getText(0, length)
+                    if (!finishing && inputMethodComposing && RT.objectPositions(shown).length) {
+                        root.boxEdited = true
+                        return false
+                    }
+                    root.boxEdited = false
+                    let pieces = RT.fromHtml(text, root.textColor)
+                    // Every character the box shows must be in what is saved. If Qt's HTML ever
+                    // leaves some out, the text is saved without its formatting rather than lost.
+                    if (!RT.samePlainText(shown, RT.plainText(pieces))) {
+                        pieces = [{ text: RT.normalizePlain(shown), style: RT.plain() }]
+                        root.notice = "Part of this note's formatting couldn't be read, so it was saved without formatting."
+                        // Show it as saved, so the box and the file agree again (not while a word
+                        // is being composed, which that would wipe).
+                        const plainText = pieces
+                        Qt.callLater(() => {
+                            if (!area.inputMethodComposing)
+                                area.show(plainText, area.cursorPosition, area.cursorPosition)
+                        })
+                    }
+                    root.text = RT.toWire(root.noteColorHex, pieces)
+                    return true
+                }
+
+                // Shows the note's text, as read from its file.
+                function showNote() {
+                    settingText = true
+                    text = RT.toHtml(RT.fromWire(root.text).pieces)
+                    settingText = false
+                    history.reset()
+                }
+
+                // Text typed with a style chosen beforehand gets that style.
+                function applyTyping() {
+                    const style = note.typing
+                    const from = note.typingAt
+                    const to = cursorPosition
+                    note.typing = null
+                    if (!style || to <= from)
+                        return
+                    // A new line keeps the chosen style for the text typed after it.
+                    if (/^[\u2028\u2029\n]+$/.test(getText(from, to))) {
+                        note.typing = style
+                        note.typingAt = to
+                        note.typingLength = length
+                        return
+                    }
+                    const pieces = RT.fromHtml(text, root.textColor)
+                    show(RT.restyle(pieces, from, to, () => RT.copyStyle(style)), to, to)
+                    note.refreshShown()
+                }
+
+                // Set while a key is handled, so a change without one (a paste from the menu or
+                // the middle button) can be cleaned up like Ctrl+V.
+                property bool keyChange: false
+                property int keyTextLength: 0
+                property int lastLength: 0
+                // A paste landed while a word was being composed; it is checked once committed.
+                property bool pastedWhileComposing: false
+
+                // Keeps only what a note can store, so the box looks the same before and after
+                // the note is reopened, and its positions match the saved text.
+                function cleanUp() {
+                    // Never while a word is being composed with an input method: it would wipe it.
+                    if (inputMethodComposing)
+                        return
+                    show(RT.fromHtml(text, root.textColor), cursorPosition, cursorPosition)
+                }
+
+                // Removes characters Qt can't write out as HTML (a U+FFFC with no object makes
+                // it drop the words around it) from the box itself, before anything reads it.
+                function dropObjects(from, to) {
+                    const found = RT.objectPositions(getText(from, to))
+                    if (!found.length)
+                        return
+                    settingText = true
+                    for (const i of found)
+                        remove(from + i, from + i + 1)
+                    settingText = false
+                }
+
+                onTextChanged: {
+                    const grew = length - lastLength
+                    lastLength = length
+                    if (settingText)
+                        return
+                    // A key adds only the characters just before the cursor; anything else (a
+                    // paste, an input method's commit) is checked whole. While a word is being
+                    // composed, the box is checked once it is committed.
+                    if (inputMethodComposing && !keyChange && grew !== 0)
+                        pastedWhileComposing = true
+                    if (!inputMethodComposing) {
+                        if (keyChange)
+                            dropObjects(Math.max(0, cursorPosition - Math.max(1, keyTextLength)), cursorPosition)
+                        else if (root.loaded)
+                            dropObjects(0, length)
+                    }
+                    history.edited()
+                    // A change without a key (a paste from the menu or the middle button) is
+                    // cleaned up like Ctrl+V.
+                    if (!keyChange && grew !== 1 && root.loaded)
+                        Qt.callLater(cleanUp)
+                    // Deleting drops a style chosen for typing, like moving away does.
+                    if (note.typing && length <= note.typingLength)
+                        note.typing = null
+                    if (root.loaded) {
+                        root.boxEdited = true
+                        root.editCount += 1
+                        saveSoon.restart()
+                    }
+                    if (note.typing && cursorPosition - (length - note.typingLength) === note.typingAt)
+                        Qt.callLater(applyTyping)
+                    Qt.callLater(note.refreshShown)
+                }
+                // This box's own copy function, so a box closing never unsets a newer box's.
+                property var flush: null
+                Component.onCompleted: {
+                    flush = () => sync()
+                    root.flushBox = flush
+                    showNote()
+                }
+                // A paste made while a word was being composed is checked and cleaned up once
+                // the word is committed or cancelled.
+                onInputMethodComposingChanged: {
+                    if (inputMethodComposing || !pastedWhileComposing || !root.loaded)
+                        return
+                    pastedWhileComposing = false
+                    dropObjects(0, length)
+                    Qt.callLater(cleanUp)
+                }
+                Component.onDestruction: {
+                    // Closing: a word being composed no longer matters, so the box can be
+                    // cleaned before its last save.
+                    if (root.loaded)
+                        dropObjects(0, length)
+                    sync(true)
+                    if (root.flushBox === flush)
+                        root.flushBox = null
+                }
+                textFormat: TextEdit.RichText
                 wrapMode: TextEdit.Wrap
                 readOnly: !root.loaded
                 persistentSelection: true
@@ -288,15 +644,258 @@ PlasmoidItem {
                 background: null
                 // Keeps the cursor where it was when an edit made elsewhere is loaded.
                 property int lastCursor: 0
-                onCursorPositionChanged: if (!root.replacing) lastCursor = cursorPosition
+                onCursorPositionChanged: {
+                    if (!root.replacing)
+                        lastCursor = cursorPosition
+                    // Moving away drops a style chosen for typing; typing itself doesn't.
+                    if (note.typing && length === note.typingLength && cursorPosition !== note.typingAt)
+                        note.typing = null
+                    Qt.callLater(note.refreshShown)
+                }
+                onSelectionStartChanged: Qt.callLater(note.refreshShown)
+                onSelectionEndChanged: Qt.callLater(note.refreshShown)
                 Connections {
                     target: root
                     function onReplacedFromDisk() {
+                        area.showNote()
                         area.cursorPosition = Math.min(area.lastCursor, area.length)
                     }
                 }
                 // Picks up edits made elsewhere (a text editor, a sync tool) when you click back in.
                 onActiveFocusChanged: if (activeFocus && root.loaded && !root.isDirty() && !root.saving) root.load()
+
+                Keys.onPressed: event => {
+                    keyChange = true
+                    keyTextLength = event.text.length
+                    Qt.callLater(() => area.keyChange = false)
+                    note.openTool = ""
+                    const ctrl = (event.modifiers & Qt.ControlModifier) && !(event.modifiers & Qt.AltModifier)
+                    if (event.matches(StandardKey.Undo)) {
+                        history.undo()
+                        event.accepted = true
+                    } else if (event.matches(StandardKey.Redo)) {
+                        history.redo()
+                        event.accepted = true
+                    } else if (ctrl && event.key === Qt.Key_B) {
+                        note.format("bold")
+                        event.accepted = true
+                    } else if (ctrl && event.key === Qt.Key_I) {
+                        note.format("italic")
+                        event.accepted = true
+                    } else if (event.matches(StandardKey.Paste)) {
+                        // A paste is checked whole, like one from the menu.
+                        keyChange = false
+                        // Pasted rich text keeps only what a note can store, so it looks the
+                        // same before and after the note is reopened.
+                        Qt.callLater(area.cleanUp)
+                    }
+                }
+
+                // Undo and redo of typing and formatting alike. Formatting replaces the box's
+                // text, which clears Qt's own history, so the history is kept here as snapshots.
+                QtObject {
+                    id: history
+                    property var undoStack: []
+                    property var redoStack: []
+                    property var stable: null   // the box after the last finished change
+                    property bool typing: false // inside a run of typing that undoes at once
+
+                    function snapshot() {
+                        return { html: area.text, from: area.selectionStart, to: area.selectionEnd, cursor: area.cursorPosition }
+                    }
+                    function reset() {
+                        undoStack = []
+                        redoStack = []
+                        typing = false
+                        stable = snapshot()
+                    }
+                    function remember(state) {
+                        if (!state)
+                            return
+                        undoStack.push(state)
+                        // At most 200 steps, and at most about 16 MB of them in a long note.
+                        let size = 0
+                        for (const s of undoStack)
+                            size += s.html.length
+                        while (undoStack.length > 1 && (undoStack.length > 200 || size > 8000000))
+                            size -= undoStack.shift().html.length
+                        redoStack = []
+                    }
+                    function endTyping() {
+                        pause.stop()
+                        // Never a snapshot of a box in the middle of composing a word while a
+                        // paste made then still holds characters Qt can't write out.
+                        if (area.inputMethodComposing && area.pastedWhileComposing) {
+                            pause.restart()
+                            return
+                        }
+                        if (typing) {
+                            typing = false
+                            stable = snapshot()
+                        }
+                    }
+                    // Typing (or a paste) changed the box.
+                    function edited() {
+                        if (!typing) {
+                            remember(stable)
+                            typing = true
+                        }
+                        pause.restart()
+                    }
+                    function beginOwnChange() {
+                        endTyping()
+                        remember(stable)
+                    }
+                    function endOwnChange() {
+                        stable = snapshot()
+                    }
+                    function restore(state) {
+                        note.typing = null
+                        area.settingText = true
+                        area.text = state.html
+                        area.settingText = false
+                        if (state.from !== state.to)
+                            area.select(state.from, state.to)
+                        else
+                            area.cursorPosition = Math.min(state.cursor, area.length)
+                        stable = state
+                        area.sync()
+                        note.refreshShown()
+                    }
+                    // Ends a word being composed, so undo and redo start from the text as typed.
+                    function commitWord() {
+                        if (area.inputMethodComposing)
+                            Qt.inputMethod.commit()
+                    }
+                    function undo() {
+                        commitWord()
+                        endTyping()
+                        if (!undoStack.length)
+                            return
+                        redoStack.push(stable)
+                        restore(undoStack.pop())
+                    }
+                    function redo() {
+                        commitWord()
+                        endTyping()
+                        if (!redoStack.length)
+                            return
+                        undoStack.push(stable)
+                        restore(redoStack.pop())
+                    }
+                }
+                Timer {
+                    id: pause
+                    // Typing after a second's pause undoes separately, like in the app.
+                    interval: 1000
+                    onTriggered: history.endTyping()
+                }
+            }
+        }
+
+        // Closes an open row of choices when you click anywhere else.
+        MouseArea {
+            anchors.fill: parent
+            visible: note.openTool !== ""
+            onClicked: note.openTool = ""
+        }
+
+        Rectangle {
+            id: choices
+            visible: note.openTool !== ""
+            readonly property var values: note.openTool === "size" ? root.sizes
+                : note.openTool === "color" ? root.textColors
+                : note.openTool === "highlight" ? root.highlights
+                : root.noteColors
+            readonly property var current: note.openTool === "size" ? note.shown.s
+                : note.openTool === "color" ? note.shown.c
+                : note.openTool === "highlight" ? note.shown.h
+                : root.noteColorHex
+            readonly property int toolIndex: ["size", "color", "highlight", "note"].indexOf(note.openTool) + 2
+            x: Math.max(0, Math.min(4 + 28 * toolIndex, note.width - width - 4))
+            y: toolbar.height - 2
+            width: 12 + 28 * values.length - 4
+            height: 36
+            radius: 8
+            color: "#fdfdfb"
+            border.width: 1
+            border.color: Qt.rgba(0, 0, 0, 0.19)
+
+            Row {
+                anchors.centerIn: parent
+                spacing: 4
+                Repeater {
+                    model: choices.values
+                    delegate: Item {
+                        required property var modelData
+                        width: 24
+                        height: 24
+                        readonly property bool isCurrent: modelData === choices.current
+
+                        Rectangle {
+                            anchors.fill: parent
+                            anchors.margins: -2
+                            radius: 6
+                            color: Qt.rgba(0, 0, 0, swatchMouse.containsMouse ? 0.08 : 0)
+                        }
+                        // Sizes: an "A" at that size.
+                        QQC2.Label {
+                            visible: note.openTool === "size"
+                            anchors.centerIn: parent
+                            text: "A"
+                            color: root.textColor
+                            font.family: inter.font.family
+                            font.pixelSize: typeof modelData === "number" ? modelData : 16
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 24
+                                height: 24
+                                radius: 5
+                                z: -1
+                                visible: parent.parent.isCurrent
+                                color: Qt.rgba(0, 0, 0, 0.12)
+                            }
+                        }
+                        // Colours: a dot, ringed when it's the current one.
+                        Rectangle {
+                            visible: note.openTool !== "size"
+                            anchors.centerIn: parent
+                            width: 18
+                            height: 18
+                            radius: 9
+                            color: modelData || (note.openTool === "color" ? root.textColor
+                                : note.openTool === "note" ? root.defaultNoteColor : "#ffffff")
+                            border.width: 1
+                            border.color: Qt.rgba(0, 0, 0, 0.25)
+                            // "No highlight": a red slash through a white dot.
+                            Rectangle {
+                                visible: note.openTool === "highlight" && !modelData
+                                anchors.centerIn: parent
+                                width: 2
+                                height: 14
+                                rotation: 45
+                                color: "#c62828"
+                            }
+                            Rectangle {
+                                visible: parent.parent.isCurrent
+                                anchors.centerIn: parent
+                                width: 26
+                                height: 26
+                                radius: 13
+                                color: "transparent"
+                                border.width: 2
+                                border.color: Qt.rgba(0.13, 0.13, 0.13, 0.75)
+                            }
+                        }
+                        MouseArea {
+                            id: swatchMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: note.chooseFor(note.openTool, parent.modelData)
+                        }
+                    }
+                }
             }
         }
 

@@ -2,10 +2,16 @@
 //!
 //! A Plasma widget written in QML can't write files itself, so it runs this program for every
 //! read and save. That keeps one crash-safe save path (`storage::write_checked`) for the app and
-//! the widget. Text crosses the command line percent-encoded (`encodeURIComponent` on the QML
-//! side), so quotes, newlines and any language survive the shell. One argument is capped at
-//! 128 KiB on Linux, so a long note arrives in numbered parts that are joined before the note is
-//! replaced.
+//! the widget. The note crosses the command line in the wire format of `format` (the note's
+//! colour and its text in styled pieces), percent-encoded (`encodeURIComponent` on the QML
+//! side), so quotes, newlines and any language survive the shell. The file itself is Markdown,
+//! the same as the app's. One argument is capped at 128 KiB on Linux, so a long note arrives in
+//! numbered parts that are joined before the note is replaced.
+//!
+//! `read` and `write` carry the file's text as it is, for widgets from before formatting: Plasma
+//! keeps running a widget's old code until it restarts, while `install.sh` replaces this
+//! program at once, so the old widget must keep working. `read-styled` and `write-styled` carry
+//! the wire format.
 //!
 //! Every save says what the widget last saw in the file (`<len>:<hash>`, a fingerprint), so a
 //! save never replaces a version written elsewhere: that one is kept, and the widget's text goes
@@ -13,18 +19,20 @@
 //!
 //! Commands, each exiting 0 on success and printing the reason on stderr otherwise:
 //! - `widget new`: makes an empty note for a new widget and prints its path.
-//! - `widget read <path>`: prints `<fingerprint> <text, percent-encoded>`. A missing file is an
-//!   error, never an empty note, so a moved or unmounted note can't blank the widget.
-//! - `widget write <path> <fingerprint|any> <save-id> <part> <parts> <encoded>`: saves part
+//! - `widget read-styled <path>`: prints `<fingerprint> <note, percent-encoded>`. A missing file
+//!   is an error, never an empty note, so a moved or unmounted note can't blank the widget.
+//! - `widget write-styled <path> <fingerprint|any> <save-id> <part> <parts> <encoded>`: saves part
 //!   `part` of `parts` (counted from 0). Parts of one save are gathered in a staging file named
 //!   after its save id, so two saves never share one. After the last part it prints
 //!   `saved <fingerprint>`, or `conflict <fingerprint> <path of the copy>` when the file had
 //!   changed elsewhere.
+//! - `widget read …` and `widget write …`: the same with the file's text as it is.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::format;
 use crate::storage::{self, Expect, Fingerprint, Written};
 
 /// Runs a widget command and returns the process exit code.
@@ -32,26 +40,35 @@ pub fn run(args: &[String]) -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["new"] => new_note(&storage::notes_dir()).map(|path| println!("{}", path.display())),
-        ["read", path] => read(Path::new(path)).map(|out| print!("{out}")),
-        ["write", path, expect, save_id, part, parts, encoded] => {
-            match (parse_expect(expect), part.parse(), parts.parse()) {
-                (Some(expect), Ok(part), Ok(parts)) => {
-                    let save = Save {
-                        expect,
-                        id: save_id,
-                    };
-                    write_part(Path::new(path), &save, part, parts, encoded).map(|done| {
-                        if let Some(out) = done {
-                            println!("{out}");
-                        }
-                    })
-                }
-                _ => Err(invalid("bad fingerprint or part numbers")),
-            }
+        [command @ ("read" | "read-styled"), path] => {
+            read(Path::new(path), Form::of(command)).map(|out| print!("{out}"))
         }
+        [
+            command @ ("write" | "write-styled"),
+            path,
+            expect,
+            save_id,
+            part,
+            parts,
+            encoded,
+        ] => match (parse_expect(expect), part.parse(), parts.parse()) {
+            (Some(expect), Ok(part), Ok(parts)) => {
+                let save = Save {
+                    expect,
+                    id: save_id,
+                    form: Form::of(command),
+                };
+                write_part(Path::new(path), &save, part, parts, encoded).map(|done| {
+                    if let Some(out) = done {
+                        println!("{out}");
+                    }
+                })
+            }
+            _ => Err(invalid("bad fingerprint or part numbers")),
+        },
         _ => Err(invalid(
-            "usage: sticky-note widget new | read <path> | \
-             write <path> <fingerprint|any> <save-id> <part> <parts> <text>",
+            "usage: sticky-note widget new | read[-styled] <path> | \
+             write[-styled] <path> <fingerprint|any> <save-id> <part> <parts> <text>",
         )),
     };
     match result {
@@ -85,10 +102,34 @@ fn new_note(notes: &Path) -> io::Result<PathBuf> {
     unreachable!()
 }
 
-fn read(path: &Path) -> io::Result<String> {
+/// How a command carries the note: the file's text as it is, or the wire format.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Text,
+    Styled,
+}
+
+impl Form {
+    fn of(command: &str) -> Self {
+        if command.ends_with("-styled") {
+            Form::Styled
+        } else {
+            Form::Text
+        }
+    }
+}
+
+fn read(path: &Path, form: Form) -> io::Result<String> {
     check_note_path(path)?;
     match storage::load(path)? {
-        (text, Expect::Content(fp)) => Ok(format!("{} {}", show(fp), encode(&text))),
+        (text, Expect::Content(fp)) => Ok(format!(
+            "{} {}",
+            show(fp),
+            encode(&match form {
+                Form::Text => text,
+                Form::Styled => format::to_wire(&format::parse(&text)),
+            })
+        )),
         _ => Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("the note's file is missing: {}", path.display()),
@@ -115,6 +156,7 @@ fn parse_expect(text: &str) -> Option<Expect> {
 struct Save<'a> {
     expect: Expect,
     id: &'a str,
+    form: Form,
 }
 
 /// Takes one part; after the last one, saves and returns what to print.
@@ -141,7 +183,7 @@ fn write_part(
     }
     let bytes = decode(encoded)?;
     if parts == 1 {
-        return save(path, bytes, save_info.expect).map(Some);
+        return save(path, bytes, save_info).map(Some);
     }
 
     let staging = staging_path(path, save_info.id);
@@ -165,17 +207,24 @@ fn write_part(
         return Ok(None);
     }
     let all = fs::read(&staging)?;
-    let result = save(path, all, save_info.expect);
+    let result = save(path, all, save_info);
     let _ = fs::remove_file(&staging);
     result.map(Some)
 }
 
-/// Replaces the note, refusing anything that isn't valid text so a garbled save can't replace
+/// Replaces the note, refusing anything that isn't a valid note so a garbled save can't replace
 /// it, and never replacing a version written elsewhere.
-fn save(path: &Path, bytes: Vec<u8>, expect: Expect) -> io::Result<String> {
+fn save(path: &Path, bytes: Vec<u8>, save_info: &Save) -> io::Result<String> {
     let text = String::from_utf8(bytes).map_err(|_| invalid("the text arrived garbled"))?;
+    let text = match save_info.form {
+        Form::Text => text,
+        Form::Styled => format::to_markdown(
+            &format::from_wire(&text)
+                .map_err(|e| invalid(&format!("the note arrived garbled: {e}")))?,
+        ),
+    };
     Ok(
-        match storage::write_checked(path, text.as_bytes(), expect)? {
+        match storage::write_checked(path, text.as_bytes(), save_info.expect)? {
             Written::Saved(fp) => format!("saved {}", show(fp)),
             Written::ConflictCopy(copy, fp) => format!("conflict {} {}", show(fp), copy.display()),
         },
@@ -248,6 +297,11 @@ mod tests {
 
     const SAMPLE: &str = "Shopping: eggs, 'milk' & \"bread\"\n\t100% done ✓ 🙂 مرحبا\r\n";
 
+    /// Plain text as the widget sends it: one unstyled piece and no note colour.
+    fn wire(text: &str) -> String {
+        format!("\u{1e}\u{1f}{text}")
+    }
+
     #[test]
     fn encoding_round_trips_and_has_no_whitespace() {
         let encoded = encode(SAMPLE);
@@ -285,15 +339,25 @@ mod tests {
         let dir = temp_dir("single");
         let path = dir.join("n.md");
         fs::write(&path, "").unwrap();
-        let (expect, text) = split_read(&read(&path).unwrap());
+        let (expect, text) = split_read(&read(&path, Form::Styled).unwrap());
         assert!(text.is_empty());
-        let out = write_part(&path, &Save { expect, id: "t1" }, 0, 1, &encode(SAMPLE))
-            .unwrap()
-            .unwrap();
+        let out = write_part(
+            &path,
+            &Save {
+                expect,
+                id: "t1",
+                form: Form::Styled,
+            },
+            0,
+            1,
+            &encode(&wire(SAMPLE)),
+        )
+        .unwrap()
+        .unwrap();
         assert!(out.starts_with("saved "), "{out}");
         assert_eq!(fs::read_to_string(&path).unwrap(), SAMPLE);
-        let (expect, text) = split_read(&read(&path).unwrap());
-        assert_eq!(text, SAMPLE.as_bytes());
+        let (expect, text) = split_read(&read(&path, Form::Styled).unwrap());
+        assert_eq!(text, wire(SAMPLE).as_bytes());
         // The fingerprint printed after saving is the one the next read reports.
         assert_eq!(out, format!("saved {}", show_expect(expect)));
     }
@@ -306,9 +370,35 @@ mod tests {
     }
 
     #[test]
+    fn formatting_from_the_widget_is_saved_as_markdown_and_read_back() {
+        let dir = temp_dir("formatted");
+        let path = dir.join("n.md");
+        fs::write(&path, "").unwrap();
+        let sent =
+            "#ffd6e7\u{1e}\u{1f}buy \u{1e}b\u{1f}milk\u{1e}\u{1f}\n\u{1e}s20,c#c62828\u{1f}today";
+        write_part(&path, &any(), 0, 1, &encode(sent)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "---\ncolor: \"#ffd6e7\"\n---\nbuy **milk**\n\
+             <span style=\"color: #c62828; font-size: 20px\">today</span>"
+        );
+        let (_, back) = split_read(&read(&path, Form::Styled).unwrap());
+        assert_eq!(String::from_utf8(back).unwrap(), sent);
+    }
+
+    #[test]
+    fn a_garbled_note_keeps_the_old_one() {
+        let dir = temp_dir("bad-wire");
+        let path = dir.join("n.md");
+        fs::write(&path, "keep me").unwrap();
+        assert!(write_part(&path, &any(), 0, 1, "plain%20text%20without%20pieces").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep me");
+    }
+
+    #[test]
     fn a_missing_note_is_an_error_not_an_empty_note() {
         let dir = temp_dir("missing");
-        assert!(read(&dir.join("gone.md")).is_err());
+        assert!(read(&dir.join("gone.md"), Form::Styled).is_err());
     }
 
     #[test]
@@ -316,19 +406,40 @@ mod tests {
         let dir = temp_dir("parts");
         let path = dir.join("n.md");
         fs::write(&path, "old").unwrap();
-        let (expect, _) = split_read(&read(&path).unwrap());
+        let (expect, _) = split_read(&read(&path, Form::Styled).unwrap());
         // Split mid-character: parts carry bytes and are joined before the UTF-8 check.
-        let encoded = encode("héllo wörld");
+        let encoded = encode(&wire("héllo wörld"));
         let (a, b) = encoded.split_at(encoded.find("%B6").unwrap());
         assert_eq!(
-            write_part(&path, &Save { expect, id: "t2" }, 0, 2, a).unwrap(),
+            write_part(
+                &path,
+                &Save {
+                    expect,
+                    id: "t2",
+                    form: Form::Styled
+                },
+                0,
+                2,
+                a
+            )
+            .unwrap(),
             None
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
         assert!(
-            write_part(&path, &Save { expect, id: "t2" }, 1, 2, b)
-                .unwrap()
-                .is_some()
+            write_part(
+                &path,
+                &Save {
+                    expect,
+                    id: "t2",
+                    form: Form::Styled
+                },
+                1,
+                2,
+                b
+            )
+            .unwrap()
+            .is_some()
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "héllo wörld");
         assert!(!staging_path(&path, "t2").exists());
@@ -339,14 +450,18 @@ mod tests {
         let dir = temp_dir("conflict");
         let path = dir.join("n.md");
         fs::write(&path, "seen by the widget").unwrap();
-        let (expect, _) = split_read(&read(&path).unwrap());
+        let (expect, _) = split_read(&read(&path, Form::Styled).unwrap());
         fs::write(&path, "edited in another app").unwrap();
         let out = write_part(
             &path,
-            &Save { expect, id: "t1" },
+            &Save {
+                expect,
+                id: "t1",
+                form: Form::Styled,
+            },
             0,
             1,
-            "typed%20in%20widget",
+            &encode(&wire("typed in widget")),
         )
         .unwrap()
         .unwrap();
@@ -371,7 +486,7 @@ mod tests {
         let other = dir.join("config.toml");
         fs::write(&other, "x").unwrap();
         assert!(write_part(&other, &any(), 0, 1, "y").is_err());
-        assert!(read(&other).is_err());
+        assert!(read(&other, Form::Styled).is_err());
         assert_eq!(fs::read_to_string(&other).unwrap(), "x");
     }
 
@@ -379,6 +494,7 @@ mod tests {
         Save {
             expect: Expect::Anything,
             id: "t",
+            form: Form::Styled,
         }
     }
 
@@ -386,17 +502,19 @@ mod tests {
     fn two_long_saves_at_once_never_mix() {
         let dir = temp_dir("two-saves");
         let path = dir.join("n.md");
-        let a = encode(&"A".repeat(1000));
-        let b = encode(&"b".repeat(3000));
+        let a = encode(&wire(&"A".repeat(1000)));
+        let b = encode(&wire(&"b".repeat(3000)));
         let (a1, a2) = a.split_at(500);
         let (b1, b2) = b.split_at(1500);
         let sa = Save {
             expect: Expect::Anything,
             id: "a",
+            form: Form::Styled,
         };
         let sb = Save {
             expect: Expect::Anything,
             id: "b",
+            form: Form::Styled,
         };
         // Interleaved: each save's parts stay in its own staging file.
         write_part(&path, &sa, 0, 2, a1).unwrap();
@@ -423,6 +541,7 @@ mod tests {
         let bad = Save {
             expect: Expect::Anything,
             id: "../x",
+            form: Form::Styled,
         };
         assert!(write_part(&path, &bad, 0, 2, "a").is_err());
     }
@@ -439,5 +558,21 @@ mod tests {
         );
         assert_eq!(parse_expect("5"), None);
         assert_eq!(parse_expect("x:1"), None);
+    }
+
+    #[test]
+    fn a_widget_from_before_formatting_still_reads_and_saves_text() {
+        let dir = temp_dir("old-widget");
+        let path = dir.join("n.md");
+        fs::write(&path, "---\ncolor: \"#ffd6e7\"\n---\nbuy **milk**").unwrap();
+        let (expect, text) = split_read(&read(&path, Form::Text).unwrap());
+        assert_eq!(text, b"---\ncolor: \"#ffd6e7\"\n---\nbuy **milk**");
+        let save = Save {
+            expect,
+            id: "old",
+            form: Form::Text,
+        };
+        write_part(&path, &save, 0, 1, &encode("hello, no pieces")).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello, no pieces");
     }
 }

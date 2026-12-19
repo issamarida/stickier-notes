@@ -15,7 +15,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp -r "$repo/widget/package" "$stage/package"
 mkdir -p "$stage/package/contents/fonts"
-cp "$repo/assets/fonts/Inter-Regular.ttf" "$repo/assets/fonts/Inter-LICENSE.txt" "$stage/package/contents/fonts/"
+cp "$repo/assets/fonts/Inter-Regular.ttf" "$repo/assets/fonts/Inter-Bold.ttf" "$repo/assets/fonts/Inter-LICENSE.txt" "$stage/package/contents/fonts/"
 
 id=io.github.issamarida.stickynote
 if kpackagetool6 --type Plasma/Applet --show "$id" >/dev/null 2>&1; then

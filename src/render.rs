@@ -66,6 +66,54 @@ impl Canvas<'_> {
     }
 }
 
+impl Canvas<'_> {
+    /// A filled rectangle with round corners, its edges smoothed. A circle is a square with a
+    /// radius of half its side.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color, clip: Clip) {
+        self.round_ring(x, y, w, h, r, f32::INFINITY, color, clip);
+    }
+
+    /// Like `round_rect`, but only a border `thickness` wide.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_ring(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        thickness: f32,
+        color: Color,
+        clip: Clip,
+    ) {
+        let x0 = (x.floor() as i32).max(clip.x0).max(0);
+        let y0 = (y.floor() as i32).max(clip.y0).max(0);
+        let x1 = ((x + w).ceil() as i32).min(clip.x1).min(self.width as i32);
+        let y1 = ((y + h).ceil() as i32).min(clip.y1).min(self.height as i32);
+        let r = r.min(w / 2.0).min(h / 2.0);
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        let (hx, hy) = (w / 2.0 - r, h / 2.0 - r);
+        let src = rgb(color.r(), color.g(), color.b());
+        let stride = self.width as usize;
+        for row in y0.max(0)..y1 {
+            for col in x0.max(0)..x1 {
+                // Signed distance from the pixel's centre to the shape's edge.
+                let px = (col as f32 + 0.5 - cx).abs() - hx;
+                let py = (row as f32 + 0.5 - cy).abs() - hy;
+                let outside = (px.max(0.0).powi(2) + py.max(0.0).powi(2)).sqrt();
+                let d = outside + px.max(py).min(0.0) - r;
+                let cover = (0.5 - d).clamp(0.0, 1.0) * (0.5 + d + thickness).clamp(0.0, 1.0);
+                let alpha = (color.a() as f32 * cover).round() as u32;
+                if alpha > 0 {
+                    let p = &mut self.pixels[row as usize * stride + col as usize];
+                    *p = blend(*p, src, alpha);
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 fn blend(dst: u32, src: u32, alpha: u32) -> u32 {
     let inv = 255 - alpha;
@@ -95,6 +143,20 @@ mod tests {
         assert_eq!(pixels[0], rgb(0, 0, 0));
         assert_eq!(pixels[2 * 4 + 2], rgb(127, 127, 127));
         assert_eq!(pixels[3], rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn a_circle_fills_its_middle_and_not_its_corners() {
+        let mut pixels = vec![rgb(255, 255, 255); 20 * 20];
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            width: 20,
+            height: 20,
+        };
+        let clip = canvas.full();
+        canvas.round_rect(0.0, 0.0, 20.0, 20.0, 10.0, Color::rgb(0, 0, 0), clip);
+        assert_eq!(pixels[10 * 20 + 10], rgb(0, 0, 0));
+        assert_eq!(pixels[0], rgb(255, 255, 255));
     }
 
     #[test]

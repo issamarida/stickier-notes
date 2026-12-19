@@ -1,11 +1,17 @@
 //! The text of one note and every way it can be edited, with undo and redo.
 //!
+//! Formatting lives in the editor's own per-span attributes: each span's `metadata` is an index
+//! into `styles`, and the font weight, slant, colour and size are worked out from that style.
+//! The file is Markdown (see `format`), read once when the note opens and written on each save.
+//!
 //! This holds no window, so all of it is tested without a screen.
 
+use crate::format::{self, Doc, Rgb, Style};
 use cosmic_text::{
-    Action, Attrs, Buffer, Change, Cursor, Edit, Editor, Family, FontSystem, Metrics, Motion,
-    Selection, Shaping, Wrap,
+    Action, Attrs, AttrsList, Buffer, BufferLine, Change, Color, Cursor, Edit, Editor, Family,
+    FontSystem, Metrics, Motion, Selection, Shaping, Weight, Wrap,
 };
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 pub const FONT_FAMILY: &str = "Inter";
@@ -18,37 +24,155 @@ enum EditKind {
     Other,
 }
 
+/// The styled parts of one line: byte ranges and indices into `Note::styles`, plain parts left
+/// out.
+type LineStyles = Vec<(Range<usize>, usize)>;
+/// The formatting of the lines an edit touches, from line `first` on. Only those lines are
+/// kept, so an undo step costs the same in a long note as in a short one.
+struct Region {
+    first: usize,
+    lines: Vec<LineStyles>,
+}
+
 struct UndoEntry {
     change: Change,
     kind: EditKind,
     at: Instant,
+    /// How the touched lines were formatted before this entry's first edit.
+    before: Region,
+    /// How many lines the note had before it, to find the touched lines after it.
+    lines_before: usize,
+}
+
+struct RedoEntry {
+    change: Change,
+    before: Region,
+    after: Region,
+    lines_before: usize,
+}
+
+/// A toolbar or shortcut action on the selection, or on what is typed next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Bold,
+    Italic,
+    Size(Option<u8>),
+    Color(Option<Rgb>),
+    Highlight(Option<Rgb>),
+}
+
+impl Format {
+    /// `on` says whether a toggle (bold, italic) turns on or off.
+    fn apply(self, mut style: Style, on: bool) -> Style {
+        match self {
+            Format::Bold => style.bold = on,
+            Format::Italic => style.italic = on,
+            Format::Size(size) => style.size = size,
+            Format::Color(color) => style.color = color,
+            Format::Highlight(color) => style.highlight = color,
+        }
+        style.normalized()
+    }
 }
 
 pub struct Note {
     editor: Editor<'static>,
     undo: Vec<UndoEntry>,
-    redo: Vec<Change>,
-    /// Goes up by one for every change to the text, so saves know what they wrote.
+    redo: Vec<RedoEntry>,
+    /// Goes up by one for every change to the text or its look, so saves know what they wrote.
     revision: u64,
+    /// Every style in use; span metadata points in here. Index 0 is plain text.
+    styles: Vec<Style>,
+    /// Formatting chosen with nothing selected, for the next text typed here.
+    typing: Option<Style>,
+    color: Option<Rgb>,
+    /// Device pixels per logical pixel, and line height per font size.
+    unit: f32,
+    line_factor: f32,
 }
 
 pub fn attrs() -> Attrs<'static> {
     Attrs::new().family(Family::Name(FONT_FAMILY))
 }
 
+fn intern(styles: &mut Vec<Style>, style: Style) -> usize {
+    let style = style.normalized();
+    match styles.iter().position(|s| *s == style) {
+        Some(i) => i,
+        None => {
+            styles.push(style);
+            styles.len() - 1
+        }
+    }
+}
+
 impl Note {
-    pub fn new(font_system: &mut FontSystem, metrics: Metrics, text: &str) -> Self {
+    /// Opens a note from the Markdown in its file.
+    pub fn new(font_system: &mut FontSystem, metrics: Metrics, markdown: &str) -> Self {
+        let doc = format::parse(markdown);
         let mut buffer = Buffer::new(font_system, metrics);
         buffer.set_wrap(Wrap::WordOrGlyph);
-        buffer.set_text(text, &attrs(), Shaping::Advanced, None);
-        let mut editor = Editor::new(buffer);
-        editor.action(font_system, Action::Motion(Motion::BufferEnd));
-        Self {
-            editor,
+        let mut note = Self {
+            editor: Editor::new(buffer),
             undo: Vec::new(),
             redo: Vec::new(),
             revision: 0,
+            styles: vec![Style::PLAIN],
+            typing: None,
+            color: doc.color,
+            unit: metrics.font_size / format::BASE_SIZE as f32,
+            line_factor: metrics.line_height / metrics.font_size,
+        };
+        note.load(&doc);
+        note.editor
+            .action(font_system, Action::Motion(Motion::BufferEnd));
+        note
+    }
+
+    /// Replaces the text and formatting with `doc`'s.
+    fn load(&mut self, doc: &Doc) {
+        let base = self.attrs_for(0);
+        self.editor.with_buffer_mut(|buffer| {
+            buffer.set_text(&doc.text, &base, Shaping::Advanced, None);
+        });
+        if doc.runs.is_empty() {
+            return;
         }
+        // Lines in the buffer line up with the text's lines; give each its runs.
+        let mut lines: Vec<Vec<(Range<usize>, Style)>> = Vec::new();
+        let mut runs = doc.runs.iter().peekable();
+        self.editor.with_buffer(|buffer| {
+            let mut offset = 0;
+            for line in &buffer.lines {
+                let end = offset + line.text().len();
+                let mut styles = Vec::new();
+                while let Some(run) = runs.next_if(|r| r.start < end) {
+                    styles.push((run.start - offset..run.end - offset, run.style));
+                }
+                lines.push(styles);
+                offset = end + line.ending().as_str().len();
+            }
+        });
+        let lists: Vec<Option<AttrsList>> = lines
+            .into_iter()
+            .map(|styles| {
+                if styles.is_empty() {
+                    return None;
+                }
+                let styles: LineStyles = styles
+                    .into_iter()
+                    .map(|(r, style)| (r, intern(&mut self.styles, style)))
+                    .collect();
+                Some(self.attrs_list(&styles))
+            })
+            .collect();
+        self.editor.with_buffer_mut(|buffer| {
+            for (line, list) in buffer.lines.iter_mut().zip(lists) {
+                if let Some(list) = list {
+                    line.set_attrs_list(list);
+                }
+            }
+        });
     }
 
     pub fn revision(&self) -> u64 {
@@ -59,29 +183,205 @@ impl Note {
         &mut self.editor
     }
 
-    pub fn text(&self) -> String {
+    /// The attributes that draw style number `index`.
+    fn attrs_for(&self, index: usize) -> Attrs<'static> {
+        let style = self.styles[index];
+        let mut attrs = attrs().metadata(index);
+        if style.bold {
+            attrs = attrs.weight(Weight::BOLD);
+        }
+        if style.italic {
+            attrs = attrs.style(cosmic_text::Style::Italic);
+        }
+        if let Some(c) = style.color {
+            attrs = attrs.color(Color::rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+        }
+        if let Some(px) = style.size {
+            let size = px as f32 * self.unit;
+            attrs = attrs.metrics(Metrics::new(size, (size * self.line_factor).round()));
+        }
+        attrs
+    }
+
+    /// The highlight colour of a glyph, from its span's metadata.
+    pub fn highlight(&self, metadata: usize) -> Option<Rgb> {
+        self.styles.get(metadata).and_then(|s| s.highlight)
+    }
+
+    /// Calls `f` with each highlighted glyph's box (x, top, width, height) in text
+    /// coordinates, after layout.
+    pub fn highlights(&self, mut f: impl FnMut(f32, f32, f32, f32, Rgb)) {
+        if self.styles.iter().all(|s| s.highlight.is_none()) {
+            return;
+        }
         self.editor.with_buffer(|buffer| {
-            let mut out = String::new();
-            for line in &buffer.lines {
-                out.push_str(line.text());
-                out.push_str(line.ending().as_str());
+            for run in buffer.layout_runs() {
+                for glyph in run.glyphs {
+                    if let Some(color) = self.highlight(glyph.metadata) {
+                        f(glyph.x, run.line_top, glyph.w, run.line_height, color);
+                    }
+                }
             }
-            out
+        });
+    }
+
+    pub fn color(&self) -> Option<Rgb> {
+        self.color
+    }
+
+    pub fn set_color(&mut self, color: Option<Rgb>) {
+        if self.color != color {
+            self.color = color;
+            self.revision += 1;
+        }
+    }
+
+    /// The note as it looks now.
+    pub fn doc(&self) -> Doc {
+        let mut doc = Doc {
+            color: self.color,
+            ..Doc::default()
+        };
+        self.editor.with_buffer(|buffer| {
+            for line in &buffer.lines {
+                let text = line.text();
+                let mut at = 0;
+                for (range, index) in self.line_styles(line) {
+                    doc.push(&text[at..range.start], Style::PLAIN);
+                    doc.push(&text[range.clone()], self.styles[index]);
+                    at = range.end;
+                }
+                doc.push(&text[at..], Style::PLAIN);
+                doc.push(line.ending().as_str(), Style::PLAIN);
+            }
+        });
+        doc
+    }
+
+    /// What the note's file should hold.
+    pub fn markdown(&self) -> String {
+        format::to_markdown(&self.doc())
+    }
+
+    /// The plain text, without formatting.
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        self.doc().text
+    }
+
+    /// The styled parts of a line. A line's default attributes count too: a line started from
+    /// bold text is bold until a span says otherwise.
+    fn line_styles(&self, line: &BufferLine) -> LineStyles {
+        let list = line.attrs_list();
+        let default = list.defaults().metadata;
+        let len = line.text().len();
+        let mut out: LineStyles = Vec::new();
+        let mut push = |range: Range<usize>, index: usize| {
+            if range.is_empty() || index == 0 || index >= self.styles.len() {
+                return;
+            }
+            match out.last_mut() {
+                Some((last, i)) if last.end == range.start && *i == index => last.end = range.end,
+                _ => out.push((range, index)),
+            }
+        };
+        let mut at = 0;
+        for (range, attrs) in list.spans_iter() {
+            let (start, end) = (range.start.min(len), range.end.min(len));
+            if start > at {
+                push(at..start, default);
+            }
+            push(start..end, attrs.metadata);
+            at = at.max(end);
+        }
+        push(at..len, default);
+        out
+    }
+
+    fn attrs_list(&self, styles: &LineStyles) -> AttrsList {
+        let mut list = AttrsList::new(&self.attrs_for(0));
+        for (range, index) in styles {
+            list.add_span(range.clone(), &self.attrs_for(*index));
+        }
+        list
+    }
+
+    fn line_count(&self) -> usize {
+        self.editor.with_buffer(|b| b.lines.len())
+    }
+
+    /// The formatting of `count` lines from line `first` on.
+    fn region(&self, first: usize, count: usize) -> Region {
+        self.editor.with_buffer(|buffer| Region {
+            first,
+            lines: buffer
+                .lines
+                .iter()
+                .skip(first)
+                .take(count)
+                .map(|line| self.line_styles(line))
+                .collect(),
         })
     }
 
-    /// Lays the text out again from scratch, keeping the cursor. Used when the fonts change.
-    pub fn relayout(&mut self, font_system: &mut FontSystem) {
-        let text = self.text();
+    /// The lines an edit at the cursor or selection can touch: those, and one line either
+    /// side for a Backspace or Delete that joins two lines.
+    fn edit_region(&self) -> Region {
         let cursor = self.editor.cursor();
+        let (mut lo, mut hi) = (cursor.line, cursor.line);
+        if let Some((a, b)) = self.editor.selection_bounds() {
+            lo = lo.min(a.line);
+            hi = hi.max(b.line);
+        }
+        let last = self.line_count().saturating_sub(1);
+        let first = lo.saturating_sub(1);
+        self.region(first, (hi + 1).min(last) + 1 - first)
+    }
+
+    fn restore(&mut self, region: &Region) {
+        let lists: Vec<AttrsList> = region.lines.iter().map(|s| self.attrs_list(s)).collect();
         self.editor.with_buffer_mut(|buffer| {
-            buffer.set_text(&text, &attrs(), Shaping::Advanced, None);
+            for (line, list) in buffer.lines.iter_mut().skip(region.first).zip(lists) {
+                line.set_attrs_list(list);
+            }
         });
+    }
+
+    /// Lays the text out again from scratch, keeping the cursor and selection. Used when the
+    /// fonts or the screen scale change.
+    pub fn relayout(&mut self, font_system: &mut FontSystem, metrics: Metrics) {
+        let doc = self.doc();
+        let cursor = self.editor.cursor();
+        let selection = self.editor.selection();
+        self.unit = metrics.font_size / format::BASE_SIZE as f32;
+        self.line_factor = metrics.line_height / metrics.font_size;
+        self.editor.with_buffer_mut(|b| b.set_metrics(metrics));
+        self.load(&doc);
         self.editor.set_cursor(cursor);
+        self.editor.set_selection(selection);
         self.editor.shape_as_needed(font_system, false);
     }
 
     fn record(&mut self, kind: EditKind, edit: impl FnOnce(&mut Editor<'static>)) {
+        let now = Instant::now();
+        let line = self.editor.cursor().line;
+        // Typing joins the step before only on the lines that step saved, so undo and redo
+        // can put their formatting back.
+        let joins = self.undo.last().is_some_and(|last| {
+            kind == EditKind::Typing
+                && last.kind == EditKind::Typing
+                && now.duration_since(last.at) < TYPING_GROUP
+                && (last.before.first..last.before.first + last.before.lines.len()).contains(&line)
+        });
+        let lines_before = self.line_count();
+        let before = if joins {
+            Region {
+                first: 0,
+                lines: Vec::new(),
+            }
+        } else {
+            self.edit_region()
+        };
         self.editor.start_change();
         edit(&mut self.editor);
         let Some(change) = self.editor.finish_change() else {
@@ -92,12 +392,7 @@ impl Note {
         }
         self.revision += 1;
         self.redo.clear();
-        let now = Instant::now();
-        if let Some(last) = self.undo.last_mut()
-            && kind == EditKind::Typing
-            && last.kind == EditKind::Typing
-            && now.duration_since(last.at) < TYPING_GROUP
-        {
+        if joins && let Some(last) = self.undo.last_mut() {
             last.change.items.extend(change.items);
             last.at = now;
             return;
@@ -106,40 +401,83 @@ impl Note {
             change,
             kind,
             at: now,
+            before,
+            lines_before,
         });
     }
 
+    /// The attributes for text typed now: the chosen typing style, if any. At the start of a
+    /// line, text takes the style of the text after it (the editor would give it the line's
+    /// default), so it matches what the toolbar shows.
+    fn typing_attrs(&mut self) -> Option<AttrsList> {
+        let index = match self.typing.take() {
+            Some(style) => intern(&mut self.styles, style),
+            None => {
+                let cursor = self.editor.cursor();
+                if cursor.index != 0 || self.selected().is_some() {
+                    return None;
+                }
+                self.editor.with_buffer(|b| {
+                    let line = b.lines.get(cursor.line)?;
+                    (!line.text().is_empty()).then(|| line.attrs_list().get_span(0).metadata)
+                })?
+            }
+        };
+        Some(AttrsList::new(
+            &self.attrs_for(index.min(self.styles.len() - 1)),
+        ))
+    }
+
     /// Types text at the cursor, replacing any selection.
-    pub fn type_text(&mut self, font_system: &mut FontSystem, text: &str) {
-        let kind = if text.chars().count() == 1 && !text.contains(char::is_whitespace) {
+    pub fn type_text(&mut self, _font_system: &mut FontSystem, text: &str) {
+        let text: String = text
+            .chars()
+            .filter(|&c| !c.is_control() || c == '\t' || c == '\n')
+            .collect();
+        if text.is_empty() {
+            return;
+        }
+        // Typing over a selection deletes it, so it is a step of its own.
+        let kind = if text.chars().count() == 1
+            && !text.contains(char::is_whitespace)
+            && self.selected().is_none()
+        {
             EditKind::Typing
         } else {
             EditKind::Other
         };
+        let attrs = self.typing_attrs();
         self.record(kind, |editor| {
-            editor.delete_selection();
-            for c in text.chars() {
-                editor.action(font_system, Action::Insert(c));
-            }
+            editor.insert_string(&text, attrs);
         });
     }
 
     /// Inserts pasted text in one step, replacing any selection.
     pub fn paste(&mut self, text: &str) {
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text: String = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|&c| !format::is_wire_char(c))
+            .collect();
+        let attrs = self.typing_attrs();
         self.record(EditKind::Other, |editor| {
-            editor.delete_selection();
-            editor.insert_string(&text, None);
+            editor.insert_string(&text, attrs);
         });
     }
 
     /// Runs an editing action (Enter, Backspace, Delete, Tab).
     pub fn edit(&mut self, font_system: &mut FontSystem, action: Action) {
+        // A style chosen for the next text survives a new line, like in a word processor.
+        if action != Action::Enter {
+            self.typing = None;
+        }
         self.record(EditKind::Other, |editor| editor.action(font_system, action));
     }
 
     /// Deletes from the cursor to the next word boundary in the direction of `motion`.
     pub fn delete_word(&mut self, font_system: &mut FontSystem, motion: Motion) {
+        self.typing = None;
         self.record(EditKind::Other, |editor| {
             if editor.selection() == Selection::None {
                 editor.set_selection(Selection::Normal(editor.cursor()));
@@ -151,6 +489,7 @@ impl Note {
 
     /// Moves the cursor. With `extend` the selection grows; without it any selection collapses.
     pub fn move_cursor(&mut self, font_system: &mut FontSystem, motion: Motion, extend: bool) {
+        self.typing = None;
         let editor = &mut self.editor;
         if extend {
             if editor.selection() == Selection::None {
@@ -178,6 +517,7 @@ impl Note {
     }
 
     pub fn select_all(&mut self) {
+        self.typing = None;
         let end = self.editor.with_buffer(|buffer| {
             let line = buffer.lines.len().saturating_sub(1);
             Cursor::new(line, buffer.lines.get(line).map_or(0, |l| l.text().len()))
@@ -185,6 +525,152 @@ impl Note {
         self.editor
             .set_selection(Selection::Normal(Cursor::new(0, 0)));
         self.editor.set_cursor(end);
+    }
+
+    /// The selection, if it covers any text.
+    fn selected(&self) -> Option<(Cursor, Cursor)> {
+        self.editor.selection_bounds().filter(|(a, b)| a != b)
+    }
+
+    /// The style of each selected stretch of text, line breaks left out.
+    fn selected_styles(&self, start: Cursor, end: Cursor) -> Vec<Style> {
+        self.editor.with_buffer(|buffer| {
+            let mut out = Vec::new();
+            let lines = buffer.lines.iter().enumerate();
+            for (i, line) in lines.take(end.line + 1).skip(start.line) {
+                let from = if i == start.line { start.index } else { 0 };
+                let to = if i == end.line {
+                    end.index
+                } else {
+                    line.text().len()
+                };
+                if from >= to {
+                    continue;
+                }
+                let mut at = from;
+                for (range, index) in self.line_styles(line) {
+                    let (a, b) = (range.start.max(from), range.end.min(to));
+                    if a >= b {
+                        continue;
+                    }
+                    if a > at {
+                        out.push(Style::PLAIN);
+                    }
+                    out.push(self.styles[index]);
+                    at = b;
+                }
+                if at < to {
+                    out.push(Style::PLAIN);
+                }
+            }
+            out
+        })
+    }
+
+    /// The style at the cursor: what typing would give.
+    fn cursor_style(&self) -> Style {
+        if let Some(style) = self.typing {
+            return style;
+        }
+        let cursor = self.editor.cursor();
+        self.editor.with_buffer(|buffer| {
+            let Some(line) = buffer.lines.get(cursor.line) else {
+                return Style::PLAIN;
+            };
+            let index = line
+                .attrs_list()
+                .get_span(cursor.index.saturating_sub(1))
+                .metadata;
+            self.styles.get(index).copied().unwrap_or_default()
+        })
+    }
+
+    /// What the toolbar shows: bold and italic count as on only when all of the selection is,
+    /// the rest comes from the start of the selection, or the cursor when nothing is selected.
+    pub fn shown_style(&self) -> Style {
+        let Some((start, end)) = self.selected() else {
+            return self.cursor_style();
+        };
+        let styles = self.selected_styles(start, end);
+        let mut style = styles.first().copied().unwrap_or_default();
+        style.bold = !styles.is_empty() && styles.iter().all(|s| s.bold);
+        style.italic = !styles.is_empty() && styles.iter().all(|s| s.italic);
+        style
+    }
+
+    /// Formats the selection, or, with nothing selected, what is typed next. Returns whether
+    /// the note changed.
+    pub fn format(&mut self, format: Format) -> bool {
+        let shown = self.shown_style();
+        let on = match format {
+            Format::Bold => !shown.bold,
+            Format::Italic => !shown.italic,
+            _ => true,
+        };
+        let Some((start, end)) = self.selected() else {
+            self.typing = Some(format.apply(self.cursor_style(), on));
+            return false;
+        };
+        let before = self.region(start.line, end.line + 1 - start.line);
+        let lines_before = self.line_count();
+        let lines: Vec<(usize, LineStyles)> = self.editor.with_buffer(|buffer| {
+            (start.line..=end.line)
+                .map(|i| (i, self.line_styles(&buffer.lines[i])))
+                .collect()
+        });
+        let mut changed = Vec::new();
+        for (i, styles) in lines {
+            let len = self.editor.with_buffer(|b| b.lines[i].text().len());
+            let from = if i == start.line { start.index } else { 0 };
+            let to = if i == end.line { end.index } else { len };
+            // Every boundary in the line, so each piece has one style before and after.
+            let mut cuts = vec![0, from, to, len];
+            for (r, _) in &styles {
+                cuts.extend([r.start, r.end]);
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut new: LineStyles = Vec::new();
+            for w in cuts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let old = styles
+                    .iter()
+                    .find(|(r, _)| r.start <= a && b <= r.end)
+                    .map_or(0, |(_, i)| *i);
+                let index = if a >= from && b <= to {
+                    let style = format.apply(self.styles[old], on);
+                    intern(&mut self.styles, style)
+                } else {
+                    old
+                };
+                match new.last_mut() {
+                    Some((r, last)) if *last == index && r.end == a => r.end = b,
+                    _ if index == 0 => {}
+                    _ => new.push((a..b, index)),
+                }
+            }
+            if new != styles {
+                changed.push((i, new));
+            }
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        for (i, styles) in changed {
+            let list = self.attrs_list(&styles);
+            self.editor
+                .with_buffer_mut(|b| b.lines[i].set_attrs_list(list));
+        }
+        self.undo.push(UndoEntry {
+            change: Change::default(),
+            kind: EditKind::Other,
+            at: Instant::now(),
+            before,
+            lines_before,
+        });
+        self.redo.clear();
+        self.revision += 1;
+        true
     }
 
     /// The selected text; `None` when nothing is selected, so an empty selection never
@@ -203,30 +689,49 @@ impl Note {
 
     pub fn undo(&mut self) {
         let Some(entry) = self.undo.pop() else { return };
+        self.typing = None;
+        // The touched lines as they are now, after the edit: as many as before it, plus the
+        // lines it added (or minus those it joined).
+        let count =
+            (entry.before.lines.len() + self.line_count()).saturating_sub(entry.lines_before);
+        let after = self.region(entry.before.first, count);
         let mut reverse = entry.change.clone();
         reverse.reverse();
         self.editor.set_selection(Selection::None);
         self.editor.apply_change(&reverse);
-        self.redo.push(entry.change);
+        self.restore(&entry.before);
+        self.redo.push(RedoEntry {
+            change: entry.change,
+            before: entry.before,
+            after,
+            lines_before: entry.lines_before,
+        });
         self.revision += 1;
     }
 
     pub fn redo(&mut self) {
-        let Some(change) = self.redo.pop() else {
+        let Some(entry) = self.redo.pop() else {
             return;
         };
+        self.typing = None;
         self.editor.set_selection(Selection::None);
-        self.editor.apply_change(&change);
+        self.editor.apply_change(&entry.change);
+        self.restore(&entry.after);
         self.undo.push(UndoEntry {
-            change,
+            change: entry.change,
             kind: EditKind::Other,
             at: Instant::now(),
+            before: entry.before,
+            lines_before: entry.lines_before,
         });
         self.revision += 1;
     }
 
     /// Mouse actions in text coordinates (click, double click, drag, scroll).
     pub fn pointer(&mut self, font_system: &mut FontSystem, action: Action) {
+        if !matches!(action, Action::Scroll { .. }) {
+            self.typing = None;
+        }
         self.editor.action(font_system, action);
     }
 }
@@ -366,8 +871,210 @@ pub(crate) mod tests {
         let fs = &mut font_system();
         let mut n = note(fs, "abc");
         n.move_cursor(fs, Motion::Left, false);
-        n.relayout(fs);
+        n.relayout(fs, Metrics::new(32.0, 44.0));
         n.type_text(fs, "X");
         assert_eq!(n.text(), "abXc");
+    }
+
+    fn select(n: &mut Note, fs: &mut FontSystem, from_end: usize, len: usize) {
+        n.move_cursor(fs, Motion::BufferEnd, false);
+        for _ in 0..from_end {
+            n.move_cursor(fs, Motion::Left, false);
+        }
+        for _ in 0..len {
+            n.move_cursor(fs, Motion::Left, true);
+        }
+    }
+
+    #[test]
+    fn bold_on_a_selection_is_saved_as_markdown() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "make this bold");
+        select(&mut n, fs, 0, 4);
+        assert!(n.format(Format::Bold));
+        assert_eq!(n.markdown(), "make this **bold**");
+        assert!(n.shown_style().bold);
+        // Again on the same selection turns it off.
+        assert!(n.format(Format::Bold));
+        assert_eq!(n.markdown(), "make this bold");
+    }
+
+    #[test]
+    fn a_partly_bold_selection_becomes_all_bold() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "ab **cd** ef");
+        assert_eq!(n.text(), "ab cd ef");
+        select(&mut n, fs, 0, 5);
+        assert!(!n.shown_style().bold);
+        n.format(Format::Bold);
+        assert_eq!(n.markdown(), "ab **cd ef**");
+    }
+
+    #[test]
+    fn with_nothing_selected_formatting_applies_to_what_is_typed_next() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "word");
+        assert!(!n.format(Format::Bold));
+        // The word under the cursor is untouched, unlike KDE's widget.
+        assert_eq!(n.markdown(), "word");
+        assert!(n.shown_style().bold);
+        type_str(&mut n, fs, " bold");
+        n.format(Format::Bold);
+        type_str(&mut n, fs, " plain");
+        assert_eq!(n.markdown(), "word **bold** plain");
+    }
+
+    #[test]
+    fn typed_text_continues_the_style_before_it() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "*it*");
+        type_str(&mut n, fs, "al\nnext");
+        assert_eq!(n.markdown(), "*ital*\n*next*");
+    }
+
+    #[test]
+    fn moving_the_cursor_drops_a_chosen_typing_style() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "ab");
+        n.format(Format::Italic);
+        n.move_cursor(fs, Motion::Left, false);
+        type_str(&mut n, fs, "x");
+        assert_eq!(n.markdown(), "axb");
+    }
+
+    #[test]
+    fn colour_size_and_highlight_round_trip_through_the_file() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "red big marked");
+        select(&mut n, fs, 11, 3);
+        n.format(Format::Color(Some(0xc62828)));
+        select(&mut n, fs, 7, 3);
+        n.format(Format::Size(Some(26)));
+        select(&mut n, fs, 0, 6);
+        n.format(Format::Highlight(Some(format::DEFAULT_HIGHLIGHT)));
+        n.set_color(Some(0xd3ecff));
+        let md = n.markdown();
+        assert_eq!(
+            md,
+            "---\ncolor: \"#d3ecff\"\n---\n<span style=\"color: #c62828\">red</span> \
+             <span style=\"font-size: 26px\">big</span> ==marked=="
+        );
+        let reopened = note(fs, &md);
+        assert_eq!(reopened.doc(), n.doc());
+        assert_eq!(reopened.color(), Some(0xd3ecff));
+    }
+
+    #[test]
+    fn undo_takes_back_formatting_and_redo_restores_it() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "abc");
+        select(&mut n, fs, 0, 2);
+        n.format(Format::Bold);
+        let bold = n.markdown();
+        n.undo();
+        assert_eq!(n.markdown(), "abc");
+        n.redo();
+        assert_eq!(n.markdown(), bold);
+    }
+
+    #[test]
+    fn undoing_a_deletion_brings_back_its_formatting() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "a **bold** word\n*two*");
+        let md = n.markdown();
+        n.select_all();
+        n.cut();
+        assert_eq!(n.markdown(), "");
+        n.undo();
+        assert_eq!(n.markdown(), md);
+        n.redo();
+        assert_eq!(n.markdown(), "");
+    }
+
+    #[test]
+    fn formatting_counts_as_a_change_to_save() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "abc");
+        let before = n.revision();
+        select(&mut n, fs, 0, 1);
+        n.format(Format::Italic);
+        assert!(n.revision() > before);
+        let before = n.revision();
+        n.set_color(Some(0xffd6e7));
+        assert!(n.revision() > before);
+    }
+
+    #[test]
+    fn relayout_keeps_formatting() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "a **b** <span style=\"font-size: 20px\">c</span>");
+        let md = n.markdown();
+        n.relayout(fs, Metrics::new(32.0, 44.0));
+        assert_eq!(n.markdown(), md);
+    }
+
+    #[test]
+    fn undo_and_redo_of_line_joins_and_splits_keep_formatting() {
+        let fs = &mut font_system();
+        let start = "**one**\n*two* ==x==\nthree";
+        let mut n = note(fs, start);
+        // Join line 3 onto line 2 with Backspace, then line 2 onto line 1.
+        n.editor().set_cursor(Cursor::new(2, 0));
+        n.edit(fs, Action::Backspace);
+        n.editor().set_cursor(Cursor::new(1, 0));
+        n.edit(fs, Action::Backspace);
+        let joined = n.markdown();
+        assert_eq!(joined, "**one***two* ==x==three");
+        // Split a formatted line with Enter in the middle of bold text.
+        n.editor().set_cursor(Cursor::new(0, 2));
+        n.edit(fs, Action::Enter);
+        let split = n.markdown();
+        assert_eq!(split, "**on**\n**e***two* ==x==three");
+        n.undo();
+        assert_eq!(n.markdown(), joined);
+        n.undo();
+        n.undo();
+        assert_eq!(n.markdown(), start);
+        n.redo();
+        n.redo();
+        assert_eq!(n.markdown(), joined);
+        n.redo();
+        assert_eq!(n.markdown(), split);
+    }
+
+    #[test]
+    fn an_undo_step_keeps_only_the_lines_it_touched() {
+        let fs = &mut font_system();
+        let long: String = (0..2000).map(|i| format!("**line** {i}\n")).collect();
+        let mut n = note(fs, &long);
+        n.editor().set_cursor(Cursor::new(1000, 4));
+        type_str(&mut n, fs, " a b");
+        n.edit(fs, Action::Backspace);
+        assert!(n.undo.iter().all(|e| e.before.lines.len() <= 3));
+        let md = n.markdown();
+        n.undo();
+        n.redo();
+        assert_eq!(n.markdown(), md);
+        assert!(n.redo.is_empty());
+        n.undo();
+        assert!(n.redo.iter().all(|e| e.after.lines.len() <= 3));
+    }
+
+    #[test]
+    fn typing_at_the_start_of_a_line_takes_the_style_after_it() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "**bold** word");
+        n.editor().set_cursor(Cursor::new(0, 0));
+        assert!(n.shown_style().bold);
+        type_str(&mut n, fs, "X");
+        assert_eq!(n.markdown(), "**Xbold** word");
+    }
+
+    #[test]
+    fn pasted_wire_characters_are_dropped() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "");
+        n.paste("a\u{1e}b\u{1f}c");
+        assert_eq!(n.text(), "abc");
     }
 }
