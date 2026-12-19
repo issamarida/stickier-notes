@@ -54,6 +54,8 @@ Measured on a KDE Plasma (Wayland) laptop with a 2048×1280 screen:
 
 On KDE Plasma the note also comes as a real desktop widget, like the built-in Sticky Note, for the desktop or a panel.
 
+![The sticky-note widget](docs/widget.png)
+
 ```sh
 ./widget/install.sh
 ```
