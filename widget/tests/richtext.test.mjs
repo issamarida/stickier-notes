@@ -104,6 +104,8 @@ test("the save check compares characters, not how Qt spells line breaks", () => 
 })
 
 test("finds the characters to remove from the box, last first", () => {
-    assert.deepEqual(rt.objectPositions("a\ufffcb\ufdd0c\u001e"), [5, 3, 1])
+    // Not U+FDD0: in the box it marks a table, and removing it deletes the table.
+    assert.deepEqual(rt.objectPositions("a\ufffcb\ufdd0c\u001e"), [5, 1])
+    assert.deepEqual(rt.objectPositions("plain text"), [])
     assert.equal(rt.normalizePlain("a\u2029b\u00a0c\ufffc"), "a\nb c")
 })

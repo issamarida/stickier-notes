@@ -166,8 +166,10 @@ PlasmoidItem {
         if (!loaded || saving || !isDirty())
             return
         if (boxEdited) {
-            if (flushBox)
-                flushBox()
+            if (flushBox && flushBox() === false) {
+                saveSoon.restart()
+                return
+            }
             boxEdited = false
         }
         if (!isDirty())
@@ -489,6 +491,12 @@ PlasmoidItem {
                     // leaves some out, the text is saved without its formatting rather than lost.
                     const shown = getText(0, length)
                     if (!RT.samePlainText(shown, RT.plainText(pieces))) {
+                        // Mid-composition, the box is cleaned up once the word is committed:
+                        // wait for that rather than drop the formatting.
+                        if (inputMethodComposing) {
+                            root.boxEdited = true
+                            return false
+                        }
                         pieces = [{ text: RT.normalizePlain(shown), style: RT.plain() }]
                         root.notice = "Part of this note's formatting couldn't be read, so it was saved without formatting."
                         // Show it as saved, so the box and the file agree again.
@@ -496,6 +504,7 @@ PlasmoidItem {
                         Qt.callLater(() => area.show(plainText, area.cursorPosition, area.cursorPosition))
                     }
                     root.text = RT.toWire(root.noteColorHex, pieces)
+                    return true
                 }
 
                 // Shows the note's text, as read from its file.
@@ -557,9 +566,11 @@ PlasmoidItem {
                     lastLength = length
                     if (settingText)
                         return
-                    // While a word is being composed, only it changed; it is handled once committed.
+                    // A key adds at most the one character before the cursor; anything else (a
+                    // paste, a drop, an input method's commit) is checked whole. While a word is
+                    // being composed, only it changed; it is handled once committed.
                     if (!inputMethodComposing) {
-                        if (keyChange && grew === 1)
+                        if (keyChange)
                             dropObjects(cursorPosition - 1, cursorPosition)
                         else if (root.loaded)
                             dropObjects(0, length)
@@ -648,6 +659,8 @@ PlasmoidItem {
                         note.format("italic")
                         event.accepted = true
                     } else if (event.matches(StandardKey.Paste)) {
+                        // A paste is checked whole, like one from the menu.
+                        keyChange = false
                         // Pasted rich text keeps only what a note can store, so it looks the
                         // same before and after the note is reopened.
                         Qt.callLater(area.cleanUp)

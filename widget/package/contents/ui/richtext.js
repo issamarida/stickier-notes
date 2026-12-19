@@ -434,12 +434,18 @@ function normalizePlain(text) {
     return text.replace(/\r\n/g, "\n").replace(/[\r\u2028\u2029]/g, "\n").replace(/\u00a0/g, " ").replace(NEVER_SENT, "")
 }
 
-// Positions of characters Qt's text box can't write out as HTML (see NEVER_SENT), last first.
+// Characters to take out of the text box itself: U+FFFC with no object behind it makes Qt
+// drop the words around it when it writes HTML, and the wire's own characters. Not U+FDD0 and
+// U+FDD1: in the box those mark a pasted table, and removing them deletes it.
+var REMOVE_FROM_BOX = /[\ufffc\u001e\u001f]/
+
+// Positions of those characters, last first.
 function objectPositions(text) {
     var out = []
+    if (!REMOVE_FROM_BOX.test(text))
+        return out
     for (var i = text.length - 1; i >= 0; i--) {
-        var c = text.charCodeAt(i)
-        if (c === 0xfffc || c === 0xfdd0 || c === 0xfdd1 || c === 0x1e || c === 0x1f)
+        if (REMOVE_FROM_BOX.test(text[i]))
             out.push(i)
     }
     return out
