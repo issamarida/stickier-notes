@@ -6,7 +6,7 @@
 //! typing never waits for the disk.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -215,7 +215,7 @@ fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
     // Makes the rename itself survive a power cut.
-    File::open(dir)?.sync_all()
+    fs::File::open(dir)?.sync_all()
 }
 
 #[cfg(not(unix))]
