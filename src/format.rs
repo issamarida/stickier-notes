@@ -5,13 +5,16 @@
 //! - Text colour, size and other highlight colours: `<span style="color: #c62828">…</span>`.
 //! - The note's own colour: a `color:` line in front matter at the top of the file.
 //!
-//! The guarantee is that whatever the note shows is exactly what it shows after a save and a
-//! reload: `parse(&to_markdown(doc)) == doc` for every document. Each line is first written
-//! with the readable markers above; if reading it back gives anything else (markers that
-//! would touch, a space at the edge of a bold word), that line is written with one
-//! `<span style>` per piece instead, which can't be misread. Text that only looks like
-//! formatting (`2 * 3`, `**` typed on purpose) is escaped with `\`, so opening an older
-//! plain note never makes parts of it bold or italic.
+//! The guarantee is that whatever the note shows is what it shows after a save and a reload:
+//! the same text, and the same formatting except that a space at the edge of a bold or italic
+//! stretch is written outside it (`**milk** `, not `**milk **`, which Markdown can't read as
+//! bold). Each line is written in the plainest form that reads back right: as typed, then
+//! with markers, then with `\` before text that would otherwise read as formatting, and
+//! last with one `<span style>` per piece, which can't be misread. So a plain line, such as
+//! `* a list item`, is written exactly as typed.
+//!
+//! `\` makes the next `*`, `=` or `<` literal, as in Markdown. Backslashes before anything
+//! else are text, so paths like `C:\\server\share` stay as they are.
 
 /// A colour as 0xRRGGBB.
 pub type Rgb = u32;
@@ -177,7 +180,15 @@ fn split_front_matter(text: &str) -> (Option<Rgb>, &str) {
         consumed += line.len() + ending.len();
         match n {
             0 if line == "---" && !ending.is_empty() => {}
-            _ if n > 0 && line == "---" => return (color, &text[consumed..]),
+            _ if n > 0 && line == "---" => {
+                let rest = &text[consumed..];
+                // Empty front matter is only written before text that would itself read as
+                // front matter (see `to_markdown`). Anywhere else the two lines are text.
+                if color.is_none() && !starts_like_front_matter(rest) {
+                    return (None, text);
+                }
+                return (color, rest);
+            }
             1 => {
                 let value = line
                     .strip_prefix("color:")
@@ -191,6 +202,10 @@ fn split_front_matter(text: &str) -> (Option<Rgb>, &str) {
         }
     }
     (None, text)
+}
+
+fn starts_like_front_matter(text: &str) -> bool {
+    text.starts_with("---\n") || text.starts_with("---\r")
 }
 
 fn parse_hex(text: &str) -> Option<Rgb> {
@@ -223,7 +238,7 @@ enum Token<'a> {
 
 /// The characters `\` makes literal.
 fn escapable(c: char) -> bool {
-    matches!(c, '\\' | '*' | '=' | '<')
+    matches!(c, '*' | '=' | '<')
 }
 
 fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
@@ -243,10 +258,24 @@ fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
 
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' if next_char(i + 1).is_some_and(escapable) => {
+            b'\\' => {
+                // Before `*`, `=` or `<`, backslashes come in pairs that each stand for one,
+                // and an odd one out makes that character text. Before anything else they are
+                // all text.
+                let n = bytes[i..].iter().take_while(|&&b| b == b'\\').count();
+                if !next_char(i + n).is_some_and(escapable) {
+                    i += n;
+                    continue;
+                }
                 flush(&mut tokens, text_from, i);
-                tokens.push(Token::Text(&line[i + 1..i + 2]));
-                i += 2;
+                if n >= 2 {
+                    tokens.push(Token::Text(&line[i..i + n / 2]));
+                }
+                i += n;
+                if n % 2 == 1 {
+                    tokens.push(Token::Text(&line[i..i + 1]));
+                    i += 1;
+                }
                 text_from = i;
             }
             c @ (b'*' | b'=') => {
@@ -450,15 +479,6 @@ fn span_open(text: &str) -> Option<(usize, Style)> {
 /// Writes a note file that `parse` reads back as exactly `doc`.
 pub fn to_markdown(doc: &Doc) -> String {
     let mut out = String::with_capacity(doc.text.len() + 16);
-    // Front matter whenever the note has a colour, and also when its text would otherwise be
-    // read as front matter.
-    if doc.color.is_some() || doc.text.starts_with("---\n") || doc.text.starts_with("---\r") {
-        out.push_str("---\n");
-        if let Some(c) = doc.color {
-            out.push_str(&format!("color: \"#{c:06x}\"\n"));
-        }
-        out.push_str("---\n");
-    }
     // Group the pieces by line.
     let mut line: Vec<(Style, &str)> = Vec::new();
     for (style, piece) in doc.pieces() {
@@ -483,6 +503,18 @@ pub fn to_markdown(doc: &Doc) -> String {
         }
     }
     write_line(&line, &mut out);
+    // Front matter whenever the note has a colour, and also when the text would otherwise be
+    // read as front matter.
+    let reads_as_front_matter = split_front_matter(&out).1.len() != out.len();
+    if doc.color.is_none() && !reads_as_front_matter {
+        return out;
+    }
+    let mut head = String::from("---\n");
+    if let Some(c) = doc.color {
+        head.push_str(&format!("color: \"#{c:06x}\"\n"));
+    }
+    head.push_str("---\n");
+    out.insert_str(0, &head);
     out
 }
 
@@ -490,28 +522,91 @@ fn write_line(pieces: &[(Style, &str)], out: &mut String) {
     if pieces.is_empty() {
         return;
     }
-    if pieces.iter().all(|(s, _)| s.is_plain()) && !pieces.iter().any(|(_, t)| needs_care(t)) {
-        for (_, t) in pieces {
-            out.push_str(t);
+    if pieces.iter().all(|(s, _)| s.is_plain()) {
+        let text: String = pieces.iter().map(|(_, t)| *t).collect();
+        // Most lines: nothing in them could read as formatting.
+        if !text.contains(['\\', '*', '=', '<']) || reads_as(&text, &line_doc(pieces)) {
+            out.push_str(&text);
+            return;
         }
-        return;
     }
-    let readable = readable_line(pieces);
-    let mut check = Doc::default();
-    parse_line(&readable, &mut check);
-    let mut want = Doc::default();
-    for (style, text) in pieces {
-        want.push(text, *style);
+    let loose = loosen(pieces);
+    let pieces = loose.pieces();
+    let want = line_doc(&pieces);
+    for escape in [Escape::Needed, Escape::Careful] {
+        let line = readable_line(&pieces, escape);
+        if reads_as(&line, &want) {
+            out.push_str(&line);
+            return;
+        }
     }
-    if check == want {
-        out.push_str(&readable);
-    } else {
-        safe_line(pieces, out);
-    }
+    let mut line = String::new();
+    safe_line(&pieces, &mut line);
+    debug_assert!(reads_as(&line, &want), "{line:?}");
+    out.push_str(&line);
 }
 
-fn needs_care(text: &str) -> bool {
-    text.contains(['\\', '*', '=', '<'])
+fn line_doc(pieces: &[(Style, &str)]) -> Doc {
+    let mut doc = Doc::default();
+    for (style, text) in pieces {
+        doc.push(text, *style);
+    }
+    doc
+}
+
+fn reads_as(line: &str, want: &Doc) -> bool {
+    let mut doc = Doc::default();
+    parse_line(line, &mut doc);
+    doc == *want
+}
+
+/// The line with bold and italic taken off spaces at the edge of a bold or italic stretch,
+/// where Markdown can't put them and nobody can see them. A run of spaces stays bold only
+/// when the text on both sides of it, and all of it, is bold (the same for italic).
+fn loosen(pieces: &[(Style, &str)]) -> Doc {
+    // Most lines: no bold or italic piece starts or ends with a space.
+    let edge = |t: &str| t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace);
+    if !pieces.iter().any(|(s, t)| (s.bold || s.italic) && edge(t)) {
+        return line_doc(pieces);
+    }
+    let chars: Vec<(char, Style)> = pieces
+        .iter()
+        .flat_map(|&(style, text)| text.chars().map(move |c| (c, style)))
+        .collect();
+    let mut styles: Vec<Style> = chars.iter().map(|&(_, s)| s).collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].0.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i].0.is_whitespace() {
+            i += 1;
+        }
+        // The spaces with the characters either side of them.
+        let around = &chars[start.saturating_sub(1)..(i + 1).min(chars.len())];
+        let inside = start > 0 && i < chars.len();
+        let bold = inside && around.iter().all(|c| c.1.bold);
+        let italic = inside && around.iter().all(|c| c.1.italic);
+        for style in &mut styles[start..i] {
+            style.bold &= bold;
+            style.italic &= italic;
+        }
+    }
+    let mut doc = Doc::default();
+    let mut text = String::new();
+    let mut current = styles.first().copied().unwrap_or_default();
+    for (&(c, _), &style) in chars.iter().zip(&styles) {
+        if style != current {
+            doc.push(&text, current);
+            text.clear();
+            current = style;
+        }
+        text.push(c);
+    }
+    doc.push(&text, current);
+    doc
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -587,20 +682,37 @@ fn span_tag(style: Style, out: &mut String) {
     out.push_str("\">");
 }
 
-fn readable_line(pieces: &[(Style, &str)]) -> String {
+/// How much of a piece's text gets a `\` in front.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escape {
+    /// Nothing: the text as typed.
+    Needed,
+    /// `*`, `=` and `<` where they could start or end formatting.
+    Careful,
+    /// Every `*`, `=` and `<`.
+    All,
+}
+
+/// The line with markers. Formatting still open from the piece before stays open where the
+/// next piece has it too, so italic around a bold word is `*a **b** c*`.
+fn readable_line(pieces: &[(Style, &str)], escape: Escape) -> String {
     let mut out = String::new();
     let mut open: Vec<Marker> = Vec::new();
-    for (style, text) in pieces {
+    for (k, (style, text)) in pieces.iter().enumerate() {
         let want = markers(*style);
-        let common = open.iter().zip(&want).take_while(|(a, b)| a == b).count();
-        for &m in open[common..].iter().rev() {
+        let keep = open.iter().take_while(|m| want.contains(m)).count();
+        for &m in open[keep..].iter().rev() {
             close_marker(m, &mut out);
         }
-        for &m in &want[common..] {
-            open_marker(m, &mut out);
+        open.truncate(keep);
+        for m in want {
+            if !open.contains(&m) {
+                open_marker(m, &mut out);
+                open.push(m);
+            }
         }
-        open = want;
-        escape_readable(text, &mut out);
+        let marker_follows = k + 1 < pieces.len() || !open.is_empty();
+        escape_text(text, escape, marker_follows, &mut out);
     }
     for &m in open.iter().rev() {
         close_marker(m, &mut out);
@@ -608,12 +720,24 @@ fn readable_line(pieces: &[(Style, &str)]) -> String {
     out
 }
 
-/// Escapes only what could be read as formatting, so plain text stays as typed.
-fn escape_readable(text: &str, out: &mut String) {
+/// Writes a piece's text. Backslashes are doubled where a `*`, `=` or `<` comes next in the
+/// file (`marker_follows` says whether one comes right after the piece), so they read back
+/// as text.
+fn escape_text(text: &str, escape: Escape, marker_follows: bool, out: &mut String) {
     let mut iter = text.char_indices().peekable();
     let mut before: Option<char> = None;
     while let Some((i, c)) = iter.next() {
         match c {
+            '\\' => {
+                let mut n = 1;
+                while iter.next_if(|&(_, x)| x == '\\').is_some() {
+                    n += 1;
+                }
+                let special = iter.peek().map_or(marker_follows, |&(_, x)| escapable(x));
+                for _ in 0..if special { 2 * n } else { n } {
+                    out.push('\\');
+                }
+            }
             '*' | '=' => {
                 let mut run = 1;
                 while iter.next_if(|&(_, x)| x == c).is_some() {
@@ -625,15 +749,23 @@ fn escape_readable(text: &str, out: &mut String) {
                 let spaced = before.is_some_and(char::is_whitespace)
                     && after.is_some_and(char::is_whitespace);
                 let lone_eq = c == '=' && run == 1 && before.is_some() && after.is_some();
+                let literal = match escape {
+                    Escape::Needed => true,
+                    Escape::Careful => spaced || lone_eq,
+                    Escape::All => false,
+                };
                 for _ in 0..run {
-                    if !(spaced || lone_eq) {
+                    if !literal {
                         out.push('\\');
                     }
                     out.push(c);
                 }
             }
-            '\\' if iter.peek().is_none_or(|&(_, n)| escapable(n)) => out.push_str("\\\\"),
-            '<' if span_open(&text[i..]).is_some() => out.push_str("\\<"),
+            '<' if escape == Escape::All
+                || (escape == Escape::Careful && span_open(&text[i..]).is_some()) =>
+            {
+                out.push_str("\\<")
+            }
             _ => out.push(c),
         }
         before = Some(c);
@@ -642,16 +774,13 @@ fn escape_readable(text: &str, out: &mut String) {
 
 /// One `<span>` per styled piece and every special character escaped: always read back as is.
 fn safe_line(pieces: &[(Style, &str)], out: &mut String) {
-    for (style, text) in pieces {
+    for (k, (style, text)) in pieces.iter().enumerate() {
         if !style.is_plain() {
             span_tag(*style, out);
         }
-        for c in text.chars() {
-            if escapable(c) {
-                out.push('\\');
-            }
-            out.push(c);
-        }
+        // A `</span>` or the next piece's `<span>` comes next.
+        let marker_follows = !style.is_plain() || k + 1 < pieces.len();
+        escape_text(text, Escape::All, marker_follows, out);
         if !style.is_plain() {
             out.push_str("</span>");
         }
@@ -668,6 +797,12 @@ fn safe_line(pieces: &[(Style, &str)], out: &mut String) {
 
 const PIECE: char = '\u{1e}';
 const STYLE_END: char = '\u{1f}';
+
+/// The two characters the wire format is built from, which note text never carries to the
+/// widget.
+pub fn is_wire_char(c: char) -> bool {
+    c == PIECE || c == STYLE_END
+}
 
 pub fn to_wire(doc: &Doc) -> String {
     let mut out = String::with_capacity(doc.text.len() + 16);
@@ -694,7 +829,7 @@ pub fn to_wire(doc: &Doc) -> String {
         }
         out.push_str(&tokens.join(","));
         out.push(STYLE_END);
-        out.push_str(text);
+        out.extend(text.chars().filter(|&c| !is_wire_char(c)));
     }
     out
 }
@@ -752,10 +887,50 @@ mod tests {
         }
         d
     }
+    /// `d` with bold and italic taken off spaces at the edge of bold or italic, as written.
+    fn loosened(d: &Doc) -> Doc {
+        let mut out = Doc {
+            color: d.color,
+            ..Doc::default()
+        };
+        let mut line: Vec<(Style, &str)> = Vec::new();
+        let flush = |line: &mut Vec<(Style, &str)>, out: &mut Doc| {
+            for (style, text) in loosen(line).pieces() {
+                out.push(text, style);
+            }
+            line.clear();
+        };
+        for (style, piece) in d.pieces() {
+            let mut rest = piece;
+            while let Some(i) = rest.find(is_break) {
+                if i > 0 {
+                    line.push((style, &rest[..i]));
+                }
+                flush(&mut line, &mut out);
+                let len = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+                out.push(&rest[i..i + len], Style::PLAIN);
+                rest = &rest[i + len..];
+            }
+            if !rest.is_empty() {
+                line.push((style, rest));
+            }
+        }
+        flush(&mut line, &mut out);
+        out
+    }
+
+    /// Saves and reopens `d`: it must look the same, and saving again must change nothing.
     fn round_trip(d: &Doc) -> String {
         let md = to_markdown(d);
-        assert_eq!(&parse(&md), d, "markdown was {md:?}");
+        let back = parse(&md);
+        assert_eq!(back, loosened(d), "markdown was {md:?}");
+        assert_eq!(to_markdown(&back), md, "a second save changed the file");
         md
+    }
+
+    /// Opening and saving a file leaves it as it was.
+    fn kept(md: &str) {
+        assert_eq!(to_markdown(&parse(md)), md, "{md:?} was rewritten");
     }
 
     #[test]
@@ -803,9 +978,97 @@ mod tests {
     }
 
     #[test]
-    fn a_space_at_the_edge_of_bold_falls_back_to_a_span() {
+    fn a_space_at_the_edge_of_bold_is_written_outside_it() {
         let md = round_trip(&doc(&[("a", Style::PLAIN), (" b ", bold())]));
-        assert_eq!(md, "a<span style=\"font-weight: bold\"> b </span>");
+        assert_eq!(md, "a **b** ");
+        let md = round_trip(&doc(&[("buy ", bold()), ("milk", Style::PLAIN)]));
+        assert_eq!(md, "**buy** milk");
+        // Between two bold words the space stays bold, so the words share one marker.
+        let md = round_trip(&doc(&[("a", bold()), (" ", bold()), ("b", bold())]));
+        assert_eq!(md, "**a b**");
+        // A highlighted space is visible, so it keeps its highlight.
+        let mark = Style {
+            highlight: Some(DEFAULT_HIGHLIGHT),
+            bold: true,
+            ..Style::PLAIN
+        };
+        let md = round_trip(&doc(&[("a ", mark), ("b", Style::PLAIN)]));
+        assert!(md.ends_with("<span style=\"background-color: #ffd54f\"> </span>b"));
+    }
+
+    #[test]
+    fn italic_around_a_bold_word_stays_markdown() {
+        let both = Style {
+            bold: true,
+            italic: true,
+            ..Style::PLAIN
+        };
+        let md = round_trip(&doc(&[
+            ("call ", italic()),
+            ("Anna", both),
+            (" today", italic()),
+        ]));
+        assert_eq!(md, "*call **Anna** today*");
+        kept("*a **b** c*");
+        kept("2 * 3 = **6**");
+    }
+
+    #[test]
+    fn backslashes_stay_as_typed() {
+        for md in [
+            "\\\\server\\share\\file.txt",
+            "printf(\"a\\\\n\");",
+            "C:\\Users\\",
+            "ends with \\",
+            "a \\ b",
+        ] {
+            assert_eq!(parse(md).text, md);
+            kept(md);
+        }
+        // Before `*`, `=` or `<` a backslash is an escape, as in Markdown.
+        assert_eq!(parse("\\*not italic\\*").text, "*not italic*");
+        assert_eq!(parse("\\\\*").text, "\\*");
+        // Text with backslashes next to formatting survives.
+        round_trip(&doc(&[
+            ("a\\", bold()),
+            ("\\b", italic()),
+            ("\\", Style::PLAIN),
+        ]));
+        round_trip(&doc(&[("\\*", Style::PLAIN), ("\\", bold())]));
+    }
+
+    #[test]
+    fn plain_lines_that_look_like_markdown_are_kept() {
+        for md in [
+            "* a list item\n* another",
+            "== heading ==",
+            "price: 5*",
+            "** not bold",
+            "a == b",
+            "x < y and <b>",
+            "x\r\n* y\r\n",
+        ] {
+            kept(md);
+        }
+    }
+
+    #[test]
+    fn two_dashed_lines_at_the_top_are_text() {
+        for md in ["---\n---\nhello", "---\r\n---\r\n", "---\n---"] {
+            assert_eq!(parse(md).text, md);
+            kept(md);
+        }
+    }
+
+    #[test]
+    fn wire_characters_never_reach_the_widget() {
+        let d = doc(&[
+            ("hello\u{1e}world\u{1f} and more", Style::PLAIN),
+            ("b", bold()),
+        ]);
+        let back = from_wire(&to_wire(&d)).unwrap();
+        assert_eq!(back.text, "helloworld and moreb");
+        assert_eq!(back.runs.len(), 1);
     }
 
     #[test]
@@ -983,7 +1246,7 @@ mod tests {
         let mut rng = Rng(0x9e3779b97f4a7c15);
         let chars = [
             "a", "b", " ", "*", "**", "=", "==", "\\", "<", "<span", "</span>", ">", "\n", "\r\n",
-            "é", "🙂", "_", "#", "-", "---\n", "\"",
+            "é", "🙂", "_", "#", "-", "---\n", "\"", "\\\\", "\\*", "\t",
         ];
         let styles = [
             Style::PLAIN,
@@ -1027,6 +1290,14 @@ mod tests {
             }
             round_trip(&d);
             assert_eq!(from_wire(&to_wire(&d)).unwrap(), d);
+            // A file written by hand from the same pieces opens and saves without loss of
+            // text, and a second save keeps the first one's file.
+            let md: String = d.text.clone();
+            let opened = parse(&md);
+            assert_eq!(
+                to_markdown(&parse(&to_markdown(&opened))),
+                to_markdown(&opened)
+            );
         }
     }
 }

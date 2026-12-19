@@ -87,3 +87,8 @@ test("pasted HTML keeps its text and the formatting the note supports", () => {
     assert.equal(rt.plainText(pieces), "Title\none\ntwo link\ncell")
     assert.equal(pieces[0].style.s, 32)
 })
+
+test("the wire's own characters never reach the program", () => {
+    const wire = rt.toWire("", [{ text: "a\u001eb\u001fc", style: style({}) }])
+    assert.deepEqual(rt.fromWire(wire).pieces, [{ text: "abc", style: style({}) }])
+})

@@ -41,13 +41,17 @@ PlasmoidItem {
     property string error: ""
     property string notice: ""      // not an error, such as a conflict copy; click to dismiss
     property bool replacing: false  // true while text from the file replaces what's shown
+    // Typed into the box but not yet copied into `text`. Reading the whole box is only done
+    // when a save is due, not on every key, so a long note stays quick to type in.
+    property bool boxEdited: false
+    property var flushBox: null     // copies the box into `text`; set by the box
     property int editCount: 0
     property int readCount: 0      // numbers each read, so only the newest reply is used
     signal replacedFromDisk()
     // A function, not a bound property: a binding can still hold its old value inside a
     // change handler that runs before it updates, which once skipped the save after a key.
     function isDirty() {
-        return loaded && text !== savedText
+        return loaded && (boxEdited || text !== savedText)
     }
 
     // Every command carries this widget's id and a random token: Plasma merges identical
@@ -113,7 +117,7 @@ PlasmoidItem {
         const editsAtRequest = editCount
         readCount += 1
         const thisRead = readCount
-        run("read " + quote(Plasmoid.configuration.notePath), (code, out, err) => {
+        run("read-styled " + quote(Plasmoid.configuration.notePath), (code, out, err) => {
             // A newer read was asked for after this one: its reply decides, not this older one.
             if (thisRead !== readCount)
                 return
@@ -155,6 +159,13 @@ PlasmoidItem {
     function save() {
         if (!loaded || saving || !isDirty())
             return
+        if (boxEdited) {
+            if (flushBox)
+                flushBox()
+            boxEdited = false
+        }
+        if (!isDirty())
+            return
         const snapshot = text
         const parts = []
         try {
@@ -182,7 +193,7 @@ PlasmoidItem {
         const expect = fingerprint || "any"
         // Names this save's staging file, so the parts of two saves can never mix.
         const saveId = token.replace(/[^A-Za-z0-9_-]/g, "_") + "-" + commandCount
-        const send = n => run("write " + path + " " + expect + " " + saveId + " " + n + " " + parts.length + " '" + parts[n] + "'", (code, out, err) => {
+        const send = n => run("write-styled " + path + " " + expect + " " + saveId + " " + n + " " + parts.length + " '" + parts[n] + "'", (code, out, err) => {
             if (code !== 0) {
                 saving = false
                 error = failure(code, err, "Not saved")
@@ -464,8 +475,10 @@ PlasmoidItem {
 
                 // The note's text from what the box shows.
                 function sync() {
-                    if (root.loaded)
-                        root.text = RT.toWire(root.noteColorHex, RT.fromHtml(text, root.textColor))
+                    if (!root.loaded)
+                        return
+                    root.boxEdited = false
+                    root.text = RT.toWire(root.noteColorHex, RT.fromHtml(text, root.textColor))
                 }
 
                 // Shows the note's text, as read from its file.
@@ -493,15 +506,30 @@ PlasmoidItem {
                     if (settingText)
                         return
                     history.edited()
-                    if (note.typing && length > note.typingLength
-                            && cursorPosition - (length - note.typingLength) === note.typingAt)
+                    // Deleting drops a style chosen for typing, like moving away does.
+                    if (note.typing && length <= note.typingLength)
+                        note.typing = null
+                    if (root.loaded) {
+                        root.boxEdited = true
+                        root.editCount += 1
+                        saveSoon.restart()
+                    }
+                    if (note.typing && cursorPosition - (length - note.typingLength) === note.typingAt)
                         Qt.callLater(applyTyping)
-                    else
-                        Qt.callLater(sync)
                     Qt.callLater(note.refreshShown)
                 }
-                Component.onCompleted: showNote()
-                Component.onDestruction: sync()
+                // This box's own copy function, so a box closing never unsets a newer box's.
+                property var flush: null
+                Component.onCompleted: {
+                    flush = () => sync()
+                    root.flushBox = flush
+                    showNote()
+                }
+                Component.onDestruction: {
+                    sync()
+                    if (root.flushBox === flush)
+                        root.flushBox = null
+                }
                 textFormat: TextEdit.RichText
                 wrapMode: TextEdit.Wrap
                 readOnly: !root.loaded
@@ -583,8 +611,12 @@ PlasmoidItem {
                         if (!state)
                             return
                         undoStack.push(state)
-                        if (undoStack.length > 200)
-                            undoStack.shift()
+                        // At most 200 steps, and at most about 16 MB of them in a long note.
+                        let size = 0
+                        for (const s of undoStack)
+                            size += s.html.length
+                        while (undoStack.length > 1 && (undoStack.length > 200 || size > 8000000))
+                            size -= undoStack.shift().html.length
                         redoStack = []
                     }
                     function endTyping() {

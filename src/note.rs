@@ -27,21 +27,28 @@ enum EditKind {
 /// The styled parts of one line: byte ranges and indices into `Note::styles`, plain parts left
 /// out.
 type LineStyles = Vec<(Range<usize>, usize)>;
-/// The formatting of every line that has any, by line number.
-type Snapshot = Vec<(usize, LineStyles)>;
+/// The formatting of the lines an edit touches, from line `first` on. Only those lines are
+/// kept, so an undo step costs the same in a long note as in a short one.
+struct Region {
+    first: usize,
+    lines: Vec<LineStyles>,
+}
 
 struct UndoEntry {
     change: Change,
     kind: EditKind,
     at: Instant,
-    /// How the text was formatted before this entry's first edit.
-    before: Snapshot,
+    /// How the touched lines were formatted before this entry's first edit.
+    before: Region,
+    /// How many lines the note had before it, to find the touched lines after it.
+    lines_before: usize,
 }
 
 struct RedoEntry {
     change: Change,
-    before: Snapshot,
-    after: Snapshot,
+    before: Region,
+    after: Region,
+    lines_before: usize,
 }
 
 /// A toolbar or shortcut action on the selection, or on what is typed next.
@@ -299,28 +306,42 @@ impl Note {
         list
     }
 
-    fn snapshot(&self) -> Snapshot {
-        self.editor.with_buffer(|buffer| {
-            buffer
+    fn line_count(&self) -> usize {
+        self.editor.with_buffer(|b| b.lines.len())
+    }
+
+    /// The formatting of `count` lines from line `first` on.
+    fn region(&self, first: usize, count: usize) -> Region {
+        self.editor.with_buffer(|buffer| Region {
+            first,
+            lines: buffer
                 .lines
                 .iter()
-                .enumerate()
-                .map(|(i, line)| (i, self.line_styles(line)))
-                .filter(|(_, styles)| !styles.is_empty())
-                .collect()
+                .skip(first)
+                .take(count)
+                .map(|line| self.line_styles(line))
+                .collect(),
         })
     }
 
-    fn restore(&mut self, snapshot: &Snapshot) {
-        let count = self.editor.with_buffer(|b| b.lines.len());
-        let mut lists: Vec<AttrsList> = vec![self.attrs_list(&Vec::new()); count];
-        for (i, styles) in snapshot {
-            if let Some(list) = lists.get_mut(*i) {
-                *list = self.attrs_list(styles);
-            }
+    /// The lines an edit at the cursor or selection can touch: those, and one line either
+    /// side for a Backspace or Delete that joins two lines.
+    fn edit_region(&self) -> Region {
+        let cursor = self.editor.cursor();
+        let (mut lo, mut hi) = (cursor.line, cursor.line);
+        if let Some((a, b)) = self.editor.selection_bounds() {
+            lo = lo.min(a.line);
+            hi = hi.max(b.line);
         }
+        let last = self.line_count().saturating_sub(1);
+        let first = lo.saturating_sub(1);
+        self.region(first, (hi + 1).min(last) + 1 - first)
+    }
+
+    fn restore(&mut self, region: &Region) {
+        let lists: Vec<AttrsList> = region.lines.iter().map(|s| self.attrs_list(s)).collect();
         self.editor.with_buffer_mut(|buffer| {
-            for (line, list) in buffer.lines.iter_mut().zip(lists) {
+            for (line, list) in buffer.lines.iter_mut().skip(region.first).zip(lists) {
                 line.set_attrs_list(list);
             }
         });
@@ -343,12 +364,24 @@ impl Note {
 
     fn record(&mut self, kind: EditKind, edit: impl FnOnce(&mut Editor<'static>)) {
         let now = Instant::now();
+        let line = self.editor.cursor().line;
+        // Typing joins the step before only on the lines that step saved, so undo and redo
+        // can put their formatting back.
         let joins = self.undo.last().is_some_and(|last| {
             kind == EditKind::Typing
                 && last.kind == EditKind::Typing
                 && now.duration_since(last.at) < TYPING_GROUP
+                && (last.before.first..last.before.first + last.before.lines.len()).contains(&line)
         });
-        let before = if joins { Vec::new() } else { self.snapshot() };
+        let lines_before = self.line_count();
+        let before = if joins {
+            Region {
+                first: 0,
+                lines: Vec::new(),
+            }
+        } else {
+            self.edit_region()
+        };
         self.editor.start_change();
         edit(&mut self.editor);
         let Some(change) = self.editor.finish_change() else {
@@ -369,14 +402,30 @@ impl Note {
             kind,
             at: now,
             before,
+            lines_before,
         });
     }
 
-    /// The attributes for text typed now: the chosen typing style, if any.
+    /// The attributes for text typed now: the chosen typing style, if any. At the start of a
+    /// line, text takes the style of the text after it (the editor would give it the line's
+    /// default), so it matches what the toolbar shows.
     fn typing_attrs(&mut self) -> Option<AttrsList> {
-        let style = self.typing.take()?;
-        let index = intern(&mut self.styles, style);
-        Some(AttrsList::new(&self.attrs_for(index)))
+        let index = match self.typing.take() {
+            Some(style) => intern(&mut self.styles, style),
+            None => {
+                let cursor = self.editor.cursor();
+                if cursor.index != 0 || self.selected().is_some() {
+                    return None;
+                }
+                self.editor.with_buffer(|b| {
+                    let line = b.lines.get(cursor.line)?;
+                    (!line.text().is_empty()).then(|| line.attrs_list().get_span(0).metadata)
+                })?
+            }
+        };
+        Some(AttrsList::new(
+            &self.attrs_for(index.min(self.styles.len() - 1)),
+        ))
     }
 
     /// Types text at the cursor, replacing any selection.
@@ -388,7 +437,11 @@ impl Note {
         if text.is_empty() {
             return;
         }
-        let kind = if text.chars().count() == 1 && !text.contains(char::is_whitespace) {
+        // Typing over a selection deletes it, so it is a step of its own.
+        let kind = if text.chars().count() == 1
+            && !text.contains(char::is_whitespace)
+            && self.selected().is_none()
+        {
             EditKind::Typing
         } else {
             EditKind::Other
@@ -401,7 +454,12 @@ impl Note {
 
     /// Inserts pasted text in one step, replacing any selection.
     pub fn paste(&mut self, text: &str) {
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text: String = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|&c| !format::is_wire_char(c))
+            .collect();
         let attrs = self.typing_attrs();
         self.record(EditKind::Other, |editor| {
             editor.insert_string(&text, attrs);
@@ -553,7 +611,8 @@ impl Note {
             self.typing = Some(format.apply(self.cursor_style(), on));
             return false;
         };
-        let before = self.snapshot();
+        let before = self.region(start.line, end.line + 1 - start.line);
+        let lines_before = self.line_count();
         let lines: Vec<(usize, LineStyles)> = self.editor.with_buffer(|buffer| {
             (start.line..=end.line)
                 .map(|i| (i, self.line_styles(&buffer.lines[i])))
@@ -607,6 +666,7 @@ impl Note {
             kind: EditKind::Other,
             at: Instant::now(),
             before,
+            lines_before,
         });
         self.redo.clear();
         self.revision += 1;
@@ -630,7 +690,11 @@ impl Note {
     pub fn undo(&mut self) {
         let Some(entry) = self.undo.pop() else { return };
         self.typing = None;
-        let after = self.snapshot();
+        // The touched lines as they are now, after the edit: as many as before it, plus the
+        // lines it added (or minus those it joined).
+        let count =
+            (entry.before.lines.len() + self.line_count()).saturating_sub(entry.lines_before);
+        let after = self.region(entry.before.first, count);
         let mut reverse = entry.change.clone();
         reverse.reverse();
         self.editor.set_selection(Selection::None);
@@ -640,6 +704,7 @@ impl Note {
             change: entry.change,
             before: entry.before,
             after,
+            lines_before: entry.lines_before,
         });
         self.revision += 1;
     }
@@ -657,6 +722,7 @@ impl Note {
             kind: EditKind::Other,
             at: Instant::now(),
             before: entry.before,
+            lines_before: entry.lines_before,
         });
         self.revision += 1;
     }
@@ -855,10 +921,7 @@ pub(crate) mod tests {
         type_str(&mut n, fs, " bold");
         n.format(Format::Bold);
         type_str(&mut n, fs, " plain");
-        assert_eq!(
-            n.markdown(),
-            "word<span style=\"font-weight: bold\"> bold</span> plain"
-        );
+        assert_eq!(n.markdown(), "word **bold** plain");
     }
 
     #[test]
@@ -948,5 +1011,70 @@ pub(crate) mod tests {
         let md = n.markdown();
         n.relayout(fs, Metrics::new(32.0, 44.0));
         assert_eq!(n.markdown(), md);
+    }
+
+    #[test]
+    fn undo_and_redo_of_line_joins_and_splits_keep_formatting() {
+        let fs = &mut font_system();
+        let start = "**one**\n*two* ==x==\nthree";
+        let mut n = note(fs, start);
+        // Join line 3 onto line 2 with Backspace, then line 2 onto line 1.
+        n.editor().set_cursor(Cursor::new(2, 0));
+        n.edit(fs, Action::Backspace);
+        n.editor().set_cursor(Cursor::new(1, 0));
+        n.edit(fs, Action::Backspace);
+        let joined = n.markdown();
+        assert_eq!(joined, "**one***two* ==x==three");
+        // Split a formatted line with Enter in the middle of bold text.
+        n.editor().set_cursor(Cursor::new(0, 2));
+        n.edit(fs, Action::Enter);
+        let split = n.markdown();
+        assert_eq!(split, "**on**\n**e***two* ==x==three");
+        n.undo();
+        assert_eq!(n.markdown(), joined);
+        n.undo();
+        n.undo();
+        assert_eq!(n.markdown(), start);
+        n.redo();
+        n.redo();
+        assert_eq!(n.markdown(), joined);
+        n.redo();
+        assert_eq!(n.markdown(), split);
+    }
+
+    #[test]
+    fn an_undo_step_keeps_only_the_lines_it_touched() {
+        let fs = &mut font_system();
+        let long: String = (0..2000).map(|i| format!("**line** {i}\n")).collect();
+        let mut n = note(fs, &long);
+        n.editor().set_cursor(Cursor::new(1000, 4));
+        type_str(&mut n, fs, " a b");
+        n.edit(fs, Action::Backspace);
+        assert!(n.undo.iter().all(|e| e.before.lines.len() <= 3));
+        let md = n.markdown();
+        n.undo();
+        n.redo();
+        assert_eq!(n.markdown(), md);
+        assert!(n.redo.is_empty());
+        n.undo();
+        assert!(n.redo.iter().all(|e| e.after.lines.len() <= 3));
+    }
+
+    #[test]
+    fn typing_at_the_start_of_a_line_takes_the_style_after_it() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "**bold** word");
+        n.editor().set_cursor(Cursor::new(0, 0));
+        assert!(n.shown_style().bold);
+        type_str(&mut n, fs, "X");
+        assert_eq!(n.markdown(), "**Xbold** word");
+    }
+
+    #[test]
+    fn pasted_wire_characters_are_dropped() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "");
+        n.paste("a\u{1e}b\u{1f}c");
+        assert_eq!(n.text(), "abc");
     }
 }

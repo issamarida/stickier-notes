@@ -106,7 +106,7 @@ function toWire(color, pieces) {
     var out = color || ""
     var list = canonical(pieces)
     for (var k = 0; k < list.length; k++)
-        out += PIECE + styleTokens(list[k].style) + STYLE_END + list[k].text
+        out += PIECE + styleTokens(list[k].style) + STYLE_END + list[k].text.replace(/[\u001e\u001f]/g, "")
     return out
 }
 
