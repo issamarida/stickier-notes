@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 
 const src = readFileSync(new URL("../package/contents/ui/richtext.js", import.meta.url), "utf8")
-const names = ["plain", "normalizeWire", "samePlainText", "toWire", "fromWire", "fromHtml", "toHtml", "restyle", "shownStyle", "styleAt", "changeFor", "plainText", "canonical"]
+const names = ["plain", "normalizeWire", "samePlainText", "objectPositions", "normalizePlain", "toWire", "fromWire", "fromHtml", "toHtml", "restyle", "shownStyle", "styleAt", "changeFor", "plainText", "canonical"]
 const rt = new Function(src.replace(/^\.pragma library$/m, "") + `\nreturn { ${names.join(", ")} }`)()
 
 const style = (o) => Object.assign(rt.plain(), o)
@@ -101,4 +101,9 @@ test("characters Qt treats as objects never reach the text box", () => {
 test("the save check compares characters, not how Qt spells line breaks", () => {
     assert.ok(rt.samePlainText("a\u2029b\u00a0c", "a\nb c"))
     assert.ok(!rt.samePlainText("first para\u2029before bold mid\ufffcafter", "first para\nbefore bold"))
+})
+
+test("finds the characters to remove from the box, last first", () => {
+    assert.deepEqual(rt.objectPositions("a\ufffcb\ufdd0c\u001e"), [5, 3, 1])
+    assert.equal(rt.normalizePlain("a\u2029b\u00a0c\ufffc"), "a\nb c")
 })

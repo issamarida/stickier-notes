@@ -425,10 +425,24 @@ function normalizeWire(wire) {
 // Whether the box's plain text (from getText) and the pieces' text are the same characters,
 // allowing for what the note normalises (Qt's paragraph separators, NBSP, NEVER_SENT).
 function samePlainText(shown, saved) {
-    var norm = function (t) {
-        return t.replace(/\r\n/g, "\n").replace(/[\r\u2028\u2029]/g, "\n").replace(/\u00a0/g, " ").replace(NEVER_SENT, "")
+    return normalizePlain(shown) === normalizePlain(saved)
+}
+
+// Plain text as a note stores it: "\n" for every line break (Qt's paragraph separators too),
+// a space for NBSP, and nothing from NEVER_SENT.
+function normalizePlain(text) {
+    return text.replace(/\r\n/g, "\n").replace(/[\r\u2028\u2029]/g, "\n").replace(/\u00a0/g, " ").replace(NEVER_SENT, "")
+}
+
+// Positions of characters Qt's text box can't write out as HTML (see NEVER_SENT), last first.
+function objectPositions(text) {
+    var out = []
+    for (var i = text.length - 1; i >= 0; i--) {
+        var c = text.charCodeAt(i)
+        if (c === 0xfffc || c === 0xfdd0 || c === 0xfdd1 || c === 0x1e || c === 0x1f)
+            out.push(i)
     }
-    return norm(shown) === norm(saved)
+    return out
 }
 
 // The note colour at the start of a wire string ("" for the default).

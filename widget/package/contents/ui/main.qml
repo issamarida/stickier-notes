@@ -489,7 +489,7 @@ PlasmoidItem {
                     // leaves some out, the text is saved without its formatting rather than lost.
                     const shown = getText(0, length)
                     if (!RT.samePlainText(shown, RT.plainText(pieces))) {
-                        pieces = [{ text: shown, style: RT.plain() }]
+                        pieces = [{ text: RT.normalizePlain(shown), style: RT.plain() }]
                         root.notice = "Part of this note's formatting couldn't be read, so it was saved without formatting."
                         // Show it as saved, so the box and the file agree again.
                         const plainText = pieces
@@ -534,7 +534,22 @@ PlasmoidItem {
                 // Keeps only what a note can store, so the box looks the same before and after
                 // the note is reopened, and its positions match the saved text.
                 function cleanUp() {
+                    // Never while a word is being composed with an input method: it would wipe it.
+                    if (inputMethodComposing)
+                        return
                     show(RT.fromHtml(text, root.textColor), cursorPosition, cursorPosition)
+                }
+
+                // Removes characters Qt can't write out as HTML (a U+FFFC with no object makes
+                // it drop the words around it) from the box itself, before anything reads it.
+                function dropObjects(from, to) {
+                    const found = RT.objectPositions(getText(from, to))
+                    if (!found.length)
+                        return
+                    settingText = true
+                    for (const i of found)
+                        remove(from + i, from + i + 1)
+                    settingText = false
                 }
 
                 onTextChanged: {
@@ -542,9 +557,17 @@ PlasmoidItem {
                     lastLength = length
                     if (settingText)
                         return
+                    // While a word is being composed, only it changed; it is handled once committed.
+                    if (!inputMethodComposing) {
+                        if (keyChange && grew === 1)
+                            dropObjects(cursorPosition - 1, cursorPosition)
+                        else if (root.loaded)
+                            dropObjects(0, length)
+                    }
                     history.edited()
-                    if (!keyChange && root.loaded
-                            && (grew !== 1 || getText(cursorPosition - 1, cursorPosition) === "\ufffc"))
+                    // A change without a key (a paste from the menu or the middle button, a drop)
+                    // is cleaned up like Ctrl+V.
+                    if (!keyChange && grew !== 1 && root.loaded)
                         Qt.callLater(cleanUp)
                     // Deleting drops a style chosen for typing, like moving away does.
                     if (note.typing && length <= note.typingLength)
