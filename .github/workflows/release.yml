@@ -159,8 +159,11 @@ jobs:
         run: pacman -Syu --noconfirm --needed base-devel git rust
       - uses: actions/checkout@v4
       - name: makepkg, install, run
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
+          # makepkg runs as a normal user, so it can't install the dependencies itself.
+          pacman -S --noconfirm --needed $(source packaging/arch/PKGBUILD && echo "${depends[@]}")
           # makepkg refuses to run as root.
           useradd -m builder
           chown -R builder "$GITHUB_WORKSPACE"
