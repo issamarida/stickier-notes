@@ -336,7 +336,9 @@ mod autostart {
     fn reg(args: &[&std::ffi::OsStr]) -> io::Result<std::process::Output> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("reg")
+        // By full path: a bare "reg" is looked up in the program's own folder first.
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        std::process::Command::new(std::path::Path::new(&system).join(r"System32\reg.exe"))
             .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()

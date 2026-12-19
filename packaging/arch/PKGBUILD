@@ -2,6 +2,7 @@
 # (sticky-note-x86_64.pkg.tar.zst); this is for building it yourself, or on Arch Linux ARM:
 #   git clone https://github.com/issamarida/sticky-note && cd sticky-note/packaging/arch
 #   makepkg -si
+# It builds what is committed in the clone (git archive HEAD).
 pkgname=sticky-note
 pkgver=0.1.0 # CI checks this matches Cargo.toml
 pkgrel=1
@@ -10,25 +11,28 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/issamarida/sticky-note'
 license=('MIT')
 depends=('glibc' 'gcc-libs' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcursor' 'libxi' 'wayland')
-makedepends=('cargo')
+makedepends=('cargo' 'git')
 # The binary is stripped by Cargo's release profile, so there's no debug package to make.
 options=('!debug')
 
-_repo() {
-    cd "$startdir/../.."
+# Builds from a copy of the clone's committed files: makepkg's own src/ and pkg/ folders sit
+# inside the clone, and Cargo can't read pkg/ while makepkg has it locked.
+prepare() {
+    rm -rf "$srcdir/$pkgname"
+    mkdir -p "$srcdir/$pkgname"
+    git -C "$startdir/../.." archive --format=tar HEAD | tar -x -C "$srcdir/$pkgname"
 }
 
 build() {
-    _repo
-    export CARGO_TARGET_DIR="$srcdir/target"
+    cd "$srcdir/$pkgname"
     cargo build --release --locked
 }
 
 check() {
-    "$srcdir/target/release/sticky-note" --self-test
+    "$srcdir/$pkgname/target/release/sticky-note" --self-test
 }
 
 package() {
-    _repo
-    sh packaging/linux/stage.sh "$srcdir/target/release/sticky-note" "$pkgdir/usr"
+    cd "$srcdir/$pkgname"
+    sh packaging/linux/stage.sh target/release/sticky-note "$pkgdir/usr"
 }

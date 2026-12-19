@@ -34,15 +34,17 @@ curl -fLO https://github.com/issamarida/sticky-note/releases/latest/download/sti
 
 To build the package yourself instead, run `makepkg -si` in `packaging/arch` of a clone.
 
-**Any Linux**, without root: unpack into `~/.local` (menu entry and KDE widget included), or use
-the AppImage.
+**Any Linux**, without root: install into `~/.local` (menu entry and KDE widget included), or use
+the AppImage. Both use the desktop's own X11 and Wayland libraries, which every desktop has.
+Remove it again with `/tmp/sticky-note-linux-x86_64/install.sh --uninstall`.
 
 ```sh
-curl -fL https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-linux-x86_64.tar.gz | tar -xz -C ~/.local --strip-components=1
+curl -fL https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/sticky-note-linux-x86_64/install.sh
 ```
 
 On 64-bit ARM, use `arm64` instead of `amd64` and `aarch64` instead of `x86_64` in the lines
-above (no Arch package; build it with the PKGBUILD).
+above (no Arch package; build it with the PKGBUILD). Linux builds need glibc 2.35 or newer:
+Ubuntu 22.04, Debian 12, Fedora 36 or later.
 
 **Windows 10 and 11** (PowerShell)
 
@@ -58,7 +60,7 @@ info**, then **Run anyway**. The line above doesn't trigger that.
 **macOS 10.13 or later**, Apple silicon and Intel (Terminal)
 
 ```sh
-curl -fLo /tmp/sticky-note.dmg https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-macos.dmg && hdiutil attach -nobrowse -quiet /tmp/sticky-note.dmg && cp -R "/Volumes/Sticky Note/Sticky Note.app" /Applications/ && hdiutil detach -quiet "/Volumes/Sticky Note"
+curl -fLo /tmp/sticky-note.dmg https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-macos.dmg && hdiutil attach -nobrowse -quiet -mountpoint /tmp/sticky-note-dmg /tmp/sticky-note.dmg && rm -rf "/Applications/Sticky Note.app" && cp -R "/tmp/sticky-note-dmg/Sticky Note.app" /Applications/ && hdiutil detach -quiet /tmp/sticky-note-dmg
 ```
 
 The app is signed ad hoc but not notarized by Apple. Installed with the line above it opens
@@ -70,10 +72,12 @@ versions, right-click the app and choose **Open**. Or run
 **Start at login:** `sticky-note autostart on` (and `off`). On Windows the installer offers it;
 on macOS run `"/Applications/Sticky Note.app/Contents/MacOS/sticky-note" autostart on`.
 
-**Check a download:** each release has `SHA256SUMS`; run `sha256sum -c SHA256SUMS --ignore-missing`
-in the download folder.
+**Check a download:** each release has `SHA256SUMS`. Run `sha256sum -c SHA256SUMS --ignore-missing`
+in the download folder (`shasum -a 256 -c` on macOS), or compare with `Get-FileHash <file>` in
+PowerShell.
 
-**Uninstall** with your package manager (`sudo apt remove sticky-note`, `sudo dnf remove
+**Uninstall:** if you turned on start at login, run `sticky-note autostart off` first, then
+uninstall with your package manager (`sudo apt remove sticky-note`, `sudo dnf remove
 sticky-note`, `sudo pacman -R sticky-note`), **Settings → Apps** on Windows, or by moving the app
 to the Trash on macOS. Your notes stay in the notes folder below.
 

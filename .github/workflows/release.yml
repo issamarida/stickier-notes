@@ -1,6 +1,8 @@
 # Builds every download, installs each one on clean systems to check it works, and on a version
-# tag (v1.2.3, or v1.2.3-rc.1 for a pre-release) puts them in a draft GitHub Release with
-# SHA256SUMS. Pull requests that touch packaging, and a manual run, do everything except the
+# tag puts them in a draft GitHub Release with
+# SHA256SUMS. The tag must be the version in Cargo.toml: v1.2.3, or v1.2.3-rc.1 for a
+# pre-release (set version = "1.2.3-rc.1" first). Pull requests that change the program or its
+# packaging, and a manual run, do everything except the
 # release: the files are kept as a "release-dry-run" artifact of the run.
 name: Release
 
@@ -8,13 +10,9 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - packaging/**
-      - build.rs
-      - Cargo.toml
-      - Cargo.lock
-      - widget/package/**
+    paths-ignore:
+      - '**.md'
+      - docs/**
   workflow_dispatch:
 
 permissions:
@@ -32,11 +30,12 @@ env:
 jobs:
   version:
     name: Version
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Read the version and check every file agrees
         id: v
         shell: bash
@@ -47,16 +46,18 @@ jobs:
           pkgbuild=$(sed -n 's/^pkgver=\([^ ]*\).*/\1/p' packaging/arch/PKGBUILD)
           echo "Cargo.toml $version, widget $widget, PKGBUILD $pkgbuild"
           [ "$widget" = "$version" ] || { echo "::error::widget/package/metadata.json says $widget, Cargo.toml says $version"; exit 1; }
-          [ "$pkgbuild" = "$version" ] || { echo "::error::packaging/arch/PKGBUILD says $pkgbuild, Cargo.toml says $version"; exit 1; }
+          # pacman versions can't hold "-rc.1", so the PKGBUILD carries the release it leads to.
+          [ "$pkgbuild" = "${version%%-*}" ] || { echo "::error::packaging/arch/PKGBUILD says $pkgbuild, Cargo.toml says $version"; exit 1; }
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            tag=${GITHUB_REF#refs/tags/v}
-            # v1.2.3-rc.1 releases version 1.2.3 as a pre-release.
-            [ "${tag%%-*}" = "$version" ] || { echo "::error::tag v$tag doesn't match version $version in Cargo.toml"; exit 1; }
+            # The packages and --version carry exactly this version (1.2.3-rc.1 becomes
+            # 1.2.3~rc.1 in deb and rpm, so 1.2.3 upgrades over it).
+            [ "${GITHUB_REF#refs/tags/v}" = "$version" ] || { echo "::error::tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"; exit 1; }
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   linux:
     name: Build Linux ${{ matrix.arch }}
+    timeout-minutes: 30
     needs: version
     strategy:
       fail-fast: false
@@ -76,9 +77,9 @@ jobs:
             appimagetool_sha256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
         run: cargo build --release --locked
       - name: Install nfpm and appimagetool (pinned, checksums verified)
@@ -97,7 +98,7 @@ jobs:
           echo "APPIMAGETOOL=$RUNNER_TEMP/tools/appimagetool" >> "$GITHUB_ENV"
       - name: Package
         run: packaging/linux/package.sh "${{ needs.version.outputs.version }}" ${{ matrix.arch }} target/release/sticky-note dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-${{ matrix.arch }}
           path: dist/*
@@ -105,6 +106,7 @@ jobs:
 
   linux-install:
     name: Install ${{ matrix.kind }} on ${{ matrix.image }} ${{ matrix.arch }}
+    timeout-minutes: 20
     needs: [version, linux]
     strategy:
       fail-fast: false
@@ -120,8 +122,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-${{ matrix.arch }}
           path: dist
@@ -130,6 +132,7 @@ jobs:
 
   linux-portable:
     name: Run the ${{ matrix.kind }} on ${{ matrix.runner }}
+    timeout-minutes: 15
     needs: [version, linux]
     strategy:
       fail-fast: false
@@ -141,8 +144,8 @@ jobs:
           - { arch: aarch64, runner: ubuntu-24.04-arm, kind: tarball, file: sticky-note-linux-aarch64.tar.gz }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-${{ matrix.arch }}
           path: dist
@@ -151,18 +154,20 @@ jobs:
 
   pkgbuild:
     name: Build the PKGBUILD on Arch Linux
+    timeout-minutes: 40
     needs: version
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
       - name: Install build tools
         run: pacman -Syu --noconfirm --needed base-devel git rust
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: makepkg, install, run
         shell: bash
         run: |
           set -euo pipefail
           # makepkg runs as a normal user, so it can't install the dependencies itself.
+          # shellcheck disable=SC2046
           pacman -S --noconfirm --needed $(source packaging/arch/PKGBUILD && echo "${depends[@]}")
           # makepkg refuses to run as root, and the build user can't read the CI workspace,
           # so it builds its own copy of the checkout, the way a user's clone would be.
@@ -178,12 +183,13 @@ jobs:
 
   windows:
     name: Build Windows
+    timeout-minutes: 30
     needs: version
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
         run: cargo build --release --locked
       - name: Installer and portable zip
@@ -202,7 +208,7 @@ jobs:
           Copy-Item assets\fonts\Inter-LICENSE.txt $zip
           Compress-Archive -Path "$zip\*" -DestinationPath dist\sticky-note-windows-x64.zip
           Get-ChildItem dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows
           path: dist/*
@@ -210,6 +216,7 @@ jobs:
 
   windows-install:
     name: Install on ${{ matrix.runner }}
+    timeout-minutes: 15
     needs: [version, windows]
     strategy:
       fail-fast: false
@@ -217,7 +224,7 @@ jobs:
         runner: [windows-2022, windows-latest]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: windows
           path: dist
@@ -267,23 +274,24 @@ jobs:
 
   macos:
     name: Build macOS (universal)
+    timeout-minutes: 40
     needs: version
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: '10.13'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-apple-darwin, aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build both
         run: |
           cargo build --release --locked --target x86_64-apple-darwin
           cargo build --release --locked --target aarch64-apple-darwin
       - name: App and disk image
         run: packaging/macos/package.sh "${{ needs.version.outputs.version }}" target/x86_64-apple-darwin/release/sticky-note target/aarch64-apple-darwin/release/sticky-note dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos
           path: dist/*
@@ -291,6 +299,7 @@ jobs:
 
   macos-install:
     name: Install on ${{ matrix.runner }}
+    timeout-minutes: 15
     needs: [version, macos]
     strategy:
       fail-fast: false
@@ -298,7 +307,7 @@ jobs:
         runner: [macos-latest, macos-14]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: macos
           path: dist
@@ -306,23 +315,24 @@ jobs:
         run: |
           set -eu
           version='${{ needs.version.outputs.version }}'
-          mount=$(hdiutil attach -nobrowse -readonly dist/sticky-note-macos.dmg | sed -n 's|.*\(/Volumes/.*\)|\1|p' | tail -n1)
-          echo "mounted at $mount"
+          # As the README's line does it.
+          mount=/tmp/sticky-note-dmg
+          hdiutil attach -nobrowse -quiet -mountpoint "$mount" dist/sticky-note-macos.dmg
           test -L "$mount/Applications"
           cp -R "$mount/Sticky Note.app" /Applications/
           hdiutil detach "$mount"
           app="/Applications/Sticky Note.app"
           bin="$app/Contents/MacOS/sticky-note"
           codesign --verify --strict --verbose=2 "$app"
-          lipo -verify_arch "$bin" x86_64 arm64
+          lipo "$bin" -verify_arch x86_64 arm64
           test -f "$app/Contents/Resources/sticky-note.icns"
           test "$("$bin" --version)" = "sticky-note $version"
           "$bin" --self-test
-          if /usr/bin/pgrep -q oahd; then
-            # The Intel half, through Rosetta.
-            test "$(arch -x86_64 "$bin" --version)" = "sticky-note $version"
-            echo "ok  Intel build runs"
-          fi
+          # The Intel half, through Rosetta.
+          /usr/bin/pgrep -q oahd || softwareupdate --install-rosetta --agree-to-license
+          test "$(arch -x86_64 "$bin" --version)" = "sticky-note $version"
+          arch -x86_64 "$bin" --self-test
+          echo "ok  Intel build runs"
           export STICKY_NOTE_DATA_DIR="$RUNNER_TEMP/notes"
           "$bin" --measure-startup 2>&1 | tee startup.txt
           grep -q "first frame on screen" startup.txt
@@ -339,12 +349,13 @@ jobs:
 
   release:
     name: ${{ startsWith(github.ref, 'refs/tags/') && 'Draft the GitHub Release' || 'Collect the release files (dry run)' }}
+    timeout-minutes: 10
     needs: [version, linux-install, linux-portable, pkgbuild, windows-install, macos-install]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
       - name: Gather the files and SHA256SUMS
@@ -382,7 +393,7 @@ jobs:
           echo "Draft release $TAG created. Publish it on GitHub after checking it." >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the files (dry run)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-dry-run
           path: release/*

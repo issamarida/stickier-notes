@@ -3,7 +3,8 @@
 #   package.sh <version> <x86_64 binary> <arm64 binary> <output folder>
 # Makes one universal program, wraps it in "Sticky Note.app", signs it ad hoc (there is no
 # paid Apple Developer account, so it isn't notarized) and puts it in sticky-note-macos.dmg
-# with a shortcut to Applications.
+# with a shortcut to Applications. macOS versions are numbers only, so 1.2.3-rc.1 shows as
+# 1.2.3 in Finder (the program itself still says 1.2.3-rc.1).
 set -eu
 version=$1
 x86=$2
@@ -17,8 +18,8 @@ mkdir -p "$out"
 app="$work/dmg/Sticky Note.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create -output "$app/Contents/MacOS/sticky-note" "$x86" "$arm"
-lipo -verify_arch "$app/Contents/MacOS/sticky-note" x86_64 arm64
-sed "s/@VERSION@/$version/g" "$repo/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
+lipo "$app/Contents/MacOS/sticky-note" -verify_arch x86_64 arm64
+sed "s/@VERSION@/${version%%-*}/g" "$repo/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 cp "$repo/LICENSE" "$repo/assets/fonts/Inter-LICENSE.txt" "$app/Contents/Resources/"

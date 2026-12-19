@@ -23,6 +23,11 @@ aarch64) deb_arch=arm64 ;;
 *) echo "unknown architecture $arch" >&2; exit 1 ;;
 esac
 
+# The newest glibc symbol version the program uses is the oldest glibc it runs on.
+glibc=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n1)
+[ -n "$glibc" ] || { echo "couldn't read the glibc version the program needs" >&2; exit 1; }
+echo "needs glibc $glibc or newer"
+
 # Packages: files listed one by one, so the package owns only its own folders (Fedora's
 # filesystem package owns /usr/bin with other permissions, and two owners must agree).
 "$here/stage.sh" "$bin" "$work/root/usr"
@@ -46,11 +51,11 @@ description: |
   changed elsewhere. Includes the KDE Plasma widget.
 overrides:
   deb:
-    depends: [libc6, libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libwayland-client0]
+    depends: ["libc6 (>= $glibc)", libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libwayland-client0]
   rpm:
-    depends: ["libxkbcommon.so.0()(64bit)", "libxkbcommon-x11.so.0()(64bit)", "libX11.so.6()(64bit)", "libX11-xcb.so.1()(64bit)", "libXcursor.so.1()(64bit)", "libXi.so.6()(64bit)", "libwayland-client.so.0()(64bit)"]
+    depends: ["libc.so.6(GLIBC_$glibc)(64bit)", "libxkbcommon.so.0()(64bit)", "libxkbcommon-x11.so.0()(64bit)", "libX11.so.6()(64bit)", "libX11-xcb.so.1()(64bit)", "libXcursor.so.1()(64bit)", "libXi.so.6()(64bit)", "libwayland-client.so.0()(64bit)"]
   archlinux:
-    depends: [glibc, gcc-libs, libxkbcommon, libxkbcommon-x11, libx11, libxcursor, libxi, wayland]
+    depends: ["glibc>=$glibc", gcc-libs, libxkbcommon, libxkbcommon-x11, libx11, libxcursor, libxi, wayland]
 rpm:
   group: Applications/Productivity
   summary: Fast, safe sticky notes that never lose text
@@ -76,10 +81,12 @@ if [ "$arch" = x86_64 ]; then
     nfpm package --config "$work/nfpm.yaml" --packager archlinux --target "$out/sticky-note-$arch.pkg.tar.zst"
 fi
 
-# Tarball, laid out to unpack straight into ~/.local.
-tardir=sticky-note-$version-linux-$arch
+# Tarball: the ~/.local layout plus install.sh, which copies it there (or to another prefix)
+# and points the menu entry at the program by its full path.
+tardir=sticky-note-linux-$arch
 "$here/stage.sh" "$bin" "$work/$tardir"
 rm -rf "$work/$tardir/share/licenses"
+install -m755 "$here/install-tarball.sh" "$work/$tardir/install.sh"
 tar -C "$work" --owner=0 --group=0 -czf "$out/sticky-note-linux-$arch.tar.gz" "$tardir"
 
 # AppImage: the program, its desktop entry and icons. The widget needs a real install.

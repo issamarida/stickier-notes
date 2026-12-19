@@ -36,9 +36,10 @@ deb) $sudo apt-get install -yq "$file" ;;
 rpm) $sudo dnf install -yq "$file" ;;
 arch) $sudo pacman -U --noconfirm "$file" ;;
 tarball)
+    # Exactly the README's line.
+    tar -xzf "$file" -C /tmp
+    /tmp/sticky-note-linux-*/install.sh
     prefix=$HOME/.local
-    mkdir -p "$prefix"
-    tar -xzf "$file" -C "$prefix" --strip-components=1
     export PATH="$prefix/bin:$PATH"
     ;;
 appimage)
@@ -71,6 +72,14 @@ esac
 
 say "install test tools"
 tools $test_tools
+case $kind in
+tarball | appimage)
+    # These use the system's X11 and Wayland libraries, which every desktop has but a bare
+    # CI machine may not.
+    say "install the desktop libraries a portable download uses"
+    tools libxkbcommon0 libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6 libwayland-client0
+    ;;
+esac
 
 case $kind in
 deb | rpm | arch) share=/usr/share ;;
@@ -86,6 +95,12 @@ if [ -n "$share" ]; then
         [ -f "$share/$f" ] || fail "missing $share/$f"
     done
     desktop-file-validate "$share/applications/$id.desktop"
+    if [ "$kind" = tarball ]; then
+        # The menu entry must work without ~/.local/bin on the desktop's PATH.
+        exec_path=$(sed -n 's/^Exec="\(.*\)"$/\1/p' "$share/applications/$id.desktop")
+        [ "$exec_path" = "$prefix/bin/sticky-note" ] || fail "menu entry runs '$exec_path'"
+        PATH=/usr/bin:/bin "$exec_path" --version
+    fi
     appstreamcli validate --no-net "$share/metainfo/$id.metainfo.xml"
 fi
 
@@ -132,6 +147,13 @@ case $kind in
 deb) $sudo apt-get remove -yq sticky-note >/dev/null ;;
 rpm) $sudo dnf remove -yq sticky-note >/dev/null ;;
 arch) $sudo pacman -R --noconfirm sticky-note >/dev/null ;;
+tarball)
+    /tmp/sticky-note-linux-*/install.sh --uninstall
+    [ ! -e "$prefix/bin/sticky-note" ] || fail "$prefix/bin/sticky-note is still there"
+    [ ! -e "$share/applications/$id.desktop" ] || fail "the menu entry is still there"
+    echo "all checks passed"
+    exit 0
+    ;;
 *) exit 0 ;;
 esac
 [ ! -e /usr/bin/sticky-note ] || fail "/usr/bin/sticky-note is still there"

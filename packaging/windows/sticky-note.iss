@@ -38,6 +38,9 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+; On an upgrade, leave the options unticked, so it never turns start at login back on after
+; `sticky-note autostart off`.
+UsePreviousTasks=no
 RestartApplications=no
 
 [Tasks]
@@ -50,7 +53,7 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignor
 Source: "..\..\assets\fonts\Inter-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Sticky Note"; Filename: "{app}\sticky-note.exe"; AppUserModelID: "io.github.issamarida.stickynote"
+Name: "{autoprograms}\Sticky Note"; Filename: "{app}\sticky-note.exe"
 Name: "{autodesktop}\Sticky Note"; Filename: "{app}\sticky-note.exe"; Tasks: desktopicon
 
 [Registry]

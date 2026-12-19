@@ -93,7 +93,7 @@ PlasmoidItem {
 
     function failure(code, stderr, what) {
         if (code === 127)
-            return "The sticky-note program isn't installed. Run widget/install.sh from the sticky-note repo."
+            return "The sticky-note program isn't installed. Install it from github.com/issamarida/sticky-note/releases."
         return what + ": " + (stderr.trim() || "error " + code)
     }
 
