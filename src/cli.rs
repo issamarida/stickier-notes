@@ -12,7 +12,8 @@ use crate::storage::{self, Expect, Written};
 use crate::{fonts, format, note};
 
 /// The id the app is known by to the desktop: its .desktop file, icon, window class,
-/// macOS bundle and KDE widget.
+/// macOS bundle and KDE widget. Windows has no use for it in code: there the installer sets it.
+#[cfg_attr(windows, allow(dead_code))]
 pub const APP_ID: &str = "io.github.issamarida.stickynote";
 
 const HELP: &str = "\

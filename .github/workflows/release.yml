@@ -164,12 +164,13 @@ jobs:
           set -euo pipefail
           # makepkg runs as a normal user, so it can't install the dependencies itself.
           pacman -S --noconfirm --needed $(source packaging/arch/PKGBUILD && echo "${depends[@]}")
-          # makepkg refuses to run as root.
+          # makepkg refuses to run as root, and the build user can't read the CI workspace,
+          # so it builds its own copy of the checkout, the way a user's clone would be.
           useradd -m builder
-          chown -R builder "$GITHUB_WORKSPACE"
-          cd packaging/arch
-          su builder -c 'CARGO_BUILD_JOBS=4 makepkg --noconfirm'
-          pacman -U --noconfirm ./sticky-note-*.pkg.tar.zst
+          cp -R "$GITHUB_WORKSPACE" /home/builder/sticky-note
+          chown -R builder: /home/builder/sticky-note
+          su builder -c 'cd ~/sticky-note/packaging/arch && CARGO_BUILD_JOBS=4 makepkg --noconfirm'
+          pacman -U --noconfirm /home/builder/sticky-note/packaging/arch/sticky-note-*.pkg.tar.zst
           test "$(sticky-note --version)" = "sticky-note ${{ needs.version.outputs.version }}"
           sticky-note --self-test
           test -f /usr/share/applications/io.github.issamarida.stickynote.desktop
