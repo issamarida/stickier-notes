@@ -482,26 +482,31 @@ PlasmoidItem {
                 }
 
                 // The note's text from what the box shows.
-                function sync() {
+                // Returns false when it has to wait: a paste during a word being composed left
+                // characters in the box that are only removed once the word is committed
+                // (`finishing`, when the box closes, never waits).
+                function sync(finishing) {
                     if (!root.loaded)
-                        return
+                        return true
+                    const shown = getText(0, length)
+                    if (!finishing && inputMethodComposing && RT.objectPositions(shown).length) {
+                        root.boxEdited = true
+                        return false
+                    }
                     root.boxEdited = false
                     let pieces = RT.fromHtml(text, root.textColor)
                     // Every character the box shows must be in what is saved. If Qt's HTML ever
                     // leaves some out, the text is saved without its formatting rather than lost.
-                    const shown = getText(0, length)
                     if (!RT.samePlainText(shown, RT.plainText(pieces))) {
-                        // Mid-composition, the box is cleaned up once the word is committed:
-                        // wait for that rather than drop the formatting.
-                        if (inputMethodComposing) {
-                            root.boxEdited = true
-                            return false
-                        }
                         pieces = [{ text: RT.normalizePlain(shown), style: RT.plain() }]
                         root.notice = "Part of this note's formatting couldn't be read, so it was saved without formatting."
-                        // Show it as saved, so the box and the file agree again.
+                        // Show it as saved, so the box and the file agree again (not while a word
+                        // is being composed, which that would wipe).
                         const plainText = pieces
-                        Qt.callLater(() => area.show(plainText, area.cursorPosition, area.cursorPosition))
+                        Qt.callLater(() => {
+                            if (!area.inputMethodComposing)
+                                area.show(plainText, area.cursorPosition, area.cursorPosition)
+                        })
                     }
                     root.text = RT.toWire(root.noteColorHex, pieces)
                     return true
@@ -536,7 +541,7 @@ PlasmoidItem {
                 }
 
                 // Set while a key is handled, so a change without one (a paste from the menu or
-                // the middle button, a drop) can be cleaned up like Ctrl+V.
+                // the middle button) can be cleaned up like Ctrl+V.
                 property bool keyChange: false
                 property int lastLength: 0
 
@@ -566,18 +571,18 @@ PlasmoidItem {
                     lastLength = length
                     if (settingText)
                         return
-                    // A key adds at most the one character before the cursor; anything else (a
-                    // paste, a drop, an input method's commit) is checked whole. While a word is
-                    // being composed, only it changed; it is handled once committed.
+                    // A key adds only the characters just before the cursor; anything else (a
+                    // paste, an input method's commit) is checked whole. While a word is being
+                    // composed, the box is checked once it is committed.
                     if (!inputMethodComposing) {
                         if (keyChange)
-                            dropObjects(cursorPosition - 1, cursorPosition)
+                            dropObjects(Math.max(0, cursorPosition - Math.max(1, grew)), cursorPosition)
                         else if (root.loaded)
                             dropObjects(0, length)
                     }
                     history.edited()
-                    // A change without a key (a paste from the menu or the middle button, a drop)
-                    // is cleaned up like Ctrl+V.
+                    // A change without a key (a paste from the menu or the middle button) is
+                    // cleaned up like Ctrl+V.
                     if (!keyChange && grew !== 1 && root.loaded)
                         Qt.callLater(cleanUp)
                     // Deleting drops a style chosen for typing, like moving away does.
@@ -599,8 +604,16 @@ PlasmoidItem {
                     root.flushBox = flush
                     showNote()
                 }
+                // A paste made while a word was being composed is checked and cleaned up once
+                // the word is committed or cancelled.
+                onInputMethodComposingChanged: {
+                    if (inputMethodComposing || !root.loaded)
+                        return
+                    dropObjects(0, length)
+                    Qt.callLater(cleanUp)
+                }
                 Component.onDestruction: {
-                    sync()
+                    sync(true)
                     if (root.flushBox === flush)
                         root.flushBox = null
                 }
@@ -699,6 +712,12 @@ PlasmoidItem {
                     }
                     function endTyping() {
                         pause.stop()
+                        // Never a snapshot of a box in the middle of composing a word: a paste
+                        // made then can still hold characters Qt can't write out.
+                        if (area.inputMethodComposing) {
+                            pause.restart()
+                            return
+                        }
                         if (typing) {
                             typing = false
                             stable = snapshot()

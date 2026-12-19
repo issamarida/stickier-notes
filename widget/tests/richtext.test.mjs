@@ -109,3 +109,7 @@ test("finds the characters to remove from the box, last first", () => {
     assert.deepEqual(rt.objectPositions("plain text"), [])
     assert.equal(rt.normalizePlain("a\u2029b\u00a0c\ufffc"), "a\nb c")
 })
+
+test("a table's cell marks count as line breaks when the box is compared or saved as text", () => {
+    assert.equal(rt.normalizePlain("end\ufdd0alpha\ufdd0beta\ufdd1"), "end\nalpha\nbeta\n")
+})

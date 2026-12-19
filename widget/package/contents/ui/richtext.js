@@ -428,10 +428,11 @@ function samePlainText(shown, saved) {
     return normalizePlain(shown) === normalizePlain(saved)
 }
 
-// Plain text as a note stores it: "\n" for every line break (Qt's paragraph separators too),
-// a space for NBSP, and nothing from NEVER_SENT.
+// Plain text as a note stores it: "\n" for every line break (Qt's paragraph separators and
+// table cell marks too), a space for NBSP, and nothing from NEVER_SENT.
 function normalizePlain(text) {
-    return text.replace(/\r\n/g, "\n").replace(/[\r\u2028\u2029]/g, "\n").replace(/\u00a0/g, " ").replace(NEVER_SENT, "")
+    // U+FDD0 and U+FDD1 are where Qt's text box starts and ends a table's cells.
+    return text.replace(/\r\n/g, "\n").replace(/[\r\u2028\u2029\ufdd0\ufdd1]/g, "\n").replace(/\u00a0/g, " ").replace(NEVER_SENT, "")
 }
 
 // Characters to take out of the text box itself: U+FFFC with no object behind it makes Qt
