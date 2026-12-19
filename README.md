@@ -42,6 +42,25 @@ Measured on a KDE Plasma (Wayland) laptop with a 2048×1280 screen:
   again quits without saving.
 - Cut only removes text once it is on the clipboard.
 
+## Formatting
+
+The bar across the top of a note sets the text size, bold, italic, the text colour, a highlight
+and the colour of the whole note. With text selected it changes that text; with nothing selected
+it applies to what you type next. The note stays a readable Markdown file:
+
+```markdown
+---
+color: "#ffd6e7"
+---
+Shopping list for **Saturday**
+- eggs, *free range*
+- ==milk== and <span style="color: #c62828">bread</span>
+```
+
+Bold is `**bold**`, italic `*italic*` and the yellow highlight `==highlight==`. Text colour, size
+and the other highlights are written as `<span style="…">`, and the note's colour as a `color:`
+line at the top. Markdown written by hand opens with the same formatting.
+
 ## Where notes are stored
 
 | System | Folder |
@@ -68,8 +87,8 @@ macOS and Windows have no desktop widgets you can type into, so there the app's 
 
 ## Keys
 
-Ctrl (⌘ on macOS) plus: Z undo, Shift+Z or Y redo, A select all, C/X/V copy, cut, paste,
-Q quit. Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the note
+Ctrl (⌘ on macOS) plus: B bold, I italic, Z undo, Shift+Z or Y redo, A select all, C/X/V copy,
+cut, paste, Q quit. Escape closes an open row of choices. Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the note
 and the bottom-right corner to resize it.
 
 ## Build

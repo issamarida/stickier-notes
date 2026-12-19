@@ -1,0 +1,1032 @@
+//! Formatting: how text looks (bold, italic, size, colour, highlight) and how a note keeps it
+//! in its Markdown file, so the file stays readable in any editor.
+//!
+//! - `**bold**`, `*italic*` and `==highlight==` (the standard highlight colour).
+//! - Text colour, size and other highlight colours: `<span style="color: #c62828">…</span>`.
+//! - The note's own colour: a `color:` line in front matter at the top of the file.
+//!
+//! The guarantee is that whatever the note shows is exactly what it shows after a save and a
+//! reload: `parse(&to_markdown(doc)) == doc` for every document. Each line is first written
+//! with the readable markers above; if reading it back gives anything else (markers that
+//! would touch, a space at the edge of a bold word), that line is written with one
+//! `<span style>` per piece instead, which can't be misread. Text that only looks like
+//! formatting (`2 * 3`, `**` typed on purpose) is escaped with `\`, so opening an older
+//! plain note never makes parts of it bold or italic.
+
+/// A colour as 0xRRGGBB.
+pub type Rgb = u32;
+
+/// The note's normal text size, in logical pixels.
+pub const BASE_SIZE: u8 = 16;
+/// Sizes allowed in a file; anything else is read as text, not as formatting.
+const SIZES: std::ops::RangeInclusive<u8> = 6..=96;
+/// The colour `==highlight==` stands for.
+pub const DEFAULT_HIGHLIGHT: Rgb = 0xffd54f;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    /// Text size in logical pixels; `None` is the note's normal size.
+    pub size: Option<u8>,
+    pub color: Option<Rgb>,
+    pub highlight: Option<Rgb>,
+}
+
+impl Style {
+    pub const PLAIN: Style = Style {
+        bold: false,
+        italic: false,
+        size: None,
+        color: None,
+        highlight: None,
+    };
+
+    pub fn is_plain(&self) -> bool {
+        *self == Self::PLAIN
+    }
+
+    /// The same style with the normal size spelled as `None`, so equal looks compare equal.
+    pub fn normalized(mut self) -> Self {
+        if self.size == Some(BASE_SIZE) {
+            self.size = None;
+        }
+        self.size = self.size.map(|s| s.clamp(*SIZES.start(), *SIZES.end()));
+        self.color = self.color.map(|c| c & 0xff_ffff);
+        self.highlight = self.highlight.map(|c| c & 0xff_ffff);
+        self
+    }
+}
+
+/// A styled stretch of a document's text, in bytes. Never covers a line break.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub start: usize,
+    pub end: usize,
+    pub style: Style,
+}
+
+/// A note as it looks: its colour, its text, and the styled parts of the text.
+///
+/// `runs` is kept canonical (sorted, non-empty, never plain, never across a line break, equal
+/// neighbours merged), so two documents that look the same compare equal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Doc {
+    pub color: Option<Rgb>,
+    pub text: String,
+    pub runs: Vec<Run>,
+}
+
+fn is_break(c: char) -> bool {
+    c == '\n' || c == '\r'
+}
+
+impl Doc {
+    /// Appends text in one style.
+    pub fn push(&mut self, text: &str, style: Style) {
+        let style = style.normalized();
+        let base = self.text.len();
+        self.text.push_str(text);
+        if style.is_plain() {
+            return;
+        }
+        let mut start = None;
+        for (i, c) in text.char_indices().chain([(text.len(), '\n')]) {
+            match (is_break(c), start) {
+                (false, None) => start = Some(i),
+                (true, Some(s)) => {
+                    self.add_run(base + s, base + i, style);
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn add_run(&mut self, start: usize, end: usize, style: Style) {
+        if let Some(last) = self.runs.last_mut()
+            && last.end == start
+            && last.style == style
+        {
+            last.end = end;
+            return;
+        }
+        self.runs.push(Run { start, end, style });
+    }
+
+    /// The text split into pieces of one style each, line breaks included as plain pieces.
+    pub fn pieces(&self) -> Vec<(Style, &str)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for run in &self.runs {
+            if run.start > at {
+                out.push((Style::PLAIN, &self.text[at..run.start]));
+            }
+            out.push((run.style, &self.text[run.start..run.end]));
+            at = run.end;
+        }
+        if at < self.text.len() {
+            out.push((Style::PLAIN, &self.text[at..]));
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading Markdown
+
+/// Reads a note file. Anything that isn't formatting this app writes stays as text.
+pub fn parse(markdown: &str) -> Doc {
+    let (color, body) = split_front_matter(markdown);
+    let mut doc = Doc {
+        color,
+        ..Doc::default()
+    };
+    for (line, ending) in lines(body) {
+        parse_line(line, &mut doc);
+        doc.push(ending, Style::PLAIN);
+    }
+    doc
+}
+
+/// Splits text into lines and their endings (`\n`, `\r\n`, `\r` or none at the end).
+fn lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let (line, ending, next) = match rest.find(is_break) {
+            None => (rest, "", ""),
+            Some(i) => {
+                let len = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+                (&rest[..i], &rest[i..i + len], &rest[i + len..])
+            }
+        };
+        rest = next;
+        Some((line, ending))
+    })
+}
+
+/// `---`, an optional `color: "#rrggbb"` line, `---`. Only exactly that counts, so a note
+/// that happens to start with a `---` line keeps it as text.
+fn split_front_matter(text: &str) -> (Option<Rgb>, &str) {
+    let mut consumed = 0;
+    let mut color = None;
+    for (n, (line, ending)) in lines(text).enumerate() {
+        consumed += line.len() + ending.len();
+        match n {
+            0 if line == "---" && !ending.is_empty() => {}
+            _ if n > 0 && line == "---" => return (color, &text[consumed..]),
+            1 => {
+                let value = line
+                    .strip_prefix("color:")
+                    .map(|v| v.trim().trim_matches('"'));
+                match value.and_then(parse_hex) {
+                    Some(c) => color = Some(c),
+                    None => return (None, text),
+                }
+            }
+            _ => return (None, text),
+        }
+    }
+    (None, text)
+}
+
+fn parse_hex(text: &str) -> Option<Rgb> {
+    let hex = text.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Italic,
+    Bold,
+    Mark,
+    Span,
+}
+
+enum Token<'a> {
+    Text(&'a str),
+    /// A possible marker. `pair` is set once it is matched; unmatched ones are text.
+    Marker {
+        kind: Kind,
+        src: &'a str,
+        open: bool,
+        pair: bool,
+        span: Style,
+    },
+}
+
+/// The characters `\` makes literal.
+fn escapable(c: char) -> bool {
+    matches!(c, '\\' | '*' | '=' | '<')
+}
+
+fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
+    let mut tokens: Vec<Token<'a>> = Vec::new();
+    // Indices of unmatched opening markers.
+    let mut stack: Vec<usize> = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut text_from = 0;
+    let flush = |tokens: &mut Vec<Token<'a>>, from: usize, to: usize| {
+        if to > from {
+            tokens.push(Token::Text(&line[from..to]));
+        }
+    };
+    let prev_char = |at: usize| line[..at].chars().next_back();
+    let next_char = |at: usize| line[at..].chars().next();
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if next_char(i + 1).is_some_and(escapable) => {
+                flush(&mut tokens, text_from, i);
+                tokens.push(Token::Text(&line[i + 1..i + 2]));
+                i += 2;
+                text_from = i;
+            }
+            c @ (b'*' | b'=') => {
+                let run = bytes[i..].iter().take_while(|&&b| b == c).count();
+                let can_open = next_char(i + run).is_some_and(|c| !c.is_whitespace());
+                let can_close = prev_char(i).is_some_and(|c| !c.is_whitespace());
+                let usable = if c == b'*' { run <= 3 } else { run == 2 };
+                if !usable || !(can_open || can_close) {
+                    i += run;
+                    continue;
+                }
+                flush(&mut tokens, text_from, i);
+                let mut rem = run;
+                let mut at = i;
+                let mut take = |tokens: &mut Vec<Token<'a>>, kind, len, open| {
+                    tokens.push(Token::Marker {
+                        kind,
+                        src: &line[at..at + len],
+                        open,
+                        // A closer is only taken once it has found its opener.
+                        pair: !open,
+                        span: Style::PLAIN,
+                    });
+                    at += len;
+                };
+                if can_close {
+                    while let Some(&top) = stack.last() {
+                        let Token::Marker { kind, .. } = tokens[top] else {
+                            break;
+                        };
+                        let len = match kind {
+                            Kind::Italic if c == b'*' => 1,
+                            Kind::Bold if c == b'*' => 2,
+                            Kind::Mark if c == b'=' => 2,
+                            _ => break,
+                        };
+                        if rem < len {
+                            break;
+                        }
+                        stack.pop();
+                        set_paired(&mut tokens[top]);
+                        take(&mut tokens, kind, len, false);
+                        rem -= len;
+                    }
+                }
+                if rem > 0 && can_open {
+                    let opens: &[(Kind, usize)] = match (c, rem) {
+                        (b'=', _) => &[(Kind::Mark, 2)],
+                        (_, 1) => &[(Kind::Italic, 1)],
+                        (_, 2) => &[(Kind::Bold, 2)],
+                        _ => &[(Kind::Bold, 2), (Kind::Italic, 1)],
+                    };
+                    for &(kind, len) in opens {
+                        stack.push(tokens.len());
+                        take(&mut tokens, kind, len, true);
+                    }
+                    rem = 0;
+                }
+                if rem > 0 {
+                    tokens.push(Token::Text(&line[at..at + rem]));
+                }
+                i += run;
+                text_from = i;
+            }
+            b'<' => {
+                if let Some((len, span)) = span_open(&line[i..]) {
+                    flush(&mut tokens, text_from, i);
+                    stack.push(tokens.len());
+                    tokens.push(Token::Marker {
+                        kind: Kind::Span,
+                        src: &line[i..i + len],
+                        open: true,
+                        pair: false,
+                        span,
+                    });
+                    i += len;
+                    text_from = i;
+                } else if line[i..].starts_with("</span>") {
+                    let found = stack.iter().rposition(|&t| {
+                        matches!(
+                            tokens[t],
+                            Token::Marker {
+                                kind: Kind::Span,
+                                ..
+                            }
+                        )
+                    });
+                    flush(&mut tokens, text_from, i);
+                    let src = &line[i..i + 7];
+                    match found {
+                        Some(pos) => {
+                            // Markers opened inside the span and never closed stay text.
+                            let opener = stack[pos];
+                            stack.truncate(pos);
+                            set_paired(&mut tokens[opener]);
+                            tokens.push(Token::Marker {
+                                kind: Kind::Span,
+                                src,
+                                open: false,
+                                pair: true,
+                                span: Style::PLAIN,
+                            });
+                        }
+                        None => tokens.push(Token::Text(src)),
+                    }
+                    i += 7;
+                    text_from = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += next_char(i).map_or(1, char::len_utf8),
+        }
+    }
+    flush(&mut tokens, text_from, line.len());
+
+    // Apply: matched markers change the style, unmatched ones are plain text.
+    let mut active: Vec<(Kind, Style)> = Vec::new();
+    for token in &tokens {
+        match token {
+            Token::Text(t) => doc.push(t, style_of(&active)),
+            Token::Marker {
+                pair: false, src, ..
+            } => doc.push(src, style_of(&active)),
+            Token::Marker {
+                kind,
+                open: true,
+                span,
+                ..
+            } => active.push((*kind, *span)),
+            Token::Marker { open: false, .. } => {
+                active.pop();
+            }
+        }
+    }
+}
+
+fn set_paired(token: &mut Token) {
+    if let Token::Marker { pair, .. } = token {
+        *pair = true;
+    }
+}
+
+fn style_of(active: &[(Kind, Style)]) -> Style {
+    let mut style = Style::PLAIN;
+    for (kind, span) in active {
+        match kind {
+            Kind::Italic => style.italic = true,
+            Kind::Bold => style.bold = true,
+            Kind::Mark => style.highlight = Some(DEFAULT_HIGHLIGHT),
+            Kind::Span => {
+                style.bold |= span.bold;
+                style.italic |= span.italic;
+                style.size = span.size.or(style.size);
+                style.color = span.color.or(style.color);
+                style.highlight = span.highlight.or(style.highlight);
+            }
+        }
+    }
+    style
+}
+
+/// `<span style="…">` with only properties this app writes. Returns its length and style.
+fn span_open(text: &str) -> Option<(usize, Style)> {
+    let rest = text.strip_prefix("<span style=\"")?;
+    let end = rest.find('"')?;
+    if !rest[end..].starts_with("\">") {
+        return None;
+    }
+    let mut style = Style::PLAIN;
+    let mut any = false;
+    for decl in rest[..end].split(';') {
+        let decl = decl.trim();
+        if decl.is_empty() {
+            continue;
+        }
+        let (prop, value) = decl.split_once(':')?;
+        let value = value.trim();
+        match prop.trim() {
+            "font-weight" if value == "bold" || value == "700" => style.bold = true,
+            "font-style" if value == "italic" => style.italic = true,
+            "color" => style.color = Some(parse_hex(value)?),
+            "background-color" => style.highlight = Some(parse_hex(value)?),
+            "font-size" => {
+                let px: u8 = value.strip_suffix("px")?.parse().ok()?;
+                if !SIZES.contains(&px) {
+                    return None;
+                }
+                style.size = Some(px);
+            }
+            _ => return None,
+        }
+        any = true;
+    }
+    any.then_some(("<span style=\"".len() + end + 2, style.normalized()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing Markdown
+
+/// Writes a note file that `parse` reads back as exactly `doc`.
+pub fn to_markdown(doc: &Doc) -> String {
+    let mut out = String::with_capacity(doc.text.len() + 16);
+    // Front matter whenever the note has a colour, and also when its text would otherwise be
+    // read as front matter.
+    if doc.color.is_some() || doc.text.starts_with("---\n") || doc.text.starts_with("---\r") {
+        out.push_str("---\n");
+        if let Some(c) = doc.color {
+            out.push_str(&format!("color: \"#{c:06x}\"\n"));
+        }
+        out.push_str("---\n");
+    }
+    // Group the pieces by line.
+    let mut line: Vec<(Style, &str)> = Vec::new();
+    for (style, piece) in doc.pieces() {
+        let mut rest = piece;
+        while !rest.is_empty() {
+            match rest.find(is_break) {
+                None => {
+                    line.push((style, rest));
+                    rest = "";
+                }
+                Some(i) => {
+                    if i > 0 {
+                        line.push((style, &rest[..i]));
+                    }
+                    write_line(&line, &mut out);
+                    line.clear();
+                    let len = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+                    out.push_str(&rest[i..i + len]);
+                    rest = &rest[i + len..];
+                }
+            }
+        }
+    }
+    write_line(&line, &mut out);
+    out
+}
+
+fn write_line(pieces: &[(Style, &str)], out: &mut String) {
+    if pieces.is_empty() {
+        return;
+    }
+    if pieces.iter().all(|(s, _)| s.is_plain()) && !pieces.iter().any(|(_, t)| needs_care(t)) {
+        for (_, t) in pieces {
+            out.push_str(t);
+        }
+        return;
+    }
+    let readable = readable_line(pieces);
+    let mut check = Doc::default();
+    parse_line(&readable, &mut check);
+    let mut want = Doc::default();
+    for (style, text) in pieces {
+        want.push(text, *style);
+    }
+    if check == want {
+        out.push_str(&readable);
+    } else {
+        safe_line(pieces, out);
+    }
+}
+
+fn needs_care(text: &str) -> bool {
+    text.contains(['\\', '*', '=', '<'])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    Span(Style),
+    Mark,
+    Bold,
+    Italic,
+}
+
+/// The markers that give `style`, outermost first.
+fn markers(style: Style) -> Vec<Marker> {
+    let mut out = Vec::new();
+    let span = Style {
+        bold: false,
+        italic: false,
+        size: style.size,
+        color: style.color,
+        highlight: style.highlight.filter(|&h| h != DEFAULT_HIGHLIGHT),
+    };
+    if !span.is_plain() {
+        out.push(Marker::Span(span));
+    }
+    if style.highlight == Some(DEFAULT_HIGHLIGHT) {
+        out.push(Marker::Mark);
+    }
+    if style.bold {
+        out.push(Marker::Bold);
+    }
+    if style.italic {
+        out.push(Marker::Italic);
+    }
+    out
+}
+
+fn open_marker(marker: Marker, out: &mut String) {
+    match marker {
+        Marker::Span(style) => span_tag(style, out),
+        Marker::Mark => out.push_str("=="),
+        Marker::Bold => out.push_str("**"),
+        Marker::Italic => out.push('*'),
+    }
+}
+
+fn close_marker(marker: Marker, out: &mut String) {
+    match marker {
+        Marker::Span(_) => out.push_str("</span>"),
+        Marker::Mark => out.push_str("=="),
+        Marker::Bold => out.push_str("**"),
+        Marker::Italic => out.push('*'),
+    }
+}
+
+fn span_tag(style: Style, out: &mut String) {
+    let mut decls = Vec::new();
+    if style.bold {
+        decls.push("font-weight: bold".to_string());
+    }
+    if style.italic {
+        decls.push("font-style: italic".to_string());
+    }
+    if let Some(c) = style.color {
+        decls.push(format!("color: #{c:06x}"));
+    }
+    if let Some(c) = style.highlight {
+        decls.push(format!("background-color: #{c:06x}"));
+    }
+    if let Some(px) = style.size {
+        decls.push(format!("font-size: {px}px"));
+    }
+    out.push_str("<span style=\"");
+    out.push_str(&decls.join("; "));
+    out.push_str("\">");
+}
+
+fn readable_line(pieces: &[(Style, &str)]) -> String {
+    let mut out = String::new();
+    let mut open: Vec<Marker> = Vec::new();
+    for (style, text) in pieces {
+        let want = markers(*style);
+        let common = open.iter().zip(&want).take_while(|(a, b)| a == b).count();
+        for &m in open[common..].iter().rev() {
+            close_marker(m, &mut out);
+        }
+        for &m in &want[common..] {
+            open_marker(m, &mut out);
+        }
+        open = want;
+        escape_readable(text, &mut out);
+    }
+    for &m in open.iter().rev() {
+        close_marker(m, &mut out);
+    }
+    out
+}
+
+/// Escapes only what could be read as formatting, so plain text stays as typed.
+fn escape_readable(text: &str, out: &mut String) {
+    let mut iter = text.char_indices().peekable();
+    let mut before: Option<char> = None;
+    while let Some((i, c)) = iter.next() {
+        match c {
+            '*' | '=' => {
+                let mut run = 1;
+                while iter.next_if(|&(_, x)| x == c).is_some() {
+                    run += 1;
+                }
+                let after = iter.peek().map(|&(_, x)| x);
+                // Safe as typed only inside the piece, with spaces on both sides ("2 * 3"), or
+                // a single "=" ("a=b").
+                let spaced = before.is_some_and(char::is_whitespace)
+                    && after.is_some_and(char::is_whitespace);
+                let lone_eq = c == '=' && run == 1 && before.is_some() && after.is_some();
+                for _ in 0..run {
+                    if !(spaced || lone_eq) {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+            }
+            '\\' if iter.peek().is_none_or(|&(_, n)| escapable(n)) => out.push_str("\\\\"),
+            '<' if span_open(&text[i..]).is_some() => out.push_str("\\<"),
+            _ => out.push(c),
+        }
+        before = Some(c);
+    }
+}
+
+/// One `<span>` per styled piece and every special character escaped: always read back as is.
+fn safe_line(pieces: &[(Style, &str)], out: &mut String) {
+    for (style, text) in pieces {
+        if !style.is_plain() {
+            span_tag(*style, out);
+        }
+        for c in text.chars() {
+            if escapable(c) {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        if !style.is_plain() {
+            out.push_str("</span>");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The widget's wire format
+//
+// The KDE widget edits rich text in Qt and sends the note to `sticky-note widget write` as
+// pieces: the note colour, then for each piece U+001E, its style, U+001F and its text. A style
+// is a comma-separated list of `b`, `i`, `s<px>`, `c#rrggbb` and `h#rrggbb`. Those two control
+// characters are dropped from note text.
+
+const PIECE: char = '\u{1e}';
+const STYLE_END: char = '\u{1f}';
+
+pub fn to_wire(doc: &Doc) -> String {
+    let mut out = String::with_capacity(doc.text.len() + 16);
+    if let Some(c) = doc.color {
+        out.push_str(&format!("#{c:06x}"));
+    }
+    for (style, text) in doc.pieces() {
+        out.push(PIECE);
+        let mut tokens = Vec::new();
+        if style.bold {
+            tokens.push("b".to_string());
+        }
+        if style.italic {
+            tokens.push("i".to_string());
+        }
+        if let Some(px) = style.size {
+            tokens.push(format!("s{px}"));
+        }
+        if let Some(c) = style.color {
+            tokens.push(format!("c#{c:06x}"));
+        }
+        if let Some(c) = style.highlight {
+            tokens.push(format!("h#{c:06x}"));
+        }
+        out.push_str(&tokens.join(","));
+        out.push(STYLE_END);
+        out.push_str(text);
+    }
+    out
+}
+
+pub fn from_wire(wire: &str) -> Result<Doc, String> {
+    let mut parts = wire.split(PIECE);
+    let color = parts.next().unwrap_or_default();
+    let mut doc = Doc {
+        color: match color {
+            "" => None,
+            c => Some(parse_hex(c).ok_or("bad note colour")?),
+        },
+        ..Doc::default()
+    };
+    for part in parts {
+        let (tokens, text) = part.split_once(STYLE_END).ok_or("bad piece")?;
+        let mut style = Style::PLAIN;
+        for token in tokens.split(',').filter(|t| !t.is_empty()) {
+            let key_len = token.chars().next().map_or(0, char::len_utf8);
+            let (key, value) = token.split_at(key_len);
+            match key {
+                "b" if value.is_empty() => style.bold = true,
+                "i" if value.is_empty() => style.italic = true,
+                "s" => style.size = Some(value.parse().map_err(|_| "bad size")?),
+                "c" => style.color = Some(parse_hex(value).ok_or("bad colour")?),
+                "h" => style.highlight = Some(parse_hex(value).ok_or("bad highlight")?),
+                _ => return Err(format!("unknown style {token}")),
+            }
+        }
+        doc.push(text, style);
+    }
+    Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bold() -> Style {
+        Style {
+            bold: true,
+            ..Style::PLAIN
+        }
+    }
+    fn italic() -> Style {
+        Style {
+            italic: true,
+            ..Style::PLAIN
+        }
+    }
+    fn doc(pieces: &[(&str, Style)]) -> Doc {
+        let mut d = Doc::default();
+        for (t, s) in pieces {
+            d.push(t, *s);
+        }
+        d
+    }
+    fn round_trip(d: &Doc) -> String {
+        let md = to_markdown(d);
+        assert_eq!(&parse(&md), d, "markdown was {md:?}");
+        md
+    }
+
+    #[test]
+    fn writes_the_readable_markers_from_the_ticket() {
+        let mark = Style {
+            highlight: Some(DEFAULT_HIGHLIGHT),
+            ..Style::PLAIN
+        };
+        let d = doc(&[
+            ("plain ", Style::PLAIN),
+            ("bold", bold()),
+            (" and ", Style::PLAIN),
+            ("italic", italic()),
+            (" and ", Style::PLAIN),
+            ("marked", mark),
+        ]);
+        assert_eq!(round_trip(&d), "plain **bold** and *italic* and ==marked==");
+    }
+
+    #[test]
+    fn colour_and_size_use_a_span() {
+        let red_big = Style {
+            color: Some(0xc62828),
+            size: Some(20),
+            ..Style::PLAIN
+        };
+        let d = doc(&[("a ", Style::PLAIN), ("red", red_big)]);
+        assert_eq!(
+            round_trip(&d),
+            "a <span style=\"color: #c62828; font-size: 20px\">red</span>"
+        );
+    }
+
+    #[test]
+    fn nested_and_touching_styles() {
+        let bi = Style {
+            bold: true,
+            italic: true,
+            ..Style::PLAIN
+        };
+        round_trip(&doc(&[("a", bold()), ("b", bi), ("c", italic())]));
+        round_trip(&doc(&[("a", italic()), ("b", bold())]));
+        round_trip(&doc(&[("a", bi)]));
+        assert_eq!(round_trip(&doc(&[("ab", bi)])), "***ab***");
+    }
+
+    #[test]
+    fn a_space_at_the_edge_of_bold_falls_back_to_a_span() {
+        let md = round_trip(&doc(&[("a", Style::PLAIN), (" b ", bold())]));
+        assert_eq!(md, "a<span style=\"font-weight: bold\"> b </span>");
+    }
+
+    #[test]
+    fn plain_notes_stay_as_they_are() {
+        for text in [
+            "2 * 3 = 6\n",
+            "a=b, x => y\r\nC:\\Users\\me\n",
+            "- [ ] eggs\n# Title\n",
+            "<b>not html</b> <spaniel>",
+            "",
+            "\n\n",
+        ] {
+            let d = parse(text);
+            assert_eq!(d.text, text);
+            assert!(d.runs.is_empty(), "{text:?} got {:?}", d.runs);
+            assert_eq!(to_markdown(&d), text);
+        }
+    }
+
+    #[test]
+    fn text_that_looks_like_formatting_is_escaped_and_survives() {
+        for text in [
+            "**not bold**",
+            "*x*",
+            "==x==",
+            "\\*",
+            "a\\",
+            "<span style=\"color: #ff0000\">x</span>",
+            "</span>",
+            "***",
+            "a**",
+            "=",
+            "==",
+        ] {
+            let d = doc(&[(text, Style::PLAIN)]);
+            let md = round_trip(&d);
+            assert!(parse(&md).runs.is_empty(), "{text:?} -> {md:?}");
+        }
+    }
+
+    #[test]
+    fn unmatched_markers_in_a_file_are_text() {
+        let d = parse("a **b and *c");
+        assert_eq!(d.text, "a **b and *c");
+        assert!(d.runs.is_empty());
+        let d = parse("**a\nb**");
+        assert_eq!(d.text, "**a\nb**");
+        assert!(d.runs.is_empty());
+    }
+
+    #[test]
+    fn reads_markdown_written_by_hand() {
+        let d = parse("**b** *i* ***bi*** ==m== \\*e\\*");
+        assert_eq!(d.text, "b i bi m *e*");
+        let styles: Vec<_> = d
+            .runs
+            .iter()
+            .map(|r| (&d.text[r.start..r.end], r.style))
+            .collect();
+        assert_eq!(styles[0], ("b", bold()));
+        assert_eq!(styles[1], ("i", italic()));
+        assert!(styles[2].1.bold && styles[2].1.italic);
+        assert_eq!(styles[3].1.highlight, Some(DEFAULT_HIGHLIGHT));
+    }
+
+    #[test]
+    fn spans_with_other_properties_stay_text() {
+        let md = "<span style=\"font-family: Comic Sans\">x</span>";
+        let d = parse(md);
+        assert_eq!(d.text, md);
+        assert_eq!(to_markdown(&d), md);
+    }
+
+    #[test]
+    fn note_colour_is_front_matter() {
+        let d = Doc {
+            color: Some(0xffd6e7),
+            text: "hi\n".into(),
+            runs: vec![],
+        };
+        let md = round_trip(&d);
+        assert_eq!(md, "---\ncolor: \"#ffd6e7\"\n---\nhi\n");
+        assert_eq!(
+            parse("---\r\ncolor: #ffd6e7\r\n---\r\nhi").color,
+            Some(0xffd6e7)
+        );
+    }
+
+    #[test]
+    fn text_that_starts_like_front_matter_stays_text() {
+        let d = doc(&[("---\ncolor: \"#ffffff\"\n---\nreal text", Style::PLAIN)]);
+        round_trip(&d);
+        let d = parse("---\ntitle: x\n---\n");
+        assert_eq!(d.text, "---\ntitle: x\n---\n");
+        assert_eq!(d.color, None);
+        round_trip(&doc(&[("---", Style::PLAIN)]));
+        round_trip(&doc(&[("---\n---\n", Style::PLAIN)]));
+    }
+
+    #[test]
+    fn line_endings_are_kept_and_never_styled() {
+        let d = doc(&[("a\r\nb\rc\n", bold())]);
+        assert_eq!(d.runs.len(), 3);
+        assert_eq!(round_trip(&d), "**a**\r\n**b**\r**c**\n");
+    }
+
+    #[test]
+    fn wire_round_trip() {
+        let d = Doc {
+            color: Some(0xd3ecff),
+            ..doc(&[
+                ("plain\n", Style::PLAIN),
+                (
+                    "x",
+                    Style {
+                        bold: true,
+                        italic: true,
+                        size: Some(26),
+                        color: Some(0x1565c0),
+                        highlight: Some(0xb9f6ca),
+                    },
+                ),
+            ])
+        };
+        assert_eq!(from_wire(&to_wire(&d)).unwrap(), d);
+        assert_eq!(from_wire("").unwrap(), Doc::default());
+        assert!(from_wire("#zz").is_err());
+        assert!(from_wire("\u{1e}q\u{1f}x").is_err());
+    }
+
+    #[test]
+    fn wire_matches_the_widget() {
+        // The same note as widget/tests/richtext.test.mjs's wire test.
+        let d = Doc {
+            color: Some(0xd3ecff),
+            ..doc(&[
+                ("plain ", Style::PLAIN),
+                ("bold", bold()),
+                ("\n", Style::PLAIN),
+                (
+                    "x",
+                    Style {
+                        italic: true,
+                        size: Some(20),
+                        color: Some(0xc62828),
+                        highlight: Some(DEFAULT_HIGHLIGHT),
+                        ..Style::PLAIN
+                    },
+                ),
+            ])
+        };
+        assert_eq!(
+            to_wire(&d),
+            "#d3ecff\u{1e}\u{1f}plain \u{1e}b\u{1f}bold\u{1e}\u{1f}\n\u{1e}i,s20,c#c62828,h#ffd54f\u{1f}x"
+        );
+    }
+
+    /// A small random generator, so the round trip is checked on many odd documents without
+    /// another dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[(self.next() % items.len() as u64) as usize]
+        }
+    }
+
+    #[test]
+    fn any_document_survives_a_save_and_reload() {
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let chars = [
+            "a", "b", " ", "*", "**", "=", "==", "\\", "<", "<span", "</span>", ">", "\n", "\r\n",
+            "é", "🙂", "_", "#", "-", "---\n", "\"",
+        ];
+        let styles = [
+            Style::PLAIN,
+            bold(),
+            italic(),
+            Style {
+                bold: true,
+                italic: true,
+                ..Style::PLAIN
+            },
+            Style {
+                highlight: Some(DEFAULT_HIGHLIGHT),
+                ..Style::PLAIN
+            },
+            Style {
+                highlight: Some(0xb9f6ca),
+                bold: true,
+                ..Style::PLAIN
+            },
+            Style {
+                color: Some(0xc62828),
+                ..Style::PLAIN
+            },
+            Style {
+                size: Some(26),
+                italic: true,
+                ..Style::PLAIN
+            },
+        ];
+        for _ in 0..20_000 {
+            let mut d = Doc::default();
+            if rng.next().is_multiple_of(4) {
+                d.color = Some((rng.next() & 0xff_ffff) as u32);
+            }
+            for _ in 0..rng.next() % 8 {
+                let mut piece = String::new();
+                for _ in 0..1 + rng.next() % 4 {
+                    piece.push_str(rng.pick(&chars));
+                }
+                d.push(&piece, rng.pick(&styles));
+            }
+            round_trip(&d);
+            assert_eq!(from_wire(&to_wire(&d)).unwrap(), d);
+        }
+    }
+}

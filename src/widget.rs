@@ -2,8 +2,10 @@
 //!
 //! A Plasma widget written in QML can't write files itself, so it runs this program for every
 //! read and save. That keeps one crash-safe save path (`storage::write_checked`) for the app and
-//! the widget. Text crosses the command line percent-encoded (`encodeURIComponent` on the QML
-//! side), so quotes, newlines and any language survive the shell. One argument is capped at
+//! the widget. The note crosses the command line in the wire format of `format` (the note's
+//! colour and its text in styled pieces), percent-encoded (`encodeURIComponent` on the QML
+//! side), so quotes, newlines and any language survive the shell. The file itself is Markdown,
+//! the same as the app's. One argument is capped at
 //! 128 KiB on Linux, so a long note arrives in numbered parts that are joined before the note is
 //! replaced.
 //!
@@ -13,7 +15,7 @@
 //!
 //! Commands, each exiting 0 on success and printing the reason on stderr otherwise:
 //! - `widget new`: makes an empty note for a new widget and prints its path.
-//! - `widget read <path>`: prints `<fingerprint> <text, percent-encoded>`. A missing file is an
+//! - `widget read <path>`: prints `<fingerprint> <note, percent-encoded>`. A missing file is an
 //!   error, never an empty note, so a moved or unmounted note can't blank the widget.
 //! - `widget write <path> <fingerprint|any> <save-id> <part> <parts> <encoded>`: saves part
 //!   `part` of `parts` (counted from 0). Parts of one save are gathered in a staging file named
@@ -25,6 +27,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::format;
 use crate::storage::{self, Expect, Fingerprint, Written};
 
 /// Runs a widget command and returns the process exit code.
@@ -88,7 +91,11 @@ fn new_note(notes: &Path) -> io::Result<PathBuf> {
 fn read(path: &Path) -> io::Result<String> {
     check_note_path(path)?;
     match storage::load(path)? {
-        (text, Expect::Content(fp)) => Ok(format!("{} {}", show(fp), encode(&text))),
+        (text, Expect::Content(fp)) => Ok(format!(
+            "{} {}",
+            show(fp),
+            encode(&format::to_wire(&format::parse(&text)))
+        )),
         _ => Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("the note's file is missing: {}", path.display()),
@@ -170,10 +177,13 @@ fn write_part(
     result.map(Some)
 }
 
-/// Replaces the note, refusing anything that isn't valid text so a garbled save can't replace
+/// Replaces the note, refusing anything that isn't a valid note so a garbled save can't replace
 /// it, and never replacing a version written elsewhere.
 fn save(path: &Path, bytes: Vec<u8>, expect: Expect) -> io::Result<String> {
-    let text = String::from_utf8(bytes).map_err(|_| invalid("the text arrived garbled"))?;
+    let wire = String::from_utf8(bytes).map_err(|_| invalid("the text arrived garbled"))?;
+    let doc =
+        format::from_wire(&wire).map_err(|e| invalid(&format!("the note arrived garbled: {e}")))?;
+    let text = format::to_markdown(&doc);
     Ok(
         match storage::write_checked(path, text.as_bytes(), expect)? {
             Written::Saved(fp) => format!("saved {}", show(fp)),
@@ -248,6 +258,11 @@ mod tests {
 
     const SAMPLE: &str = "Shopping: eggs, 'milk' & \"bread\"\n\t100% done ✓ 🙂 مرحبا\r\n";
 
+    /// Plain text as the widget sends it: one unstyled piece and no note colour.
+    fn wire(text: &str) -> String {
+        format!("\u{1e}\u{1f}{text}")
+    }
+
     #[test]
     fn encoding_round_trips_and_has_no_whitespace() {
         let encoded = encode(SAMPLE);
@@ -287,13 +302,19 @@ mod tests {
         fs::write(&path, "").unwrap();
         let (expect, text) = split_read(&read(&path).unwrap());
         assert!(text.is_empty());
-        let out = write_part(&path, &Save { expect, id: "t1" }, 0, 1, &encode(SAMPLE))
-            .unwrap()
-            .unwrap();
+        let out = write_part(
+            &path,
+            &Save { expect, id: "t1" },
+            0,
+            1,
+            &encode(&wire(SAMPLE)),
+        )
+        .unwrap()
+        .unwrap();
         assert!(out.starts_with("saved "), "{out}");
         assert_eq!(fs::read_to_string(&path).unwrap(), SAMPLE);
         let (expect, text) = split_read(&read(&path).unwrap());
-        assert_eq!(text, SAMPLE.as_bytes());
+        assert_eq!(text, wire(SAMPLE).as_bytes());
         // The fingerprint printed after saving is the one the next read reports.
         assert_eq!(out, format!("saved {}", show_expect(expect)));
     }
@@ -303,6 +324,32 @@ mod tests {
             Expect::Content(fp) => show(fp),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn formatting_from_the_widget_is_saved_as_markdown_and_read_back() {
+        let dir = temp_dir("formatted");
+        let path = dir.join("n.md");
+        fs::write(&path, "").unwrap();
+        let sent =
+            "#ffd6e7\u{1e}\u{1f}buy \u{1e}b\u{1f}milk\u{1e}\u{1f}\n\u{1e}s20,c#c62828\u{1f}today";
+        write_part(&path, &any(), 0, 1, &encode(sent)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "---\ncolor: \"#ffd6e7\"\n---\nbuy **milk**\n\
+             <span style=\"color: #c62828; font-size: 20px\">today</span>"
+        );
+        let (_, back) = split_read(&read(&path).unwrap());
+        assert_eq!(String::from_utf8(back).unwrap(), sent);
+    }
+
+    #[test]
+    fn a_garbled_note_keeps_the_old_one() {
+        let dir = temp_dir("bad-wire");
+        let path = dir.join("n.md");
+        fs::write(&path, "keep me").unwrap();
+        assert!(write_part(&path, &any(), 0, 1, "plain%20text%20without%20pieces").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep me");
     }
 
     #[test]
@@ -318,7 +365,7 @@ mod tests {
         fs::write(&path, "old").unwrap();
         let (expect, _) = split_read(&read(&path).unwrap());
         // Split mid-character: parts carry bytes and are joined before the UTF-8 check.
-        let encoded = encode("héllo wörld");
+        let encoded = encode(&wire("héllo wörld"));
         let (a, b) = encoded.split_at(encoded.find("%B6").unwrap());
         assert_eq!(
             write_part(&path, &Save { expect, id: "t2" }, 0, 2, a).unwrap(),
@@ -346,7 +393,7 @@ mod tests {
             &Save { expect, id: "t1" },
             0,
             1,
-            "typed%20in%20widget",
+            &encode(&wire("typed in widget")),
         )
         .unwrap()
         .unwrap();
@@ -386,8 +433,8 @@ mod tests {
     fn two_long_saves_at_once_never_mix() {
         let dir = temp_dir("two-saves");
         let path = dir.join("n.md");
-        let a = encode(&"A".repeat(1000));
-        let b = encode(&"b".repeat(3000));
+        let a = encode(&wire(&"A".repeat(1000)));
+        let b = encode(&wire(&"b".repeat(3000)));
         let (a1, a2) = a.split_at(500);
         let (b1, b2) = b.split_at(1500);
         let sa = Save {

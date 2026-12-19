@@ -3,9 +3,11 @@
 //! A sticky note that never loses what you write.
 
 mod fonts;
+mod format;
 mod note;
 mod render;
 mod storage;
+mod toolbar;
 mod widget;
 
 use cosmic_text::{Action, Buffer, Color, Edit, FontSystem, Metrics, Motion, Shaping, SwashCache};
@@ -16,6 +18,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use storage::{Expect, SaveResult, Saver};
+use toolbar::{Command, Hover, Rect, Tool, Toolbar};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -33,16 +36,16 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 const FONT_SIZE: f32 = 16.0;
 const LINE_HEIGHT: f32 = 1.4;
-const BAR_HEIGHT: f64 = 28.0;
 const PADDING: f64 = 14.0;
 const GRIP: f64 = 16.0;
 const CLOSE_WIDTH: f64 = 32.0;
 
-const NOTE_COLOR: u32 = rgb(0xff, 0xf3, 0x9e);
 const BAR_COLOR: Color = Color::rgba(0x00, 0x00, 0x00, 0x14);
+const NOTICE_BAR: Color = Color::rgba(0x00, 0x00, 0x00, 0x26);
 const ERROR_BAR: Color = Color::rgba(0xc6, 0x28, 0x28, 0xff);
 const TEXT: Color = Color::rgb(0x20, 0x20, 0x20);
 const MUTED: Color = Color::rgba(0x20, 0x20, 0x20, 0x90);
+const INK: Color = Color::rgba(0x20, 0x20, 0x20, 0xd8);
 const SELECTION: Color = Color::rgba(0x3d, 0x7e, 0xe0, 0x55);
 
 enum UserEvent {
@@ -65,9 +68,13 @@ struct NoteWindow {
     /// When closing was refused because the last save failed. Closing again quits anyway,
     /// but only once the message has been on screen for `QUIT_CONFIRM_DELAY`.
     quit_armed: Option<Instant>,
-    /// How much taller than one line the bar is, to fit a message that wraps.
+    /// How much taller than the toolbar the bar is, to fit a message under it.
     bar_extra: f64,
     label: Buffer,
+    toolbar: Toolbar,
+    /// The tool whose row of choices is open.
+    popup: Option<Tool>,
+    hover: Option<Hover>,
     scale: f64,
     mouse: PhysicalPosition<f64>,
     selecting: bool,
@@ -101,7 +108,7 @@ impl NoteWindow {
     }
 
     fn bar_height(&self) -> f64 {
-        self.px(BAR_HEIGHT) + self.bar_extra
+        self.toolbar.height() as f64 + self.bar_extra
     }
 
     fn text_origin(&self) -> (f64, f64) {
@@ -122,11 +129,54 @@ impl NoteWindow {
         p.y < self.bar_height()
     }
 
+    fn close_rect(&self) -> Rect {
+        let w = self.px(CLOSE_WIDTH) as i32;
+        Rect {
+            x: self.window.inner_size().width as i32 - w,
+            y: 0,
+            w,
+            h: self.toolbar.height(),
+        }
+    }
+
     fn in_close(&self, p: PhysicalPosition<f64>) -> bool {
-        !cfg!(target_os = "macos")
-            // The × sits in the bar's first line, even when a long message makes the bar taller.
-            && p.y < self.px(BAR_HEIGHT)
-            && p.x >= self.window.inner_size().width as f64 - self.px(CLOSE_WIDTH)
+        // The × sits in the toolbar's row, even when a message makes the bar taller.
+        !cfg!(target_os = "macos") && self.close_rect().contains(p)
+    }
+
+    fn width(&self) -> i32 {
+        self.window.inner_size().width as i32
+    }
+
+    /// The tool or choice under the pointer, if any.
+    fn hover_at(&self, p: PhysicalPosition<f64>) -> Option<Hover> {
+        if let Some(tool) = self.popup
+            && let Some(j) = self.toolbar.choice_at(tool, self.width(), p)
+        {
+            return Some(Hover::Choice(j));
+        }
+        self.toolbar.tool_at(p).map(Hover::Tool)
+    }
+
+    fn in_popup(&self, p: PhysicalPosition<f64>) -> bool {
+        self.popup
+            .is_some_and(|tool| self.toolbar.popup_rect(tool, self.width()).contains(p))
+    }
+
+    /// Runs a toolbar command and redraws; a change to the note schedules a save.
+    fn command(&mut self, command: Command) {
+        let before = self.note.revision();
+        match command {
+            Command::Format(format) => {
+                self.note.format(format);
+            }
+            Command::NoteColor(color) => self.note.set_color(color),
+        }
+        if self.note.revision() != before {
+            self.changed();
+        } else {
+            self.window.request_redraw();
+        }
     }
 
     fn in_grip(&self, p: PhysicalPosition<f64>) -> bool {
@@ -203,7 +253,8 @@ impl App {
         let attributes = Window::default_attributes()
             .with_title("Sticky note")
             .with_inner_size(LogicalSize::new(320.0, 320.0))
-            .with_min_inner_size(LogicalSize::new(160.0, 120.0));
+            // Wide enough for the toolbar and its widest row of colours.
+            .with_min_inner_size(LogicalSize::new(240.0, 140.0));
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let attributes = {
             use winit::platform::wayland::WindowAttributesExtWayland;
@@ -235,6 +286,7 @@ impl App {
         let scale = window.scale_factor();
         let note = Note::new(&mut self.font_system, metrics(scale), &text);
         let label = Buffer::new(&mut self.font_system, metrics(scale * 0.8));
+        let toolbar = Toolbar::new(&mut self.font_system, scale);
         let mut note_window = NoteWindow {
             window,
             surface,
@@ -247,6 +299,9 @@ impl App {
             quit_armed: None,
             bar_extra: 0.0,
             label,
+            toolbar,
+            popup: None,
+            hover: None,
             scale,
             mouse: PhysicalPosition::new(0.0, 0.0),
             selecting: false,
@@ -266,7 +321,7 @@ impl App {
         if nw.note.revision() == nw.saved_revision {
             return;
         }
-        let text = nw.note.text();
+        let text = nw.note.markdown();
         // Don't create a file for a note that never had any text.
         if text.is_empty() && !nw.path.exists() {
             nw.saved_revision = nw.note.revision();
@@ -323,6 +378,13 @@ impl App {
         if nw.composing {
             return;
         }
+        // Any key closes an open row of choices; Escape does only that.
+        if nw.popup.take().is_some() {
+            nw.window.request_redraw();
+            if event.logical_key == Key::Named(NamedKey::Escape) {
+                return;
+            }
+        }
         let before = nw.note.revision();
         let mac = cfg!(target_os = "macos");
         let mut moved = true;
@@ -371,6 +433,12 @@ impl App {
             }
             Key::Character(_) if command => match shortcut_letter(&event) {
                 Some('a') => nw.note.select_all(),
+                Some('b') => {
+                    nw.note.format(note::Format::Bold);
+                }
+                Some('i') => {
+                    nw.note.format(note::Format::Italic);
+                }
                 Some('z') if shift => nw.note.redo(),
                 Some('z') => nw.note.undo(),
                 Some('y') if !mac => nw.note.redo(),
@@ -441,12 +509,32 @@ impl App {
             return;
         }
         let p = nw.mouse;
+        if let Some(open) = nw.popup.take() {
+            nw.window.request_redraw();
+            if let Some(j) = nw.toolbar.choice_at(open, nw.width(), p) {
+                nw.command(open.command(open.choices()[j]));
+                return;
+            }
+            // A click on another tool opens that one; any other click only closes the row.
+            if nw.toolbar.tool_at(p).is_none_or(|tool| tool == open) {
+                return;
+            }
+        }
         if nw.in_close(p) {
             self.quit(event_loop);
             return;
         }
         if nw.in_grip(p) {
             let _ = nw.window.drag_resize_window(ResizeDirection::SouthEast);
+            return;
+        }
+        if let Some(tool) = nw.toolbar.tool_at(p) {
+            if tool.choices().is_empty() {
+                nw.command(tool.command(None));
+            } else {
+                nw.popup = Some(tool);
+                nw.window.request_redraw();
+            }
             return;
         }
         if nw.in_bar(p) {
@@ -486,7 +574,16 @@ impl App {
                 .pointer(&mut self.font_system, Action::Drag { x, y });
             nw.window.request_redraw();
         }
-        let icon = if nw.in_grip(position) {
+        let hover = nw.hover_at(position);
+        if hover != nw.hover {
+            nw.hover = hover;
+            nw.window.request_redraw();
+        }
+        let icon = if hover.is_some() {
+            CursorIcon::Pointer
+        } else if nw.in_popup(position) {
+            CursorIcon::Default
+        } else if nw.in_grip(position) {
             CursorIcon::SeResize
         } else if nw.in_close(position) {
             CursorIcon::Pointer
@@ -509,26 +606,33 @@ impl App {
             (None, None) => None,
         };
         let failing = nw.save_error.is_some();
-        // A message that doesn't fit on one line makes the bar taller, never spills into the note.
+        // A message goes in a strip under the toolbar that grows to fit it, never over the note.
         let mut bar_extra = 0.0;
         if let Some(text) = message.as_deref() {
-            let width = nw.window.inner_size().width as f64 - nw.px(PADDING + CLOSE_WIDTH);
+            let width = nw.window.inner_size().width as f64 - nw.px(2.0 * PADDING);
             nw.label.set_size(Some(width.max(1.0) as f32), None);
             nw.label
                 .set_text(text, &note::attrs(), Shaping::Advanced, None);
             nw.label.shape_until_scroll(&mut self.font_system, false);
             let lines = nw.label.layout_runs().count().max(1);
-            bar_extra = ((lines - 1) as f64 * nw.label.metrics().line_height as f64).round();
+            bar_extra = (lines as f64 * nw.label.metrics().line_height as f64).round()
+                + nw.px(PADDING / 2.0) * 2.0;
         }
         if bar_extra != nw.bar_extra {
             nw.bar_extra = bar_extra;
             nw.resize_text_area();
         }
+        let close = nw.close_rect();
+        let shown = nw.note.shown_style();
+        let note_color = nw.note.color();
         let NoteWindow {
             window,
             surface,
             note,
             label,
+            toolbar,
+            popup,
+            hover,
             scale,
             input_at,
             ..
@@ -549,29 +653,37 @@ impl App {
             width: size.width,
             height: size.height,
         };
-        canvas.fill(NOTE_COLOR);
+        let c = note_color.unwrap_or(toolbar::DEFAULT_NOTE);
+        canvas.fill(rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
         let full = canvas.full();
-        let line_bar_h = px(BAR_HEIGHT) as i32;
-        let bar_h = line_bar_h + bar_extra as i32;
-        canvas.blend_rect(
-            0,
-            0,
-            size.width,
-            bar_h as u32,
-            if failing { ERROR_BAR } else { BAR_COLOR },
-            full,
-        );
+        let tool_h = toolbar.height();
+        let bar_h = tool_h + bar_extra as i32;
+        canvas.blend_rect(0, 0, size.width, tool_h as u32, BAR_COLOR, full);
+        if message.is_some() {
+            let strip = if failing { ERROR_BAR } else { NOTICE_BAR };
+            canvas.blend_rect(0, tool_h, size.width, bar_extra as u32, strip, full);
+        }
 
         let fs = &mut self.font_system;
-        let label_color = if failing {
-            Color::rgb(0xff, 0xff, 0xff)
-        } else {
-            MUTED
-        };
+        toolbar.draw(
+            &mut canvas,
+            fs,
+            &mut self.swash,
+            shown,
+            note_color,
+            *hover,
+            *popup,
+            INK,
+        );
 
         // A failed save is shown on the note itself, never only in a log.
         if message.is_some() {
-            let top = (line_bar_h - label.metrics().line_height as i32) / 2;
+            let label_color = if failing {
+                Color::rgb(0xff, 0xff, 0xff)
+            } else {
+                MUTED
+            };
+            let top = tool_h + px(PADDING / 2.0) as i32;
             let left = px(PADDING) as i32;
             label.draw(fs, &mut self.swash, label_color, |x, y, w, h, c| {
                 canvas.blend_rect(left + x, top + y, w, h, c, full);
@@ -579,14 +691,7 @@ impl App {
         }
 
         if !cfg!(target_os = "macos") {
-            let mut close = Buffer::new(fs, metrics(*scale * 1.1));
-            close.set_text("×", &note::attrs(), Shaping::Advanced, None);
-            let cw = px(CLOSE_WIDTH) as i32;
-            let left = size.width as i32 - cw / 2 - px(5.0) as i32;
-            let top = (line_bar_h - close.metrics().line_height as i32) / 2;
-            close.draw(fs, &mut self.swash, label_color, |x, y, w, h, c| {
-                canvas.blend_rect(left + x, top + y, w, h, c, full);
-            });
+            toolbar.draw_close(&mut canvas, fs, &mut self.swash, close, INK);
 
             // Resize grip: a triangle of dots in the bottom-right corner.
             let dot = px(2.0) as u32;
@@ -598,7 +703,7 @@ impl App {
             }
         }
 
-        // The note's text, clipped below the bar.
+        // The note's text, clipped below the bar, with highlights drawn behind it.
         let tx = px(PADDING) as i32;
         let ty = bar_h + px(PADDING / 2.0) as i32;
         let clip = Clip {
@@ -607,9 +712,20 @@ impl App {
             x1: size.width as i32,
             y1: size.height as i32,
         };
-        let editor = note.editor();
-        editor.shape_as_needed(fs, true);
-        editor.draw(
+        note.editor().shape_as_needed(fs, true);
+        note.highlights(|x, y, w, h, color| {
+            let x0 = x.floor() as i32;
+            let x1 = (x + w).ceil() as i32;
+            canvas.blend_rect(
+                tx + x0,
+                ty + y as i32,
+                (x1 - x0).max(0) as u32,
+                h.ceil() as u32,
+                toolbar::rgb_color(color),
+                clip,
+            );
+        });
+        note.editor().draw(
             fs,
             &mut self.swash,
             TEXT,
@@ -620,6 +736,18 @@ impl App {
                 canvas.blend_rect(tx + x, ty + y, w, h, c, clip);
             },
         );
+
+        if let Some(tool) = *popup {
+            toolbar.draw_popup(
+                &mut canvas,
+                fs,
+                &mut self.swash,
+                tool,
+                shown,
+                note_color,
+                *hover,
+            );
+        }
 
         window.pre_present_notify();
         if frame.present().is_err() {
@@ -674,9 +802,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(nw) = self.note.as_mut() {
                     nw.scale = scale_factor;
                     nw.note
-                        .editor()
-                        .with_buffer_mut(|b| b.set_metrics(metrics(scale_factor)));
+                        .relayout(&mut self.font_system, metrics(scale_factor));
                     nw.label.set_metrics(metrics(scale_factor * 0.8));
+                    nw.toolbar = Toolbar::new(&mut self.font_system, scale_factor);
                     nw.resize_text_area();
                     nw.window.request_redraw();
                 }
@@ -730,8 +858,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.font_system = *font_system;
                 self.swash = SwashCache::new();
                 if let Some(nw) = self.note.as_mut() {
-                    nw.note.relayout(&mut self.font_system);
+                    nw.note.relayout(&mut self.font_system, metrics(nw.scale));
                     nw.label = Buffer::new(&mut self.font_system, metrics(nw.scale * 0.8));
+                    nw.toolbar = Toolbar::new(&mut self.font_system, nw.scale);
                     nw.window.request_redraw();
                 }
                 if self.timing {
@@ -810,7 +939,9 @@ fn shortcut_letter(event: &KeyEvent) -> Option<char> {
     };
     Some(match code {
         KeyCode::KeyA => 'a',
+        KeyCode::KeyB => 'b',
         KeyCode::KeyC => 'c',
+        KeyCode::KeyI => 'i',
         KeyCode::KeyQ => 'q',
         KeyCode::KeyV => 'v',
         KeyCode::KeyX => 'x',
