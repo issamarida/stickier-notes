@@ -9,12 +9,15 @@
 //! the same text, and the same formatting except that a space at the edge of a bold or italic
 //! stretch is written outside it (`**milk** `, not `**milk **`, which Markdown can't read as
 //! bold). Each line is written in the plainest form that reads back right: as typed, then
-//! with markers, then with `\` before text that would otherwise read as formatting, and
-//! last with one `<span style>` per piece, which can't be misread. So a plain line, such as
-//! `* a list item`, is written exactly as typed.
+//! with markers, then with a `*`, `=` or `<` that would otherwise read as formatting written
+//! as an HTML character reference, and last with one `<span style>` per piece, which can't be
+//! misread. So a plain line, such as `* a list item`, is written exactly as typed.
 //!
-//! `\` makes the next `*`, `=` or `<` literal, as in Markdown. Backslashes before anything
-//! else are text, so paths like `C:\\server\share` stay as they are.
+//! Character references, not backslashes, because a note written before formatting existed
+//! holds its text exactly as typed: a backslash in it (`C:\Users\*.txt`, `regex \<word`) must
+//! stay text. Only `&#42;` (`*`), `&#61;` (`=`) and `&#60;` (`<`) are read, which Markdown
+//! readers show the same way and nobody types by accident, and `&amp;` only in front of one
+//! of those, so `a=1&amp;b=2` stays as it is.
 
 /// A colour as 0xRRGGBB.
 pub type Rgb = u32;
@@ -236,9 +239,39 @@ enum Token<'a> {
     },
 }
 
-/// The characters `\` makes literal.
-fn escapable(c: char) -> bool {
-    matches!(c, '*' | '=' | '<')
+/// The character references this app writes for text that would read as formatting.
+const REFERENCES: [(&str, char); 3] = [("#42;", '*'), ("#61;", '='), ("#60;", '<')];
+
+fn reference_for(c: char) -> Option<&'static str> {
+    REFERENCES.iter().find(|r| r.1 == c).map(|r| r.0)
+}
+
+/// Whether `rest`, the text after a `&`, is read as one of `REFERENCES` or as `&amp;` in
+/// front of one (any number of `amp;` first, so a typed `&amp;#42;` also survives).
+fn reads_as_reference(rest: &str) -> bool {
+    let mut rest = rest;
+    while let Some(r) = rest.strip_prefix("amp;") {
+        rest = r;
+    }
+    REFERENCES.iter().any(|(name, _)| rest.starts_with(name))
+}
+
+/// A character reference at the start of `text` (which starts with `&`): its length and the
+/// character it stands for.
+fn reference_at(text: &str) -> Option<(usize, &'static str)> {
+    let rest = &text[1..];
+    for (name, c) in REFERENCES {
+        if rest.starts_with(name) {
+            let s = match c {
+                '*' => "*",
+                '=' => "=",
+                _ => "<",
+            };
+            return Some((1 + name.len(), s));
+        }
+    }
+    let after = rest.strip_prefix("amp;")?;
+    reads_as_reference(after).then_some((5, "&"))
 }
 
 fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
@@ -258,26 +291,15 @@ fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
 
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => {
-                // Before `*`, `=` or `<`, backslashes come in pairs that each stand for one,
-                // and an odd one out makes that character text. Before anything else they are
-                // all text.
-                let n = bytes[i..].iter().take_while(|&&b| b == b'\\').count();
-                if !next_char(i + n).is_some_and(escapable) {
-                    i += n;
-                    continue;
+            b'&' => match reference_at(&line[i..]) {
+                Some((len, text)) => {
+                    flush(&mut tokens, text_from, i);
+                    tokens.push(Token::Text(text));
+                    i += len;
+                    text_from = i;
                 }
-                flush(&mut tokens, text_from, i);
-                if n >= 2 {
-                    tokens.push(Token::Text(&line[i..i + n / 2]));
-                }
-                i += n;
-                if n % 2 == 1 {
-                    tokens.push(Token::Text(&line[i..i + 1]));
-                    i += 1;
-                }
-                text_from = i;
-            }
+                None => i += 1,
+            },
             c @ (b'*' | b'=') => {
                 let run = bytes[i..].iter().take_while(|&&b| b == c).count();
                 let can_open = next_char(i + run).is_some_and(|c| !c.is_whitespace());
@@ -525,7 +547,7 @@ fn write_line(pieces: &[(Style, &str)], out: &mut String) {
     if pieces.iter().all(|(s, _)| s.is_plain()) {
         let text: String = pieces.iter().map(|(_, t)| *t).collect();
         // Most lines: nothing in them could read as formatting.
-        if !text.contains(['\\', '*', '=', '<']) || reads_as(&text, &line_doc(pieces)) {
+        if !text.contains(['&', '*', '=', '<']) || reads_as(&text, &line_doc(pieces)) {
             out.push_str(&text);
             return;
         }
@@ -682,7 +704,7 @@ fn span_tag(style: Style, out: &mut String) {
     out.push_str("\">");
 }
 
-/// How much of a piece's text gets a `\` in front.
+/// How much of a piece's text is written as character references.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Escape {
     /// Nothing: the text as typed.
@@ -698,7 +720,7 @@ enum Escape {
 fn readable_line(pieces: &[(Style, &str)], escape: Escape) -> String {
     let mut out = String::new();
     let mut open: Vec<Marker> = Vec::new();
-    for (k, (style, text)) in pieces.iter().enumerate() {
+    for (style, text) in pieces {
         let want = markers(*style);
         let keep = open.iter().take_while(|m| want.contains(m)).count();
         for &m in open[keep..].iter().rev() {
@@ -711,8 +733,7 @@ fn readable_line(pieces: &[(Style, &str)], escape: Escape) -> String {
                 open.push(m);
             }
         }
-        let marker_follows = k + 1 < pieces.len() || !open.is_empty();
-        escape_text(text, escape, marker_follows, &mut out);
+        escape_text(text, escape, &mut out);
     }
     for &m in open.iter().rev() {
         close_marker(m, &mut out);
@@ -720,24 +741,14 @@ fn readable_line(pieces: &[(Style, &str)], escape: Escape) -> String {
     out
 }
 
-/// Writes a piece's text. Backslashes are doubled where a `*`, `=` or `<` comes next in the
-/// file (`marker_follows` says whether one comes right after the piece), so they read back
-/// as text.
-fn escape_text(text: &str, escape: Escape, marker_follows: bool, out: &mut String) {
+/// Writes a piece's text, with a character reference for each `*`, `=` or `<` that `escape`
+/// says could read as formatting, and `&amp;` for a `&` that would read as a reference.
+fn escape_text(text: &str, escape: Escape, out: &mut String) {
     let mut iter = text.char_indices().peekable();
     let mut before: Option<char> = None;
     while let Some((i, c)) = iter.next() {
         match c {
-            '\\' => {
-                let mut n = 1;
-                while iter.next_if(|&(_, x)| x == '\\').is_some() {
-                    n += 1;
-                }
-                let special = iter.peek().map_or(marker_follows, |&(_, x)| escapable(x));
-                for _ in 0..if special { 2 * n } else { n } {
-                    out.push('\\');
-                }
-            }
+            '&' if reads_as_reference(&text[i + 1..]) => out.push_str("&amp;"),
             '*' | '=' => {
                 let mut run = 1;
                 while iter.next_if(|&(_, x)| x == c).is_some() {
@@ -755,16 +766,19 @@ fn escape_text(text: &str, escape: Escape, marker_follows: bool, out: &mut Strin
                     Escape::All => false,
                 };
                 for _ in 0..run {
-                    if !literal {
-                        out.push('\\');
+                    match reference_for(c).filter(|_| !literal) {
+                        Some(name) => {
+                            out.push('&');
+                            out.push_str(name);
+                        }
+                        None => out.push(c),
                     }
-                    out.push(c);
                 }
             }
             '<' if escape == Escape::All
                 || (escape == Escape::Careful && span_open(&text[i..]).is_some()) =>
             {
-                out.push_str("\\<")
+                out.push_str("&#60;")
             }
             _ => out.push(c),
         }
@@ -774,13 +788,11 @@ fn escape_text(text: &str, escape: Escape, marker_follows: bool, out: &mut Strin
 
 /// One `<span>` per styled piece and every special character escaped: always read back as is.
 fn safe_line(pieces: &[(Style, &str)], out: &mut String) {
-    for (k, (style, text)) in pieces.iter().enumerate() {
+    for (style, text) in pieces {
         if !style.is_plain() {
             span_tag(*style, out);
         }
-        // A `</span>` or the next piece's `<span>` comes next.
-        let marker_follows = !style.is_plain() || k + 1 < pieces.len();
-        escape_text(text, Escape::All, marker_follows, out);
+        escape_text(text, Escape::All, out);
         if !style.is_plain() {
             out.push_str("</span>");
         }
@@ -793,15 +805,20 @@ fn safe_line(pieces: &[(Style, &str)], out: &mut String) {
 // The KDE widget edits rich text in Qt and sends the note to `sticky-note widget write` as
 // pieces: the note colour, then for each piece U+001E, its style, U+001F and its text. A style
 // is a comma-separated list of `b`, `i`, `s<px>`, `c#rrggbb` and `h#rrggbb`. Those two control
-// characters are dropped from note text.
+// characters, and the others in `never_sent`, are dropped from note text.
 
 const PIECE: char = '\u{1e}';
 const STYLE_END: char = '\u{1f}';
 
-/// The two characters the wire format is built from, which note text never carries to the
-/// widget.
+/// The two characters the wire format is built from.
 pub fn is_wire_char(c: char) -> bool {
     c == PIECE || c == STYLE_END
+}
+
+/// Characters never sent to the widget: the wire's own, and those Qt's text box treats as
+/// objects or block breaks (a U+FFFC with no object makes Qt drop the text around it).
+fn never_sent(c: char) -> bool {
+    is_wire_char(c) || matches!(c, '\u{fffc}' | '\u{fdd0}' | '\u{fdd1}')
 }
 
 pub fn to_wire(doc: &Doc) -> String {
@@ -829,7 +846,7 @@ pub fn to_wire(doc: &Doc) -> String {
         }
         out.push_str(&tokens.join(","));
         out.push(STYLE_END);
-        out.extend(text.chars().filter(|&c| !is_wire_char(c)));
+        out.extend(text.chars().filter(|&c| !never_sent(c)));
     }
     out
 }
@@ -1021,13 +1038,15 @@ mod tests {
             "C:\\Users\\",
             "ends with \\",
             "a \\ b",
+            "regex: \\d+\\*\\.txt",
+            "C:\\Users\\me\\*.txt",
+            "a \\= b",
+            "x \\< y and \\<word\\>",
+            "a\\*b",
         ] {
             assert_eq!(parse(md).text, md);
             kept(md);
         }
-        // Before `*`, `=` or `<` a backslash is an escape, as in Markdown.
-        assert_eq!(parse("\\*not italic\\*").text, "*not italic*");
-        assert_eq!(parse("\\\\*").text, "\\*");
         // Text with backslashes next to formatting survives.
         round_trip(&doc(&[
             ("a\\", bold()),
@@ -1035,6 +1054,20 @@ mod tests {
             ("\\", Style::PLAIN),
         ]));
         round_trip(&doc(&[("\\*", Style::PLAIN), ("\\", bold())]));
+    }
+
+    #[test]
+    fn text_that_would_read_as_formatting_is_written_as_references() {
+        assert_eq!(round_trip(&doc(&[("*x*", Style::PLAIN)])), "&#42;x&#42;");
+        assert_eq!(
+            round_trip(&doc(&[("2*3*4", Style::PLAIN), ("!", bold())])),
+            "2&#42;3&#42;4**!**"
+        );
+        // `&amp;` is only read in front of a reference, so URLs and HTML stay as they are.
+        for md in ["a=1&amp;b=2", "&lt;b&gt; &nbsp; &#43;", "&", "&amp;"] {
+            assert_eq!(parse(md).text, md);
+            kept(md);
+        }
     }
 
     #[test]
@@ -1063,7 +1096,10 @@ mod tests {
     #[test]
     fn wire_characters_never_reach_the_widget() {
         let d = doc(&[
-            ("hello\u{1e}world\u{1f} and more", Style::PLAIN),
+            (
+                "hello\u{1e}world\u{1f} and \u{fffc}more\u{fdd0}",
+                Style::PLAIN,
+            ),
             ("b", bold()),
         ]);
         let back = from_wire(&to_wire(&d)).unwrap();
@@ -1096,6 +1132,10 @@ mod tests {
             "==x==",
             "\\*",
             "a\\",
+            "&#42;",
+            "&amp;#42;",
+            "&amp;amp;#60;",
+            "&*x*",
             "<span style=\"color: #ff0000\">x</span>",
             "</span>",
             "***",
@@ -1121,8 +1161,8 @@ mod tests {
 
     #[test]
     fn reads_markdown_written_by_hand() {
-        let d = parse("**b** *i* ***bi*** ==m== \\*e\\*");
-        assert_eq!(d.text, "b i bi m *e*");
+        let d = parse("**b** *i* ***bi*** ==m== &#42;e&#42; &#60;span&#61;");
+        assert_eq!(d.text, "b i bi m *e* <span=");
         let styles: Vec<_> = d
             .runs
             .iter()
@@ -1246,7 +1286,8 @@ mod tests {
         let mut rng = Rng(0x9e3779b97f4a7c15);
         let chars = [
             "a", "b", " ", "*", "**", "=", "==", "\\", "<", "<span", "</span>", ">", "\n", "\r\n",
-            "é", "🙂", "_", "#", "-", "---\n", "\"", "\\\\", "\\*", "\t",
+            "é", "🙂", "_", "#", "-", "---\n", "\"", "\\\\", "\\*", "\t", "&", "&#42;", "&amp;",
+            "#42;", "amp;", "&#60;",
         ];
         let styles = [
             Style::PLAIN,

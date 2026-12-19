@@ -15,6 +15,9 @@
 .pragma library
 
 var BASE_SIZE = 16
+// The wire's own characters, and characters Qt's text box treats as objects or block
+// breaks: a U+FFFC with no object makes Qt drop the text around it when it writes HTML.
+var NEVER_SENT = /[\u001e\u001f\ufffc\ufdd0\ufdd1]/g
 var PIECE = "\u001e"
 var STYLE_END = "\u001f"
 
@@ -63,7 +66,7 @@ function canonical(list) {
     }
     for (var k = 0; k < list.length; k++) {
         var style = normalizeStyle(list[k].style)
-        var text = list[k].text.replace(/[\u001e\u001f]/g, "")
+        var text = list[k].text.replace(NEVER_SENT, "")
         if (isPlain(style)) {
             add(text, style)
             continue
@@ -106,7 +109,7 @@ function toWire(color, pieces) {
     var out = color || ""
     var list = canonical(pieces)
     for (var k = 0; k < list.length; k++)
-        out += PIECE + styleTokens(list[k].style) + STYLE_END + list[k].text.replace(/[\u001e\u001f]/g, "")
+        out += PIECE + styleTokens(list[k].style) + STYLE_END + list[k].text
     return out
 }
 
@@ -412,11 +415,20 @@ function normalizeWire(wire) {
     var note = fromWire(wire)
     var pieces = note.pieces.map(function (p) {
         return {
-            text: p.text.replace(/\r\n/g, "\n").replace(/[\r\u2028\u2029]/g, "\n").replace(/\u00a0/g, " "),
+            text: p.text.replace(/\r\n/g, "\n").replace(/[\r\u2028\u2029]/g, "\n").replace(/\u00a0/g, " ").replace(NEVER_SENT, ""),
             style: p.style
         }
     })
     return toWire(note.color, pieces)
+}
+
+// Whether the box's plain text (from getText) and the pieces' text are the same characters,
+// allowing for what the note normalises (Qt's paragraph separators, NBSP, NEVER_SENT).
+function samePlainText(shown, saved) {
+    var norm = function (t) {
+        return t.replace(/\r\n/g, "\n").replace(/[\r\u2028\u2029]/g, "\n").replace(/\u00a0/g, " ").replace(NEVER_SENT, "")
+    }
+    return norm(shown) === norm(saved)
 }
 
 // The note colour at the start of a wire string ("" for the default).

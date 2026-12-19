@@ -141,8 +141,14 @@ PlasmoidItem {
             }
             const reply = out.trim()
             const space = reply.indexOf(" ")
+            const fp = space < 0 ? reply : reply.slice(0, space)
+            // The file still holds what this widget last read or wrote, so the box already
+            // shows it: keep the box and its undo. (It can differ slightly from a fresh read,
+            // such as a space after bold text that the file keeps plain.)
+            if (loaded && fp === fingerprint)
+                return
             const onDisk = RT.normalizeWire(decodeURIComponent(space < 0 ? "" : reply.slice(space + 1)))
-            fingerprint = space < 0 ? reply : reply.slice(0, space)
+            fingerprint = fp
             if (onDisk !== text) {
                 replacing = true
                 text = onDisk
@@ -478,7 +484,18 @@ PlasmoidItem {
                     if (!root.loaded)
                         return
                     root.boxEdited = false
-                    root.text = RT.toWire(root.noteColorHex, RT.fromHtml(text, root.textColor))
+                    let pieces = RT.fromHtml(text, root.textColor)
+                    // Every character the box shows must be in what is saved. If Qt's HTML ever
+                    // leaves some out, the text is saved without its formatting rather than lost.
+                    const shown = getText(0, length)
+                    if (!RT.samePlainText(shown, RT.plainText(pieces))) {
+                        pieces = [{ text: shown, style: RT.plain() }]
+                        root.notice = "Part of this note's formatting couldn't be read, so it was saved without formatting."
+                        // Show it as saved, so the box and the file agree again.
+                        const plainText = pieces
+                        Qt.callLater(() => area.show(plainText, area.cursorPosition, area.cursorPosition))
+                    }
+                    root.text = RT.toWire(root.noteColorHex, pieces)
                 }
 
                 // Shows the note's text, as read from its file.
@@ -497,15 +514,38 @@ PlasmoidItem {
                     note.typing = null
                     if (!style || to <= from)
                         return
+                    // A new line keeps the chosen style for the text typed after it.
+                    if (/^[\u2028\u2029\n]+$/.test(getText(from, to))) {
+                        note.typing = style
+                        note.typingAt = to
+                        note.typingLength = length
+                        return
+                    }
                     const pieces = RT.fromHtml(text, root.textColor)
                     show(RT.restyle(pieces, from, to, () => RT.copyStyle(style)), to, to)
                     note.refreshShown()
                 }
 
+                // Set while a key is handled, so a change without one (a paste from the menu or
+                // the middle button, a drop) can be cleaned up like Ctrl+V.
+                property bool keyChange: false
+                property int lastLength: 0
+
+                // Keeps only what a note can store, so the box looks the same before and after
+                // the note is reopened, and its positions match the saved text.
+                function cleanUp() {
+                    show(RT.fromHtml(text, root.textColor), cursorPosition, cursorPosition)
+                }
+
                 onTextChanged: {
+                    const grew = length - lastLength
+                    lastLength = length
                     if (settingText)
                         return
                     history.edited()
+                    if (!keyChange && root.loaded
+                            && (grew !== 1 || getText(cursorPosition - 1, cursorPosition) === "\ufffc"))
+                        Qt.callLater(cleanUp)
                     // Deleting drops a style chosen for typing, like moving away does.
                     if (note.typing && length <= note.typingLength)
                         note.typing = null
@@ -568,6 +608,8 @@ PlasmoidItem {
                 onActiveFocusChanged: if (activeFocus && root.loaded && !root.isDirty() && !root.saving) root.load()
 
                 Keys.onPressed: event => {
+                    keyChange = true
+                    Qt.callLater(() => area.keyChange = false)
                     note.openTool = ""
                     const ctrl = (event.modifiers & Qt.ControlModifier) && !(event.modifiers & Qt.AltModifier)
                     if (event.matches(StandardKey.Undo)) {
@@ -585,7 +627,7 @@ PlasmoidItem {
                     } else if (event.matches(StandardKey.Paste)) {
                         // Pasted rich text keeps only what a note can store, so it looks the
                         // same before and after the note is reopened.
-                        Qt.callLater(() => area.show(RT.fromHtml(area.text, root.textColor), area.cursorPosition, area.cursorPosition))
+                        Qt.callLater(area.cleanUp)
                     }
                 }
 
@@ -642,6 +684,7 @@ PlasmoidItem {
                         stable = snapshot()
                     }
                     function restore(state) {
+                        note.typing = null
                         area.settingText = true
                         area.text = state.html
                         area.settingText = false

@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 
 const src = readFileSync(new URL("../package/contents/ui/richtext.js", import.meta.url), "utf8")
-const names = ["plain", "toWire", "fromWire", "fromHtml", "toHtml", "restyle", "shownStyle", "styleAt", "changeFor", "plainText", "canonical"]
+const names = ["plain", "normalizeWire", "samePlainText", "toWire", "fromWire", "fromHtml", "toHtml", "restyle", "shownStyle", "styleAt", "changeFor", "plainText", "canonical"]
 const rt = new Function(src.replace(/^\.pragma library$/m, "") + `\nreturn { ${names.join(", ")} }`)()
 
 const style = (o) => Object.assign(rt.plain(), o)
@@ -91,4 +91,14 @@ test("pasted HTML keeps its text and the formatting the note supports", () => {
 test("the wire's own characters never reach the program", () => {
     const wire = rt.toWire("", [{ text: "a\u001eb\u001fc", style: style({}) }])
     assert.deepEqual(rt.fromWire(wire).pieces, [{ text: "abc", style: style({}) }])
+})
+
+test("characters Qt treats as objects never reach the text box", () => {
+    const wire = "\u001e\u001fmid\ufffcafter\ufdd0x"
+    assert.deepEqual(rt.fromWire(rt.normalizeWire(wire)).pieces, [{ text: "midafterx", style: style({}) }])
+})
+
+test("the save check compares characters, not how Qt spells line breaks", () => {
+    assert.ok(rt.samePlainText("a\u2029b\u00a0c", "a\nb c"))
+    assert.ok(!rt.samePlainText("first para\u2029before bold mid\ufffcafter", "first para\nbefore bold"))
 })
