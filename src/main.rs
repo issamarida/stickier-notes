@@ -3,6 +3,7 @@
 //! Stickier Notes: sticky note windows that save as you type.
 
 mod cli;
+mod closing;
 mod fonts;
 mod format;
 mod instance;
@@ -13,9 +14,11 @@ mod storage;
 mod toolbar;
 mod widget;
 
+use closing::{CloseStep, Closing, QuitStep};
 use cosmic_text::{Action, Buffer, Color, Edit, FontSystem, Metrics, Motion, Shaping, SwashCache};
 use note::Note;
 use render::{Canvas, Clip, rgb};
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -33,13 +36,8 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 /// How long to wait before trying again after a failed save.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
-/// How long the "not saved" warning shows before a second close may go on without saving.
-const QUIT_CONFIRM_DELAY: Duration = Duration::from_secs(1);
 /// How long after a window last moved or changed size its place is written down.
 const LAYOUT_DELAY: Duration = Duration::from_millis(500);
-/// Windows the system closed this close together, ending with the last one, were closed by the
-/// session ending (Plasma on Wayland closes every window at logout), not one by one by hand.
-const SESSION_CLOSE: Duration = Duration::from_secs(2);
 /// How far a new note sits from the note it was made from, in logical pixels.
 const NEW_NOTE_OFFSET: f64 = 30.0;
 const DEFAULT_SIZE: (f64, f64) = (320.0, 320.0);
@@ -70,6 +68,8 @@ const SELECTION: Color = Color::rgba(0x3d, 0x7e, 0xe0, 0x55);
 
 enum UserEvent {
     SystemFonts(Box<FontSystem>),
+    /// This copy, started beside one that didn't answer, is now the running copy.
+    TookOver,
     Saved(SaveResult),
     /// Another launch asked for the note; answer whether it came forward.
     Show(std::sync::mpsc::Sender<bool>),
@@ -89,7 +89,7 @@ struct NoteWindow {
     notice: Option<(String, bool)>,
     /// When closing (or quitting) was refused because the last save failed. Doing it again
     /// goes ahead without saving, but only once the message has been on screen for
-    /// `QUIT_CONFIRM_DELAY`.
+    /// `closing::CONFIRM_DELAY`.
     close_armed: Option<(Instant, Closing)>,
     /// The window's outer position in physical pixels, where the system reports it (not on
     /// Wayland), for the state file.
@@ -115,15 +115,6 @@ struct NoteWindow {
     input_at: Option<Instant>,
 }
 
-/// What a refused close was going to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Closing {
-    /// Close this note's window.
-    Hide,
-    /// Quit the app.
-    Quit,
-}
-
 struct App {
     started: Instant,
     font_system: FontSystem,
@@ -133,17 +124,19 @@ struct App {
     notes: Vec<NoteWindow>,
     /// Every note's window as last seen, open or not. Open windows are written over it.
     layout: layout::Layout,
-    /// Where the layout is written; `None` when this copy must not write it.
-    layout_path: Option<PathBuf>,
-    /// What was last written, to skip writes that change nothing.
-    layout_written: String,
+    /// Where the layout is written.
+    layout_path: PathBuf,
+    /// Whether this copy writes the layout: not a measuring run, nor a copy beside one that
+    /// didn't answer (until it takes over).
+    owns_layout: bool,
+    /// What was last written (or read), to skip writes that change nothing.
+    layout_written: layout::Layout,
     /// When the layout is next written, after a window moved, changed size, opened or closed.
     layout_due: Option<Instant>,
     /// Windows from least to most recently focused.
     focus_order: Vec<WindowId>,
-    /// When quitting was refused because a save failed (see `NoteWindow::close_armed`).
-    quit_armed: Option<Instant>,
-    /// Notes whose window the system closed, and when: see `SESSION_CLOSE`.
+    /// The notes whose windows the system closed one after another, each within
+    /// `closing::SESSION_GAP` of the one before, and when: see `closing::session_closed`.
     closed_by_system: Vec<(Instant, String)>,
     opened: bool,
     modifiers: ModifiersState,
@@ -156,12 +149,10 @@ struct App {
     only_new_note: bool,
 }
 
-/// A note's file name, the key of its line in the state file.
-fn note_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
+/// A note's file name, the key of its line in the state file. `None` for a name that isn't
+/// UTF-8, which the state file can't hold (see `layout`).
+fn note_name(path: &Path) -> Option<String> {
+    path.file_name()?.to_str().map(str::to_string)
 }
 
 fn find(notes: &mut [NoteWindow], id: WindowId) -> Option<&mut NoteWindow> {
@@ -280,7 +271,7 @@ impl NoteWindow {
 
     /// The note now saves to a conflict copy: say so, and show the copy from now on.
     fn moved_to(&mut self, copy: PathBuf) {
-        let name = note_name(&copy);
+        let name = copy.file_name().unwrap_or_default().to_string_lossy();
         self.notice = Some((
             format!("This note was changed somewhere else. Your version is saved as {name}."),
             false,
@@ -310,12 +301,12 @@ impl App {
             saver,
             dir,
             notes: Vec::new(),
-            layout_written: layout::serialize(&layout),
+            layout_written: layout.clone(),
             layout,
-            layout_path: Some(layout_path),
+            layout_path,
+            owns_layout: true,
             layout_due: None,
             focus_order: Vec::new(),
-            quit_armed: None,
             closed_by_system: Vec::new(),
             opened: false,
             modifiers: ModifiersState::empty(),
@@ -349,15 +340,12 @@ impl App {
             let path = self.new_note_path();
             self.open_note(event_loop, path, None, None);
         } else {
-            let notes: Vec<(String, std::time::SystemTime)> = storage::list_notes(&self.dir)
-                .into_iter()
-                .filter_map(|(path, modified)| Some((path.file_name()?.to_str()?.into(), modified)))
-                .collect();
+            let notes = storage::list_notes(&self.dir);
             match layout::notes_to_open(&notes, &self.layout) {
-                Some(names) => {
-                    for name in names {
-                        let entry = self.layout.get(&name).copied();
-                        self.open_note(event_loop, self.dir.join(&name), entry, None);
+                Some(paths) => {
+                    for path in paths {
+                        let entry = note_name(&path).and_then(|n| self.layout.get(&n).copied());
+                        self.open_note(event_loop, path, entry, None);
                     }
                 }
                 None => {
@@ -371,9 +359,14 @@ impl App {
         }
     }
 
-    /// Whether a window at `position` (physical pixels) with `size` (logical) would have its
-    /// top bar on one of the monitors there are now.
-    fn reachable(event_loop: &ActiveEventLoop, position: (i32, i32), size: (f64, f64)) -> bool {
+    /// Where a window restored at `position` (physical pixels, if any) with `size` (logical)
+    /// goes: the size made to fit the monitor it lands on, and the position, kept only if the
+    /// window's top bar would be on one of the monitors there are now.
+    fn place(
+        event_loop: &ActiveEventLoop,
+        position: Option<(i32, i32)>,
+        size: (f64, f64),
+    ) -> (Option<(i32, i32)>, (f64, f64)) {
         let monitors: Vec<_> = event_loop.available_monitors().collect();
         let areas: Vec<layout::Area> = monitors
             .iter()
@@ -382,18 +375,31 @@ impl App {
                 (p.x, p.y, s.width, s.height)
             })
             .collect();
-        let scale = monitors
-            .iter()
-            .zip(&areas)
-            .find(|&(_, &(x, y, w, h))| {
-                position.0 >= x
-                    && position.1 >= y
-                    && (position.0 as i64) < x as i64 + w as i64
-                    && (position.1 as i64) < y as i64 + h as i64
+        // The monitor the window lands on, or else the main one.
+        let on = position.and_then(|(px, py)| {
+            monitors.iter().zip(&areas).find(|&(_, &(x, y, w, h))| {
+                px >= x
+                    && py >= y
+                    && (px as i64) < x as i64 + w as i64
+                    && (py as i64) < y as i64 + h as i64
             })
-            .map_or(1.0, |(m, _)| m.scale_factor());
+        });
+        let monitor = on
+            .map(|(m, _)| m.clone())
+            .or_else(|| event_loop.primary_monitor())
+            .or_else(|| monitors.first().cloned());
+        let scale = monitor.as_ref().map_or(1.0, |m| m.scale_factor());
+        let fits = monitor.as_ref().map(|m| {
+            let s: LogicalSize<f64> = m.size().to_logical(scale);
+            (s.width, s.height)
+        });
+        // A monitor that reports no size has nothing to fit into.
+        let fits = fits.filter(|&(w, h)| w >= MIN_SIZE.0 && h >= MIN_SIZE.1);
+        let size = layout::fit_size(size, MIN_SIZE, fits);
         let px = |v: f64| (v * scale).round().max(1.0) as u32;
-        layout::reachable(position, (px(size.0), px(size.1)), &areas, px(REACHABLE))
+        let position = position
+            .filter(|&p| layout::reachable(p, (px(size.0), px(size.1)), &areas, px(REACHABLE)));
+        (position, size)
     }
 
     /// Opens a window for the note at `path`, where `entry` last had it, or at `position`.
@@ -419,14 +425,14 @@ impl App {
         };
         self.saver.track(path.clone(), expect);
 
-        let size = entry.map_or(DEFAULT_SIZE, |e| e.size);
-        let size = (size.0.max(MIN_SIZE.0), size.1.max(MIN_SIZE.1));
-        // A saved place on a monitor that's gone (or moved) would put the note out of reach.
-        let position = position.or_else(|| {
-            entry
-                .and_then(|e| e.position)
-                .filter(|&p| Self::reachable(event_loop, p, size))
-        });
+        let saved = entry.and_then(|e| e.position);
+        // A saved place (or a new note's offset) on a monitor that's gone, moved or too small
+        // would put the note out of reach.
+        let (position, size) = Self::place(
+            event_loop,
+            position.or(saved),
+            entry.map_or(DEFAULT_SIZE, |e| e.size),
+        );
         let mut attributes = Window::default_attributes()
             .with_title("Stickier Notes")
             .with_inner_size(LogicalSize::new(size.0, size.1))
@@ -470,7 +476,9 @@ impl App {
         let inner: LogicalSize<f64> = window.inner_size().to_logical(scale);
         let mut note_window = NoteWindow {
             // Wayland never says where a window is; a place saved in an X11 session is kept.
-            position: position.or_else(|| window.outer_position().ok().map(|p| (p.x, p.y))),
+            position: position
+                .or_else(|| window.outer_position().ok().map(|p| (p.x, p.y)))
+                .or(saved.filter(|_| window.outer_position().is_err())),
             size: (inner.width, inner.height),
             window,
             surface,
@@ -519,37 +527,58 @@ impl App {
     }
 
     fn layout_changed(&mut self) {
-        if self.layout_path.is_some() {
+        if self.owns_layout {
             self.layout_due = Some(Instant::now() + LAYOUT_DELAY);
         }
     }
 
-    /// The layout to write: what is known of every note, with the open windows over it. A note
-    /// gets a line only once it has a file, so an empty note leaves nothing behind.
+    /// The layout to write (see `layout::current`). Lines for notes that are gone are dropped,
+    /// unless the folder couldn't be listed or had no notes.
     fn current_layout(&self) -> layout::Layout {
-        let mut current = self.layout.clone();
-        for nw in &self.notes {
-            let name = note_name(&nw.path);
-            if nw.path.is_file() {
-                current.insert(name, nw.entry(true));
-            } else {
-                current.remove(&name);
-            }
-        }
-        current
+        let files: HashSet<String> = storage::list_notes(&self.dir)
+            .iter()
+            .filter_map(|(path, _)| note_name(path))
+            .collect();
+        let names: Vec<Option<String>> = self.notes.iter().map(|nw| note_name(&nw.path)).collect();
+        let open: Vec<layout::Open> = self
+            .notes
+            .iter()
+            .zip(&names)
+            .map(|(nw, name)| layout::Open {
+                name: name.as_deref(),
+                has_file: nw.path.is_file(),
+                entry: nw.entry(true),
+            })
+            .collect();
+        layout::current(&self.layout, &open, Some(&files).filter(|f| !f.is_empty()))
     }
 
     /// Hands the layout to the save thread, unless nothing changed since the last write.
     fn write_layout(&mut self) {
         self.layout_due = None;
-        let Some(path) = self.layout_path.clone() else {
+        if !self.owns_layout {
             return;
-        };
-        let text = layout::serialize(&self.current_layout());
-        if text != self.layout_written {
-            self.saver.write(path, text.clone().into_bytes());
-            self.layout_written = text;
         }
+        let current = self.current_layout();
+        if current != self.layout_written {
+            let text = layout::serialize(&current);
+            self.saver
+                .write(self.layout_path.clone(), text.into_bytes());
+            self.layout_written = current;
+        }
+    }
+
+    /// The note in window `i` now saves to its conflict copy `copy`: the window shows the copy
+    /// and its line follows; the note it was opened from stays, hidden.
+    fn follow_copy(&mut self, i: usize, copy: PathBuf) {
+        let nw = &mut self.notes[i];
+        if nw.path == copy {
+            return;
+        }
+        let old = note_name(&nw.path);
+        nw.moved_to(copy);
+        layout::moved(&mut self.layout, old.as_deref());
+        self.layout_changed();
     }
 
     /// Sends the note to the save thread if it changed since the last save.
@@ -573,17 +602,14 @@ impl App {
     fn flush(&mut self) -> Vec<(WindowId, String)> {
         let flushed = self.saver.flush_all();
         for (from, to) in flushed.moved {
-            for nw in self.notes.iter_mut().filter(|nw| nw.path == from) {
-                nw.moved_to(to.clone());
+            if let Some(i) = self.notes.iter().position(|nw| nw.path == from) {
+                self.follow_copy(i, to);
             }
         }
-        flushed
-            .failures
+        let open: Vec<&Path> = self.notes.iter().map(|nw| nw.path.as_path()).collect();
+        closing::failing_notes(&flushed.failures, &open)
             .into_iter()
-            .filter_map(|(path, err)| {
-                let nw = self.notes.iter().find(|nw| nw.path == path)?;
-                Some((nw.window.id(), err))
-            })
+            .map(|(i, err)| (self.notes[i].window.id(), err))
             .collect()
     }
 
@@ -595,50 +621,49 @@ impl App {
         self.save_now(i);
         let failed = self.flush().into_iter().find(|(w, _)| *w == id);
         let Some(i) = self.index(id) else { return };
+        let now = Instant::now();
         let nw = &mut self.notes[i];
-        if let Some((_, err)) = failed {
-            match nw.close_armed {
-                // A double-click on × or a held Ctrl+W must not skip past the warning.
-                Some((at, _)) if at.elapsed() < QUIT_CONFIRM_DELAY => return,
-                Some(_) => self.saver.forget(nw.path.clone()),
-                None => {
-                    nw.close_armed = Some((Instant::now(), Closing::Hide));
-                    nw.save_error = Some(format!("Not saved: {err}"));
-                    nw.save_due.get_or_insert(Instant::now() + RETRY_DELAY);
-                    nw.window.request_redraw();
-                    return;
-                }
+        match closing::close_step(failed.is_some(), nw.close_armed, now) {
+            CloseStep::Close => {}
+            CloseStep::CloseWithoutSaving => self.saver.forget(nw.path.clone()),
+            // A double-click on × or a held Ctrl+W must not skip past the warning.
+            CloseStep::Ignore => return,
+            CloseStep::Warn => {
+                let err = failed.map(|(_, err)| err).unwrap_or_default();
+                nw.close_armed = Some((now, Closing::Hide));
+                nw.save_error = Some(format!("Not saved: {err}"));
+                nw.save_due.get_or_insert(now + RETRY_DELAY);
+                nw.window.request_redraw();
+                return;
             }
         }
         let nw = self.notes.remove(i);
         self.focus_order.retain(|w| *w != id);
         let name = note_name(&nw.path);
-        if nw.path.is_file() {
-            self.layout.insert(name.clone(), nw.entry(false));
-            if by_system {
-                let now = Instant::now();
-                self.closed_by_system
-                    .retain(|(at, _)| now.duration_since(*at) < SESSION_CLOSE);
-                self.closed_by_system.push((now, name));
-            }
-        } else {
-            self.layout.remove(&name);
+        let has_file = nw.path.is_file();
+        layout::closed(&mut self.layout, name.as_deref(), has_file, nw.entry(true));
+        // Only an unbroken run of closes by the system can be the session ending.
+        let run_goes_on = self
+            .closed_by_system
+            .last()
+            .is_some_and(|(at, _)| now.duration_since(*at) <= closing::SESSION_GAP);
+        if !by_system || !run_goes_on {
+            self.closed_by_system.clear();
+        }
+        if by_system
+            && closing::SESSION_CLOSES_WINDOWS
+            && has_file
+            && let Some(name) = name
+        {
+            self.closed_by_system.push((now, name));
         }
         drop(nw);
         if self.notes.is_empty() {
-            // Several notes closed by the system at once: the session is ending, not the user
-            // closing notes one by one, so they all reopen. (One note closed this way can't be
-            // told apart from Alt+F4, so it counts as closed.)
-            let now = Instant::now();
-            let session: Vec<&String> = self
-                .closed_by_system
-                .iter()
-                .filter(|(at, _)| by_system && now.duration_since(*at) < SESSION_CLOSE)
-                .map(|(_, name)| name)
-                .collect();
-            if session.len() > 1 {
-                for name in session {
-                    if let Some(entry) = self.layout.get_mut(name) {
+            // Several notes closed by the system one after another: the session is ending, not
+            // the user closing notes one by one, so they all reopen.
+            if by_system {
+                for name in closing::session_closed(&self.closed_by_system) {
+                    if let Some(entry) = self.layout.get_mut(&name) {
                         entry.visible = true;
                     }
                 }
@@ -659,23 +684,26 @@ impl App {
             self.save_now(i);
         }
         let failed = self.flush();
-        let go = match self.quit_armed {
-            _ if failed.is_empty() => true,
-            // A held Ctrl+Q must not skip past the warning.
-            Some(at) if at.elapsed() < QUIT_CONFIRM_DELAY => return,
-            Some(_) => true,
-            None => false,
-        };
-        if go {
-            self.write_layout();
-            let _ = self.saver.flush_all();
-            event_loop.exit();
-            return;
-        }
         let now = Instant::now();
-        self.quit_armed = Some(now);
-        for (id, err) in failed {
-            if let Some(nw) = find(&mut self.notes, id) {
+        let armed: Vec<closing::Armed> = failed
+            .iter()
+            .map(|(id, _)| self.notes.iter().find(|nw| nw.window.id() == *id))
+            .map(|nw| nw.and_then(|nw| nw.close_armed))
+            .collect();
+        // Each failing note must have shown its own warning for a while (a held Ctrl+Q must
+        // not skip past it).
+        let arm = match closing::quit_step(&armed, now) {
+            QuitStep::Quit => {
+                self.write_layout();
+                let _ = self.saver.flush_all();
+                event_loop.exit();
+                return;
+            }
+            QuitStep::Stay(arm) => arm,
+        };
+        for i in arm {
+            let (id, err) = &failed[i];
+            if let Some(nw) = find(&mut self.notes, *id) {
                 nw.close_armed = Some((now, Closing::Quit));
                 nw.save_error = Some(format!("Not saved: {err}"));
                 nw.save_due.get_or_insert(now + RETRY_DELAY);
@@ -1264,6 +1292,16 @@ impl ApplicationHandler<UserEvent> for App {
                     eprintln!("system fonts ready: {:?}", self.started.elapsed());
                 }
             }
+            UserEvent::TookOver => {
+                // The copy that didn't answer has quit: from now on this one keeps the windows'
+                // places, starting from what that copy last wrote.
+                if !self.measure_startup {
+                    self.layout = layout::load(&self.layout_path);
+                    self.layout_written = self.layout.clone();
+                    self.owns_layout = true;
+                    self.layout_changed();
+                }
+            }
             UserEvent::Show(answer) => {
                 if self.notes.is_empty() {
                     let _ = answer.send(false);
@@ -1308,29 +1346,24 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Saved(result) => {
-                let Some(nw) = self.notes.iter_mut().find(|nw| {
+                let Some(i) = self.notes.iter().position(|nw| {
                     nw.path == result.path || result.conflict_copy.as_ref() == Some(&nw.path)
                 }) else {
                     return;
                 };
-                if let Some(copy) = result.conflict_copy
-                    && nw.path != copy
-                {
-                    // The window now shows the copy; the note it was opened from stays, hidden.
-                    let old = note_name(&nw.path);
-                    nw.moved_to(copy);
-                    self.layout.remove(&old);
+                if let Some(copy) = result.conflict_copy {
+                    self.follow_copy(i, copy);
                 }
-                let first_save = !self.layout.contains_key(&note_name(&nw.path));
+                let nw = &mut self.notes[i];
+                // A new note's first save gives it a file, and so a line in the layout.
+                let first_save = note_name(&nw.path)
+                    .is_some_and(|name| !self.layout_written.contains_key(&name));
                 match result.result {
                     Ok(()) => {
                         nw.saved_revision = nw.saved_revision.max(result.revision);
                         nw.close_armed = None;
                         if nw.save_error.take().is_some() {
                             nw.window.request_redraw();
-                        }
-                        if self.notes.iter().all(|nw| nw.save_error.is_none()) {
-                            self.quit_armed = None;
                         }
                     }
                     Err(err) => {
@@ -1340,7 +1373,6 @@ impl ApplicationHandler<UserEvent> for App {
                         nw.window.request_redraw();
                     }
                 }
-                // A new note's first save gives it a file, and so a line in the layout.
                 if first_save {
                     self.layout_changed();
                 }
@@ -1454,10 +1486,16 @@ fn main() {
         }
     };
     let proxy = event_loop.create_proxy();
+    let took_over = event_loop.create_proxy();
     let deliver = move |answer| proxy.send_event(UserEvent::Show(answer)).is_ok();
     let listening = match (&instance, waiting) {
         (Some(lock), _) => lock.listen(deliver),
-        (None, Some(waiting)) => waiting.take_over(deliver),
+        (None, Some(waiting)) => waiting.take_over(
+            move || {
+                let _ = took_over.send_event(UserEvent::TookOver);
+            },
+            deliver,
+        ),
         (None, None) => Ok(()),
     };
     if let Err(err) = listening {
@@ -1466,10 +1504,10 @@ fn main() {
     let measure = args.iter().any(|a| a == "--measure-startup");
     let mut app = App::new(event_loop.create_proxy(), started, dir);
     app.only_new_note = new_note;
-    // A measuring run, or a copy beside one that didn't answer, leaves the windows' places to
-    // the copy that owns them.
+    // A measuring run, or a copy beside one that didn't answer (until it takes over), leaves
+    // the windows' places to the copy that owns them.
     if new_note || measure {
-        app.layout_path = None;
+        app.owns_layout = false;
     }
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("stopped with an error: {err}");

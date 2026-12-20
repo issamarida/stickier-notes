@@ -14,8 +14,12 @@
 //! system doesn't say, as on Wayland), its size in logical pixels, and the note's file name.
 //! The name comes last, so it may hold spaces. A missing, unreadable or damaged file never
 //! keeps a note from opening: lines that don't parse are skipped.
+//!
+//! A file name that isn't valid UTF-8 (possible on Linux, made by another program) can't be
+//! written here, so such a note never gets a line: it stays hidden, except when it is the newest
+//! note and nothing else would open.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -134,17 +138,85 @@ pub fn serialize(layout: &Layout) -> String {
 /// opens; `None` then means the folder has no notes and a new one should open.
 ///
 /// `notes` are the files directly in the notes folder, with when each last changed.
-pub fn notes_to_open(notes: &[(String, SystemTime)], layout: &Layout) -> Option<Vec<String>> {
-    let mut shown: Vec<&(String, SystemTime)> = notes
-        .iter()
-        .filter(|(name, _)| layout.get(name).is_some_and(|e| e.visible))
-        .collect();
+pub fn notes_to_open(notes: &[(PathBuf, SystemTime)], layout: &Layout) -> Option<Vec<PathBuf>> {
+    let shown_in = |path: &Path| {
+        let name = path.file_name().and_then(|n| n.to_str());
+        name.and_then(|n| layout.get(n)).is_some_and(|e| e.visible)
+    };
+    let mut shown: Vec<&(PathBuf, SystemTime)> =
+        notes.iter().filter(|(path, _)| shown_in(path)).collect();
     if shown.is_empty() {
         let newest = notes.iter().max_by_key(|(_, modified)| *modified)?;
         return Some(vec![newest.0.clone()]);
     }
     shown.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    Some(shown.into_iter().map(|(name, _)| name.clone()).collect())
+    Some(shown.into_iter().map(|(path, _)| path.clone()).collect())
+}
+
+/// An open note's window, for `current`.
+pub struct Open<'a> {
+    /// The note's file name, if the state file can hold it.
+    pub name: Option<&'a str>,
+    /// Whether the note has a file yet: an empty new note has none, and gets no line.
+    pub has_file: bool,
+    pub entry: Entry,
+}
+
+/// The layout to write: what is known of every note (`known`), with the open windows over it.
+/// `files` are the names of the notes in the folder: lines for notes that are gone (deleted,
+/// renamed, synced away) are dropped. Without it (the folder couldn't be listed, or had no
+/// notes, as when a synced folder isn't mounted) every line is kept.
+pub fn current(known: &Layout, open: &[Open], files: Option<&HashSet<String>>) -> Layout {
+    let mut layout = known.clone();
+    if let Some(files) = files {
+        layout.retain(|name, _| files.contains(name));
+    }
+    for window in open {
+        let Some(name) = window.name else { continue };
+        if window.has_file {
+            layout.insert(name.to_string(), window.entry);
+        } else {
+            layout.remove(name);
+        }
+    }
+    layout
+}
+
+/// Records a closed window: its note stays, hidden, where the window was. A note that never got
+/// a file leaves nothing behind.
+pub fn closed(layout: &mut Layout, name: Option<&str>, has_file: bool, entry: Entry) {
+    let Some(name) = name else { return };
+    if has_file {
+        layout.insert(
+            name.to_string(),
+            Entry {
+                visible: false,
+                ..entry
+            },
+        );
+    } else {
+        layout.remove(name);
+    }
+}
+
+/// Records that a window moved from note `from` to its conflict copy: the window's line
+/// follows it (as an open window, through `current`), and `from` keeps the other version,
+/// hidden, with no line.
+pub fn moved(layout: &mut Layout, from: Option<&str>) {
+    if let Some(from) = from {
+        layout.remove(from);
+    }
+}
+
+/// The largest a restored window may be, in logical pixels, whatever the state file says.
+pub const MAX_SIZE: (f64, f64) = (4096.0, 4096.0);
+
+/// A saved size made to fit: no smaller than `min`, no larger than `max` (the monitor) or
+/// `MAX_SIZE`.
+pub fn fit_size(size: (f64, f64), min: (f64, f64), max: Option<(f64, f64)>) -> (f64, f64) {
+    let max = max.unwrap_or(MAX_SIZE);
+    let max = (max.0.min(MAX_SIZE.0), max.1.min(MAX_SIZE.1));
+    (size.0.min(max.0).max(min.0), size.1.min(max.1).max(min.1))
 }
 
 /// A monitor's area in physical pixels: x, y, width, height.
@@ -261,15 +333,122 @@ hidden - - 250 150 also good.md\r
         let _ = fs::remove_dir_all(&base);
     }
 
-    fn notes(list: &[(&str, u64)]) -> Vec<(String, SystemTime)> {
+    fn notes(list: &[(&str, u64)]) -> Vec<(PathBuf, SystemTime)> {
         list.iter()
             .map(|(n, t)| {
                 (
-                    n.to_string(),
+                    PathBuf::from("/n").join(n),
                     SystemTime::UNIX_EPOCH + Duration::from_secs(*t),
                 )
             })
             .collect()
+    }
+
+    fn names(paths: Option<Vec<PathBuf>>) -> Option<Vec<String>> {
+        paths.map(|paths| {
+            paths
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_whose_name_isnt_utf8_opens_only_as_the_newest() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = PathBuf::from("/n").join(std::ffi::OsStr::from_bytes(b"caf\xe9.md"));
+        let t = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let files = vec![(PathBuf::from("/n/a.md"), t(10)), (odd.clone(), t(40))];
+        assert_eq!(notes_to_open(&files, &Layout::new()), Some(vec![odd]));
+        let mut layout = Layout::new();
+        layout.insert("a.md".into(), entry(true, None, 300.0, 300.0));
+        assert_eq!(
+            names(notes_to_open(&files, &layout)),
+            Some(vec!["a.md".into()])
+        );
+    }
+
+    fn open(name: &str, has_file: bool, at: (i32, i32)) -> Open<'_> {
+        Open {
+            name: Some(name),
+            has_file,
+            entry: entry(true, Some(at), 320.0, 320.0),
+        }
+    }
+
+    #[test]
+    fn open_windows_are_written_over_what_is_known() {
+        let mut known = Layout::new();
+        known.insert("a.md".into(), entry(false, Some((1, 1)), 300.0, 300.0));
+        known.insert("b.md".into(), entry(false, None, 300.0, 300.0));
+        let windows = [
+            open("a.md", true, (50, 60)),
+            // A new note with no text yet: no line.
+            open("new.md", false, (0, 0)),
+            // A note whose name the state file can't hold.
+            Open {
+                name: None,
+                has_file: true,
+                entry: entry(true, None, 1.0, 1.0),
+            },
+        ];
+        let layout = current(&known, &windows, None);
+        assert_eq!(layout.len(), 2);
+        assert_eq!(layout["a.md"], entry(true, Some((50, 60)), 320.0, 320.0));
+        assert_eq!(layout["b.md"], known["b.md"]);
+    }
+
+    #[test]
+    fn lines_for_notes_that_are_gone_are_dropped_only_when_the_folder_was_listed() {
+        let mut known = Layout::new();
+        known.insert("a.md".into(), entry(false, None, 300.0, 300.0));
+        known.insert("gone.md".into(), entry(true, None, 300.0, 300.0));
+        let files: HashSet<String> = ["a.md".to_string()].into();
+        let layout = current(&known, &[], Some(&files));
+        assert_eq!(layout.keys().collect::<Vec<_>>(), vec!["a.md"]);
+        // The folder couldn't be listed or was empty (a synced folder not mounted): keep all.
+        assert_eq!(current(&known, &[], None), known);
+    }
+
+    #[test]
+    fn a_closed_window_leaves_its_note_hidden_where_it_was() {
+        let mut layout = Layout::new();
+        let was = entry(true, Some((10, 20)), 330.0, 250.0);
+        closed(&mut layout, Some("a.md"), true, was);
+        assert_eq!(layout["a.md"], entry(false, Some((10, 20)), 330.0, 250.0));
+        // An empty note leaves nothing, and takes away a line it had.
+        layout.insert("empty.md".into(), was);
+        closed(&mut layout, Some("empty.md"), false, was);
+        assert!(!layout.contains_key("empty.md"));
+        closed(&mut layout, None, true, was);
+        assert_eq!(layout.len(), 1);
+    }
+
+    #[test]
+    fn a_conflict_copy_takes_the_windows_line() {
+        let mut known = Layout::new();
+        known.insert("a.md".into(), entry(true, Some((5, 5)), 300.0, 300.0));
+        moved(&mut known, Some("a.md"));
+        let copy = "a (conflict 1).md";
+        let layout = current(&known, &[open(copy, true, (5, 5))], None);
+        assert_eq!(layout.keys().collect::<Vec<_>>(), vec![copy]);
+        assert!(layout[copy].visible);
+    }
+
+    #[test]
+    fn a_restored_size_fits_the_monitor() {
+        let min = (240.0, 140.0);
+        assert_eq!(
+            fit_size((320.0, 300.0), min, Some((1280.0, 800.0))),
+            (320.0, 300.0)
+        );
+        assert_eq!(
+            fit_size((3000.0, 2000.0), min, Some((1280.0, 800.0))),
+            (1280.0, 800.0)
+        );
+        assert_eq!(fit_size((90_000.0, 50.0), min, None), (MAX_SIZE.0, 140.0));
+        assert_eq!(fit_size((100.0, 100.0), min, Some((8000.0, 8000.0))), min);
     }
 
     #[test]
@@ -282,7 +461,7 @@ hidden - - 250 150 also good.md\r
         // A shown note whose file is gone is skipped.
         layout.insert("gone.md".into(), entry(true, None, 300.0, 300.0));
         assert_eq!(
-            notes_to_open(&files, &layout),
+            names(notes_to_open(&files, &layout)),
             Some(vec!["b.md".to_string(), "a.md".to_string()])
         );
     }
@@ -293,7 +472,10 @@ hidden - - 250 150 also good.md\r
         let files = notes(&[("a.md", 10), ("d.md", 40)]);
         let mut layout = Layout::new();
         layout.insert("a.md".into(), entry(true, None, 300.0, 300.0));
-        assert_eq!(notes_to_open(&files, &layout), Some(vec!["a.md".into()]));
+        assert_eq!(
+            names(notes_to_open(&files, &layout)),
+            Some(vec!["a.md".into()])
+        );
     }
 
     #[test]
@@ -301,16 +483,19 @@ hidden - - 250 150 also good.md\r
         let files = notes(&[("a.md", 10), ("b.md", 40), ("c.md", 20)]);
         // Before many notes there is no state at all.
         assert_eq!(
-            notes_to_open(&files, &Layout::new()),
+            names(notes_to_open(&files, &Layout::new())),
             Some(vec!["b.md".into()])
         );
         // Every note was closed.
         let mut layout = Layout::new();
         layout.insert("a.md".into(), entry(false, None, 300.0, 300.0));
         layout.insert("b.md".into(), entry(false, None, 300.0, 300.0));
-        assert_eq!(notes_to_open(&files, &layout), Some(vec!["b.md".into()]));
+        assert_eq!(
+            names(notes_to_open(&files, &layout)),
+            Some(vec!["b.md".into()])
+        );
         // An empty folder: open a new note.
-        assert_eq!(notes_to_open(&[], &layout), None);
+        assert_eq!(names(notes_to_open(&[], &layout)), None);
     }
 
     #[test]

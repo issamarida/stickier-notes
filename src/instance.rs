@@ -164,10 +164,11 @@ impl Lock {
 
 impl Waiting {
     /// Waits on a background thread for the copy that didn't answer to quit, then becomes the
-    /// running copy and answers later launches like `Lock::listen`. The lock is then held until
-    /// this process ends.
+    /// running copy, calls `became_first`, and answers later launches like `Lock::listen`. The
+    /// lock is then held until this process ends.
     pub fn take_over(
         self,
+        became_first: impl FnOnce() + Send + 'static,
         deliver: impl Fn(Sender<bool>) -> bool + Send + 'static,
     ) -> io::Result<()> {
         thread::Builder::new()
@@ -178,6 +179,7 @@ impl Waiting {
                     return;
                 }
                 let lock = become_first(&self.dir, self.file);
+                became_first();
                 match &lock.listener {
                     Some((listener, token)) => serve(listener, token, &deliver),
                     // Keep the lock anyway (see `become_first`).
@@ -400,17 +402,23 @@ mod tests {
         };
         let shown = Arc::new(AtomicBool::new(false));
         let flag = shown.clone();
+        let first = Arc::new(AtomicBool::new(false));
+        let became = first.clone();
         waiting
-            .take_over(move |answer| {
-                flag.store(true, Ordering::SeqCst);
-                answer.send(true).is_ok()
-            })
+            .take_over(
+                move || became.store(true, Ordering::SeqCst),
+                move |answer| {
+                    flag.store(true, Ordering::SeqCst);
+                    answer.send(true).is_ok()
+                },
+            )
             .unwrap();
         thread::sleep(Duration::from_millis(200));
         assert!(
             !dir.join("port").exists(),
             "took over while the lock was held"
         );
+        assert!(!first.load(Ordering::SeqCst));
         // The silent copy quits; the next launch finds the one that opened a new note. (The
         // waiting copy's thread then holds the lock until the test run ends.)
         drop(silent);
@@ -424,6 +432,7 @@ mod tests {
         }
         assert!(matches!(claim(&dir).unwrap(), Instance::Shown));
         assert!(shown.load(Ordering::SeqCst));
+        assert!(first.load(Ordering::SeqCst), "told the app it runs now");
         let _ = fs::remove_dir_all(&dir);
     }
 
