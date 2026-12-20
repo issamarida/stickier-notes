@@ -2,14 +2,17 @@
 # Measures Stickier Notes and xpad the same way, in a throwaway Arch Linux container with a
 # virtual X11 screen (Xvfb): the time from launch until the note window is shown, and the
 # memory each uses 3 seconds later. Median of 10 launches, after one launch that warms up.
-# Needs Docker. Nothing touches your own desktop or notes.
+# Needs Docker on x86_64 Linux. Nothing touches your own desktop or notes. These numbers come
+# from a bare X server with no desktop around it; on a real desktop both apps take longer.
 #
 #   scripts/compare-xpad.sh [program]     default: target/release/stickier-notes
 set -eu
+[ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || { echo "this script needs x86_64 Linux" >&2; exit 1; }
 bin=$(realpath "${1:-target/release/stickier-notes}")
 [ -x "$bin" ] || { echo "no program at $bin; run cargo build --release first" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT TERM
 cp "$bin" "$work/stickier-notes"
 
 cat > "$work/measure.py" <<'EOF'
@@ -65,16 +68,23 @@ EOF
 cat > "$work/run.sh" <<'EOF'
 set -e
 pacman -Syu --noconfirm --needed xpad xorg-server-xvfb python-xlib ttf-dejavu \
-    libxkbcommon-x11 libxcursor libxi >/dev/null 2>&1
+    libxkbcommon-x11 libxcursor libxi > /tmp/pacman.log 2>&1 || { cat /tmp/pacman.log; exit 1; }
 echo "Arch Linux container, Xvfb; xpad $(pacman -Q xpad | cut -d' ' -f2)"
 echo
-Xvfb :9 -screen 0 1280x800x24 >/dev/null 2>&1 &
+# Host networking (below) shares the host's abstract X sockets, so pick a free display number.
+display=73
+while [ -e /tmp/.X11-unix/X$display ] || grep -q "@/tmp/.X11-unix/X$display\$" /proc/net/unix; do
+    display=$((display + 1))
+done
+Xvfb :$display -screen 0 1280x800x24 >/dev/null 2>&1 &
 sleep 1
-export DISPLAY=:9
+export DISPLAY=:$display
 echo "| | Window shown after launch | Memory after 3 s |"
 echo "|---|---|---|"
 python /w/measure.py stickier 'Stickier Notes' /w/stickier-notes
 python /w/measure.py xpad xpad xpad
 EOF
 
-docker run --rm --network=host -v "$work:/w" archlinux:latest sh /w/run.sh
+# Host networking: Docker's bridge networking doesn't work on every machine, and pacman needs
+# the network. --init lets Ctrl-C stop the container.
+docker run --rm --init --network=host -v "$work:/w" archlinux:latest sh /w/run.sh
