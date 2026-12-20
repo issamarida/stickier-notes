@@ -7,7 +7,8 @@
 # by its full path, because ~/.local/bin is often not on the desktop's PATH.
 #
 # Only the files named in this folder's `files` list are copied, and only files sticky-note
-# ships are ever removed, whatever else sits in this folder or the prefix.
+# ships (and folders they leave empty) are ever removed, whatever else sits in this folder or
+# the prefix.
 set -eu
 # With CDPATH set, `cd` prints the folder it found, which would end up in the paths below.
 unset CDPATH
@@ -38,7 +39,7 @@ manifest=$lib/files
 # Whether `f` (relative to the prefix) is a file sticky-note ships. Nothing else is removed.
 ours() {
     case $1 in
-    "" | /* | */ | *..*) return 1 ;;
+    "" | /* | */ | *..* | . | ./* | */. | */./*) return 1 ;;
     bin/sticky-note | "share/applications/$id.desktop" | "share/metainfo/$id.metainfo.xml") ;;
     "share/icons/hicolor/"*"/apps/$id."* | "share/plasma/plasmoids/$id/"* | share/doc/sticky-note/*) ;;
     *) return 1 ;;
@@ -66,7 +67,12 @@ uninstall() {
     [ -f "$manifest" ] || { printf 'no sticky-note install found in %s\n' "$prefix" >&2; exit 1; }
     # Start at login, if it was turned on for this copy. `autostart on` writes the program's
     # resolved path, escaped as above, and either the prefix or its bin folder may be a link.
-    autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$id.desktop"
+    # The program ignores a relative XDG_CONFIG_HOME, so this does too.
+    case ${XDG_CONFIG_HOME:-} in
+    /*) autostart=$XDG_CONFIG_HOME ;;
+    *) autostart=$HOME/.config ;;
+    esac
+    autostart=$autostart/autostart/$id.desktop
     if [ -f "$autostart" ]; then
         for p in "$prefix/bin" "$(cd -P "$prefix" && pwd)/bin" "$(cd -P "$prefix/bin" 2>/dev/null && pwd)"; do
             if grep -qxF "Exec=\"$(exec_escape "$p/sticky-note")\"" "$autostart"; then
@@ -79,7 +85,11 @@ uninstall() {
     while IFS= read -r f; do
         if ours "$f"; then rm -f "$prefix/$f"; fi
     done < "$manifest"
-    rm -rf "$prefix/share/plasma/plasmoids/$id" "$prefix/share/doc/sticky-note" "$lib"
+    # Folders only once empty: a widget folder may also hold someone's own files (a clone).
+    find "$prefix/share/plasma/plasmoids/$id" "$prefix/share/doc/sticky-note" -depth -type d \
+        -empty -exec rmdir {} \; 2>/dev/null || true
+    rm -f "$manifest" "$lib/uninstall.sh"
+    rmdir "$lib" 2>/dev/null || true
     command -v update-desktop-database >/dev/null && update-desktop-database -q "$prefix/share/applications" || true
     printf 'sticky-note removed from %s. Your notes are still in their folder.\n' "$prefix"
 }
@@ -93,11 +103,25 @@ fi
 while IFS= read -r f; do
     ours "$f" || { printf 'unexpected file in the list: %s\n' "$f" >&2; exit 1; }
     [ -f "$here/$f" ] || { printf '%s is missing: download the release again\n' "$here/$f" >&2; exit 1; }
+    if [ -d "$prefix/$f" ] && [ ! -L "$prefix/$f" ]; then
+        printf '%s is a folder; move it away and run this again\n' "$prefix/$f" >&2
+        exit 1
+    fi
 done < "$here/files"
 unlink_dirs
+# The uninstaller and a list of everything this and an earlier version installed come first, so
+# an install that stops partway can still be removed.
+mkdir -p "$lib"
+{ if [ -f "$manifest" ]; then cat "$manifest"; fi; cat "$here/files"; } | LC_ALL=C sort -u > "$manifest.new"
+mv -f "$manifest.new" "$manifest"
+rm -f "$lib/uninstall.sh.new"
+cp "$here/install.sh" "$lib/uninstall.sh.new"
+chmod 755 "$lib/uninstall.sh.new"
+mv -f "$lib/uninstall.sh.new" "$lib/uninstall.sh"
 while IFS= read -r f; do
     mkdir -p "$prefix/$(dirname "$f")"
     # A new file, then a rename, so a running copy keeps working until it exits.
+    rm -f "$prefix/$f.new"
     cp "$here/$f" "$prefix/$f.new"
     mv -f "$prefix/$f.new" "$prefix/$f"
 done < "$here/files"
@@ -107,12 +131,8 @@ if [ -f "$manifest" ]; then
         if ours "$f" && ! grep -qxF "$f" "$here/files"; then rm -f "$prefix/$f"; fi
     done < "$manifest"
 fi
-mkdir -p "$lib"
 cp "$here/files" "$manifest.new"
 mv -f "$manifest.new" "$manifest"
-cp "$here/install.sh" "$lib/uninstall.sh.new"
-chmod 755 "$lib/uninstall.sh.new"
-mv -f "$lib/uninstall.sh.new" "$lib/uninstall.sh"
 
 # Point the menu entry at the program.
 desktop="$prefix/share/applications/$id.desktop"
