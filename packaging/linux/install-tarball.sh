@@ -7,8 +7,8 @@
 # by its full path, because ~/.local/bin is often not on the desktop's PATH.
 #
 # Only the files named in this folder's `files` list are copied, and only files sticky-note
-# ships (and folders they leave empty) are ever removed, whatever else sits in this folder or
-# the prefix.
+# ships (and its own widget and docs folders, once empty) are ever removed, whatever else sits
+# in this folder or the prefix. Shared folders such as share/icons stay, as with a package.
 set -eu
 # With CDPATH set, `cd` prints the folder it found, which would end up in the paths below.
 unset CDPATH
@@ -44,6 +44,13 @@ ours() {
     "share/icons/hicolor/"*"/apps/$id."* | "share/plasma/plasmoids/$id/"* | share/doc/sticky-note/*) ;;
     *) return 1 ;;
     esac
+}
+
+# Removes the listed file `f` if it is ours. A folder of the user's in its place stays.
+remove() {
+    if ours "$1" && { [ -L "$prefix/$1" ] || [ ! -d "$prefix/$1" ]; }; then
+        rm -f "$prefix/$1"
+    fi
 }
 
 # How a path appears inside the quotes of a desktop file's Exec line: \ " ` and $ take a
@@ -83,7 +90,7 @@ uninstall() {
     fi
     unlink_dirs
     while IFS= read -r f; do
-        if ours "$f"; then rm -f "$prefix/$f"; fi
+        remove "$f"
     done < "$manifest"
     # Folders only once empty: a widget folder may also hold someone's own files (a clone).
     find "$prefix/share/plasma/plasmoids/$id" "$prefix/share/doc/sticky-note" -depth -type d \
@@ -128,7 +135,7 @@ done < "$here/files"
 # Files an older version installed that this one no longer has.
 if [ -f "$manifest" ]; then
     while IFS= read -r f; do
-        if ours "$f" && ! grep -qxF "$f" "$here/files"; then rm -f "$prefix/$f"; fi
+        if ! grep -qxF "$f" "$here/files"; then remove "$f"; fi
     done < "$manifest"
 fi
 cp "$here/files" "$manifest.new"
