@@ -32,12 +32,14 @@ for next time too.
 - Closing a note saves it first and only hides it: its file stays. If that save fails, the note
   stays open and says why; closing again closes it without saving.
 - Quitting (Ctrl+Q) saves every note first. If a note can't be saved, it comes forward (even
-  from behind another note or minimized) and says why, the note you pressed Ctrl+Q in says
-  another note isn't saved, and pressing Ctrl+Q again quits without saving.
+  from behind another note or minimized; on Wayland the desktop highlights it in the taskbar
+  instead) and says why, the note you pressed Ctrl+Q in says another note isn't saved, and
+  pressing Ctrl+Q again quits without saving.
 - Cut only removes text once it is on the clipboard.
 - One copy runs at a time. Opening the app again (from the menu, or after it started at login)
   brings the open notes forward instead of opening the same files twice. (On Wayland, where no
-  program may take the focus, the desktop highlights them in the taskbar instead.)
+  program may take the focus, the desktop highlights the one you used last in the taskbar
+  instead.)
 
 ## Formatting
 
@@ -61,8 +63,9 @@ line at the top. Markdown written by hand opens with the same formatting.
 ## Keys
 
 Ctrl (⌘ on macOS) plus: N new note, W close the note, B bold, I italic, Z undo, Shift+Z or Y
-redo, A select all, C/X/V copy, cut, paste, Q quit. Escape closes an open row of choices. Ctrl+Backspace/Delete (⌥ on macOS)
-deletes a word. Drag the top bar to move the note and the bottom-right corner to resize it.
+redo, A select all, C/X/V copy, cut, paste, Q quit. Escape closes an open row of choices.
+Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the note and the
+bottom-right corner to resize it.
 
 ## Where notes are kept
 

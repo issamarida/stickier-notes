@@ -87,6 +87,9 @@ struct NoteWindow {
     /// Something to tell about the note that isn't an error, and whether the next edit
     /// clears it (a clipboard hiccup) or it stays (the note moved to a conflict copy).
     notice: Option<(String, bool)>,
+    /// A quit pressed in this note was refused because another note isn't saved: say so
+    /// under any other message, until the next edit or until no note fails any more.
+    quit_hint: bool,
     /// When closing (or quitting) was refused because the last save failed. Doing it again
     /// goes ahead without saving, but only once the message has been on screen for
     /// `closing::CONFIRM_DELAY`.
@@ -260,18 +263,20 @@ impl NoteWindow {
         if self.notice.as_ref().is_some_and(|(_, clears)| *clears) {
             self.notice = None;
         }
+        self.quit_hint = false;
         self.save_due = Some(Instant::now() + SAVE_DELAY);
         self.window.request_redraw();
     }
 
     /// Un-minimizes the window and brings it forward. Wayland lets no program take the focus by
     /// itself; there, with `attention`, it asks the desktop to bring the note forward or mark it
-    /// in the taskbar.
-    fn bring_forward(&mut self, attention: bool) {
+    /// in the taskbar. Only the note that ends in `front` takes the focus again once it is no
+    /// longer minimized, so it stays in front.
+    fn bring_forward(&mut self, attention: bool, front: bool) {
         if self.window.is_minimized() == Some(true) {
             // macOS only raises a window that is no longer minimized.
             self.window.set_minimized(false);
-            self.refocus = true;
+            self.refocus = front;
         }
         self.window.focus_window();
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -518,6 +523,7 @@ impl App {
             saved_revision: 0,
             save_error: load_error.map(|e| format!("Couldn't open this note: {e}")),
             notice: None,
+            quit_hint: false,
             close_armed: None,
             bar_extra: 0.0,
             label,
@@ -701,6 +707,7 @@ impl App {
             let _ = self.saver.flush_all();
             event_loop.exit();
         } else {
+            self.clear_quit_hints();
             self.layout_changed();
         }
     }
@@ -751,18 +758,26 @@ impl App {
             self.focus_order.iter().position(|w| *w == id).unwrap_or(0)
         };
         let (order, notice) = closing::refused_quit(&failing, pressed, recency);
+        let front = order.last().copied();
         for i in order {
-            self.notes[i].bring_forward(true);
+            self.notes[i].bring_forward(true, Some(i) == front);
         }
         if notice && let Some(p) = pressed {
             let nw = &mut self.notes[p];
-            nw.notice = Some((
-                format!(
-                    "Another note isn't saved. Press {QUIT_KEYS} again to quit without saving."
-                ),
-                true,
-            ));
+            nw.quit_hint = true;
             nw.window.request_redraw();
+        }
+    }
+
+    /// Drops the "another note isn't saved" line once no note fails to save any more.
+    fn clear_quit_hints(&mut self) {
+        if self.notes.iter().any(|nw| nw.save_error.is_some()) {
+            return;
+        }
+        for nw in &mut self.notes {
+            if std::mem::take(&mut nw.quit_hint) {
+                nw.window.request_redraw();
+            }
         }
     }
 
@@ -1041,6 +1056,19 @@ impl App {
             (Some(err), _) => Some(err.clone()),
             (None, Some((notice, _))) => Some(notice.clone()),
             (None, None) => None,
+        };
+        // Under any notice (a conflict copy's must stay readable), never under this note's
+        // own save error, which already says to press again.
+        let message = if nw.quit_hint && nw.save_error.is_none() {
+            let hint = format!(
+                "Another note isn't saved. Press {QUIT_KEYS} again to quit without saving."
+            );
+            Some(match message {
+                Some(message) => format!("{message}\n{hint}"),
+                None => hint,
+            })
+        } else {
+            message
         };
         let failing = nw.save_error.is_some();
         // A message goes in a strip under the toolbar that grows to fit it, never over the note.
@@ -1376,7 +1404,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let last = order.last().copied();
                 for i in order {
                     // On Wayland, only the note that ends in front asks for attention.
-                    self.notes[i].bring_forward(Some(i) == last);
+                    self.notes[i].bring_forward(Some(i) == last, Some(i) == last);
                 }
             }
             UserEvent::Saved(result) => {
@@ -1398,6 +1426,7 @@ impl ApplicationHandler<UserEvent> for App {
                         nw.close_armed = None;
                         if nw.save_error.take().is_some() {
                             nw.window.request_redraw();
+                            self.clear_quit_hints();
                         }
                     }
                     Err(err) => {
