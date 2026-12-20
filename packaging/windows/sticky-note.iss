@@ -25,8 +25,9 @@ DefaultDirName={autopf}\Sticky Note
 DefaultGroupName=Sticky Note
 DisableProgramGroupPage=yes
 DisableDirPage=auto
+; Per user only: start at login and the uninstaller then always act on the user who installed
+; it, never on an administrator account that approved a prompt.
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..\dist

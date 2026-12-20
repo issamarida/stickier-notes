@@ -253,6 +253,12 @@ jobs:
           Run $exe autostart on | Out-Null
           Check 'autostart on' ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').'Sticky Note' -eq "`"$exe`"")
 
+          # An upgrade must not turn start at login back on after the user turned it off.
+          Run $exe autostart off | Out-Null
+          $p = Start-Process dist\sticky-note-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait -PassThru
+          Check 'upgrade over an existing install' ($p.ExitCode -eq 0)
+          Check 'upgrade left start at login off' ((Run $exe autostart status) -eq 'off')
+
           $env:STICKY_NOTE_DATA_DIR = "$env:RUNNER_TEMP\notes"
           $startup = Run $exe --measure-startup
           Check 'opens a note window' ($startup -match 'first frame on screen')
@@ -365,7 +371,9 @@ jobs:
         run: |
           set -eu
           mkdir release
-          find artifacts -type f -exec mv -n {} release/ \;
+          dupes=$(find artifacts -type f -printf '%f\n' | sort | uniq -d)
+          [ -z "$dupes" ] || { echo "::error::two artifacts hold $dupes"; exit 1; }
+          find artifacts -type f -exec mv {} release/ \;
           cd release
           expected="sticky-note_amd64.deb sticky-note.x86_64.rpm sticky-note-x86_64.pkg.tar.zst
             sticky-note-x86_64.AppImage sticky-note-linux-x86_64.tar.gz

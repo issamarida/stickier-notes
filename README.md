@@ -36,7 +36,7 @@ To build the package yourself instead, run `makepkg -si` in `packaging/arch` of 
 
 **Any Linux**, without root: install into `~/.local` (menu entry and KDE widget included), or use
 the AppImage. Both use the desktop's own X11 and Wayland libraries, which every desktop has.
-Remove it again with `/tmp/sticky-note-linux-x86_64/install.sh --uninstall`.
+Remove it again with `~/.local/lib/sticky-note/uninstall.sh`.
 
 ```sh
 curl -fL https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/sticky-note-linux-x86_64/install.sh
@@ -57,7 +57,7 @@ It installs for your user, with no administrator prompt. A portable
 if you download it in a browser, SmartScreen says "Windows protected your PC": click **More
 info**, then **Run anyway**. The line above doesn't trigger that.
 
-**macOS 10.13 or later**, Apple silicon and Intel (Terminal)
+**macOS**, Apple silicon and Intel; tested on macOS 15 (Terminal)
 
 ```sh
 curl -fLo /tmp/sticky-note.dmg https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-macos.dmg && hdiutil attach -nobrowse -quiet -mountpoint /tmp/sticky-note-dmg /tmp/sticky-note.dmg && rm -rf "/Applications/Sticky Note.app" && cp -R "/tmp/sticky-note-dmg/Sticky Note.app" /Applications/ && hdiutil detach -quiet /tmp/sticky-note-dmg
@@ -154,7 +154,8 @@ The Linux packages and the `~/.local` tarball above include it. Right-click the 
 From a clone, `./widget/install.sh` builds the program into `~/.local/bin/sticky-note` and
 installs the widget for your user, no sudo needed. Run it again after pulling to update. The
 widget is also on each release page as `sticky-note-plasma-widget.plasmoid`, for **Add Widgets →
-Get New → Install Widget From Local File**; it needs the program installed too.
+Get New → Install Widget From Local File**; it needs the program from a Linux package or the
+`~/.local` install above (it looks in `~/.local/bin`, not inside an AppImage).
 
 The widget uses the program for every read and save, so it gets the same crash-safe saving as the app, 0.3 s after you stop typing. Each widget keeps its note in `notes/widgets/`. **Removing the widget doesn't delete its note**: the file stays there. If a save fails, a red bar says why and it retries every 2 s. Edits made to the file elsewhere show up when you click back into the widget, and a save never replaces them: if the file changed while you were typing, your text goes to a conflict copy and the widget says so. Opening a note never rewrites it; only your edits do.
 

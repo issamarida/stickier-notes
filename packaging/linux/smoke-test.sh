@@ -21,13 +21,16 @@ if command -v apt-get >/dev/null; then
     $sudo apt-get update -q >/dev/null
     tools() { $sudo apt-get install -yq --no-install-recommends "$@" >/dev/null; }
     test_tools="xvfb weston desktop-file-utils appstream"
+    desktop_libs="libxkbcommon0 libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6 libwayland-client0"
 elif command -v dnf >/dev/null; then
     tools() { $sudo dnf install -yq "$@" >/dev/null; }
     test_tools="xorg-x11-server-Xvfb weston desktop-file-utils appstream"
+    desktop_libs="libxkbcommon libxkbcommon-x11 libX11 libX11-xcb libXcursor libXi libwayland-client"
 elif command -v pacman >/dev/null; then
     $sudo pacman -Syu --noconfirm --needed >/dev/null
     tools() { $sudo pacman -S --noconfirm --needed "$@" >/dev/null; }
     test_tools="xorg-server-xvfb weston desktop-file-utils appstream"
+    desktop_libs="libxkbcommon libxkbcommon-x11 libx11 libxcursor libxi wayland"
 fi
 
 say "install $kind"
@@ -77,7 +80,7 @@ tarball | appimage)
     # These use the system's X11 and Wayland libraries, which every desktop has but a bare
     # CI machine may not.
     say "install the desktop libraries a portable download uses"
-    tools libxkbcommon0 libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6 libwayland-client0
+    tools $desktop_libs
     ;;
 esac
 
@@ -148,7 +151,13 @@ deb) $sudo apt-get remove -yq sticky-note >/dev/null ;;
 rpm) $sudo dnf remove -yq sticky-note >/dev/null ;;
 arch) $sudo pacman -R --noconfirm sticky-note >/dev/null ;;
 tarball)
-    /tmp/sticky-note-linux-*/install.sh --uninstall
+    # The installed uninstaller, as after a reboot has emptied /tmp, with a stray PREFIX that
+    # it must ignore.
+    rm -rf /tmp/sticky-note-linux-*
+    sticky-note autostart on
+    PREFIX=/nonexistent "$prefix/lib/sticky-note/uninstall.sh"
+    [ ! -e "$XDG_CONFIG_HOME/autostart/$id.desktop" ] || fail "the autostart entry is still there"
+    [ ! -e "$prefix/lib/sticky-note" ] || fail "the uninstaller is still there"
     [ ! -e "$prefix/bin/sticky-note" ] || fail "$prefix/bin/sticky-note is still there"
     [ ! -e "$share/applications/$id.desktop" ] || fail "the menu entry is still there"
     echo "all checks passed"

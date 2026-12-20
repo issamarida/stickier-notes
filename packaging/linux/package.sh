@@ -78,7 +78,14 @@ nfpm package --config "$work/nfpm.yaml" --packager deb --target "$out/sticky-not
 nfpm package --config "$work/nfpm.yaml" --packager rpm --target "$out/sticky-note.$arch.rpm"
 # Arch Linux itself is x86_64 only; Arch Linux ARM users can build with the PKGBUILD.
 if [ "$arch" = x86_64 ]; then
-    nfpm package --config "$work/nfpm.yaml" --packager archlinux --target "$out/sticky-note-$arch.pkg.tar.zst"
+    # nfpm drops "-rc.1" for Arch, which would make a pre-release look like the release.
+    # pacman sorts 1.2.3rc1 before 1.2.3, so write that.
+    case $version in
+    *-*) arch_version="${version%%-*}$(printf '%s' "${version#*-}" | tr -d '.-')" ;;
+    *) arch_version=$version ;;
+    esac
+    sed "s/^version: .*/version: $arch_version\nversion_schema: none/" "$work/nfpm.yaml" > "$work/nfpm-arch.yaml"
+    nfpm package --config "$work/nfpm-arch.yaml" --packager archlinux --target "$out/sticky-note-$arch.pkg.tar.zst"
 fi
 
 # Tarball: the ~/.local layout plus install.sh, which copies it there (or to another prefix)
