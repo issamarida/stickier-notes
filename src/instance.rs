@@ -72,7 +72,7 @@ pub fn state_dir(notes: &Path) -> PathBuf {
     dirs::runtime_dir()
         .or_else(dirs::data_local_dir)
         .unwrap_or_else(std::env::temp_dir)
-        .join("sticky-note")
+        .join("stickier-notes")
         .join(format!("instance-{id:08x}"))
 }
 
