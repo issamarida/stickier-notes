@@ -29,7 +29,7 @@ The KDE Plasma widget (left) and the app's own window (right).
 | Runs on Linux, Windows and macOS | ✅ | Windows; the web and phones with an account | macOS only | KDE only | Linux |
 | Notes are files any app can open | ✅ Markdown | ❌ Kept inside the app | Partly: RTFD, in the app's private folder | ✅ HTML | ✅ Plain text |
 | Text sizes and colours inside a note | ✅ | ❌ | ✅ | ❌ One text colour and size per note | ❌ One font and colour per note |
-| Several notes at once | One window for now | ✅ | ✅ | ✅ | ✅ |
+| Several notes at once | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Wayland | ✅ | — | — | ✅ | Partly |
 | Opens in, memory, side by side | 10–12 ms, 12 MB | — | — | Part of the desktop | 73–91 ms, 43 MB |
 | Open source | ✅ | ❌ | ❌ | ✅ | ✅ |
@@ -97,9 +97,9 @@ the note.
 
 ## More
 
-- [How saving works, formatting, keys and where notes are kept](docs/guide.md)
+- [Many notes, how saving works, formatting, keys and where notes are kept](docs/guide.md)
 - [Speed, and the full comparison with sources](docs/speed.md)
-- Status: early, one note window for now. The plan is in the
+- Status: early. The plan is in the
   [issues](https://github.com/issamarida/stickier-notes/issues).
 
 [MIT licence](LICENSE). The bundled Inter font is under the

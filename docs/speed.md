@@ -9,7 +9,7 @@
 | Works offline | Yes | Yes; syncing needs the internet | Yes | Yes | Yes |
 | Your notes are | Markdown files you can open in any editor | Kept by the app, and in Microsoft's cloud when you sign in | RTFD files in the app's private folder[^stickies] | HTML saved as `.txt` files in `~/.local/share/plasma_notes`[^kde] | Plain-text files in `~/.config/xpad`[^xpadfaq] |
 | Formatting | Bold, italic, 4 text sizes, 7 text colours, 5 highlights, 8 note colours | Bold, italic, underline, strikethrough, bullets, pictures, note colours; no font or size choice[^ms] | Fonts, sizes, colours | Bold, italic, underline, strikethrough; note colour; one text colour and one text size per note[^kde] | One font and colour per note |
-| Several notes at once | One window for now | Yes | Yes | Yes (one per widget) | Yes |
+| Several notes at once | Yes | Yes | Yes | Yes (one per widget) | Yes |
 | Wayland | Yes, and X11 | — | — | Yes | Partly: notes can't be resized or moved by their title bar[^xpad] |
 | Window shown after launch, memory[^cmp] | 10–12 ms, 12 MB | Not measured (no Linux version) | Not measured (no Linux version) | Part of the Plasma desktop | 73–91 ms, 43 MB |
 | Open source | Yes (MIT) | No | No | Yes (GPL) | Yes (GPL) |
@@ -54,7 +54,7 @@ launch in a freshly started session took up to 250 ms.
 While typing the text in [the README's GIF](../README.md) (92 key presses and clicks, on XWayland),
 each new frame was drawn 0.27 ms after the input in the median case and within 0.8 ms for 95% of
 them; the slowest took 7.9 ms. Run the app with `STICKIER_NOTES_TIMING=1` and it prints an
-`input to screen:` line for each one. `--measure-startup` opens the note, prints the time to the
+`input to screen:` line for each one. `--measure-startup` opens the notes, prints the time to the
 first frame (and memory on Linux), then quits.
 
 Downloads are 1.7 MB (Windows zip) to 3.5 MB (AppImage).

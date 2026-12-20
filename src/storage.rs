@@ -68,26 +68,53 @@ fn move_old_folder(old: &Path, new: &Path) {
     }
 }
 
-/// The note to open at launch: the most recently changed one, or a new file name.
-pub fn pick_note(dir: &Path) -> PathBuf {
-    let newest = fs::read_dir(dir).ok().and_then(|entries| {
-        entries
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .max_by_key(|(modified, _)| *modified)
-            .map(|(_, path)| path)
-    });
-    newest.unwrap_or_else(|| new_note_path(dir))
+/// The notes directly in `dir` (never those in a subfolder, such as the KDE widget's
+/// `widgets/`), with when each last changed. A link to a note counts as that note.
+pub fn list_notes(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
+        .filter_map(|e| {
+            // `DirEntry::metadata` doesn't follow links; this does.
+            let meta = fs::metadata(e.path()).ok()?;
+            meta.is_file().then_some((e.path(), meta.modified().ok()?))
+        })
+        .collect()
 }
 
 /// A file name for a new note, from the current time. Nothing is written until it has text.
 pub fn new_note_path(dir: &Path) -> PathBuf {
+    unused_note_path(dir, |_| false)
+}
+
+/// Like `new_note_path`, but never a name that exists or that `taken` claims (a note open in a
+/// window that has no file yet): two new notes in the same millisecond get different names.
+pub fn unused_note_path(dir: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    dir.join(format!("{millis}.md"))
+    (0..)
+        .map(|n| match n {
+            0 => dir.join(format!("{millis}.md")),
+            n => dir.join(format!("{millis}-{n}.md")),
+        })
+        .find(|p| !taken(p) && fs::symlink_metadata(p).is_err())
+        .expect("an unused name")
+}
+
+/// A number naming the notes folder `notes`, for files kept about it elsewhere on this machine.
+/// The same folder gives the same number whether or not it exists yet, and through any symlink
+/// to it.
+pub fn folder_id(notes: &Path) -> u32 {
+    let _ = fs::create_dir_all(notes);
+    let notes = fs::canonicalize(notes)
+        .or_else(|_| std::path::absolute(notes))
+        .unwrap_or_else(|_| notes.to_path_buf());
+    Fingerprint::of(notes.to_string_lossy().as_bytes()).hash
 }
 
 /// Reads a note and what its file held, for `Saver::track`. A missing file is an empty note.
@@ -278,6 +305,15 @@ pub struct SaveResult {
     pub result: Result<(), String>,
 }
 
+/// What `Saver::flush_all` found once every queued save was tried.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Flushed {
+    /// Each note whose latest save failed, by the file its saves now go to, with the reason.
+    pub failures: Vec<(PathBuf, String)>,
+    /// Every note that moved to a conflict copy so far: from its name to the copy.
+    pub moved: Vec<(PathBuf, PathBuf)>,
+}
+
 enum Job {
     Track(PathBuf, Expect),
     Save {
@@ -285,7 +321,11 @@ enum Job {
         text: String,
         revision: u64,
     },
-    Flush(Sender<Result<(), String>>),
+    /// Replace a file that isn't a note (the window state) with these bytes.
+    Write(PathBuf, Vec<u8>),
+    /// Stop reporting a failed save of this note: its text was given up.
+    Forget(PathBuf),
+    Flush(Sender<Flushed>),
 }
 
 /// Background thread that writes notes. Queued saves of the same note are merged, so only the
@@ -326,17 +366,39 @@ impl Saver {
         }
     }
 
-    /// Blocks until every save queued so far was tried. Returns the error of any note whose
-    /// latest save failed, so quitting can refuse to throw that text away.
-    pub fn flush(&self) -> Result<(), String> {
-        let Some(tx) = &self.tx else { return Ok(()) };
+    /// Replaces `path` with `bytes` on the save thread, so the window never waits for the
+    /// disk. Only the newest bytes queued for a path are written. Failures are only logged:
+    /// this is for files that can be rebuilt (the window state), never for notes.
+    pub fn write(&self, path: PathBuf, bytes: Vec<u8>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Job::Write(path, bytes));
+        }
+    }
+
+    /// Stops reporting that the latest save of `path` failed (its window closed without saving).
+    pub fn forget(&self, path: PathBuf) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Job::Forget(path));
+        }
+    }
+
+    /// Blocks until every save and write queued so far was tried, and says which notes failed
+    /// (so closing and quitting can refuse to throw that text away) and which moved to
+    /// conflict copies. If the save thread stopped, the failure has an empty path: it belongs
+    /// to every note.
+    pub fn flush_all(&self) -> Flushed {
+        let stopped = || Flushed {
+            failures: vec![(PathBuf::new(), "the save thread stopped".into())],
+            moved: Vec::new(),
+        };
+        let Some(tx) = &self.tx else {
+            return Flushed::default();
+        };
         let (done_tx, done_rx) = mpsc::channel();
         if tx.send(Job::Flush(done_tx)).is_err() {
-            return Err("the save thread stopped".into());
+            return stopped();
         }
-        done_rx
-            .recv()
-            .unwrap_or_else(|_| Err("the save thread stopped".into()))
+        done_rx.recv().unwrap_or_else(|_| stopped())
     }
 }
 
@@ -356,6 +418,7 @@ fn run(rx: Receiver<Job>, on_saved: impl Fn(SaveResult)) {
     while let Ok(first) = rx.recv() {
         let mut latest: HashMap<PathBuf, (String, u64)> = HashMap::new();
         let mut order: Vec<PathBuf> = Vec::new();
+        let mut writes: HashMap<PathBuf, Vec<u8>> = HashMap::new();
         let mut flushes = Vec::new();
         for job in std::iter::once(first).chain(rx.try_iter()) {
             match job {
@@ -371,6 +434,12 @@ fn run(rx: Receiver<Job>, on_saved: impl Fn(SaveResult)) {
                         order.push(path.clone());
                     }
                     latest.insert(path, (text, revision));
+                }
+                Job::Write(path, bytes) => {
+                    writes.insert(path, bytes);
+                }
+                Job::Forget(path) => {
+                    failing.retain(|p, _| p != &path && redirect.get(p) != Some(&path));
                 }
                 Job::Flush(done) => flushes.push(done),
             }
@@ -411,10 +480,21 @@ fn run(rx: Receiver<Job>, on_saved: impl Fn(SaveResult)) {
                 result,
             });
         }
+        for (path, bytes) in writes {
+            if let Err(err) = write_atomic(&path, &bytes) {
+                eprintln!("could not write {}: {err}", path.display());
+            }
+        }
         for done in flushes {
-            let _ = done.send(match failing.values().next() {
-                Some(err) => Err(err.clone()),
-                None => Ok(()),
+            let _ = done.send(Flushed {
+                failures: failing
+                    .iter()
+                    .map(|(p, err)| (redirect.get(p).unwrap_or(p).clone(), err.clone()))
+                    .collect(),
+                moved: redirect
+                    .iter()
+                    .map(|(from, to)| (from.clone(), to.clone()))
+                    .collect(),
             });
         }
     }
@@ -602,9 +682,9 @@ mod tests {
         saver.track(path.clone(), Expect::Content(Fingerprint::of(b"opened")));
         fs::write(&path, "changed elsewhere").unwrap();
         saver.save(path.clone(), "mine 1".into(), 1);
-        assert_eq!(saver.flush(), Ok(()));
+        assert!(saver.flush_all().failures.is_empty());
         saver.save(path.clone(), "mine 2".into(), 2);
-        assert_eq!(saver.flush(), Ok(()));
+        assert!(saver.flush_all().failures.is_empty());
         let copy = results.lock().unwrap()[0].conflict_copy.clone().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "changed elsewhere");
         assert_eq!(fs::read_to_string(&copy).unwrap(), "mine 2");
@@ -613,10 +693,10 @@ mod tests {
         let blocked = dir.join("blocked.md");
         fs::create_dir(&blocked).unwrap();
         saver.save(blocked.clone(), "x".into(), 1);
-        assert!(saver.flush().is_err());
+        assert!(!saver.flush_all().failures.is_empty());
         fs::remove_dir(&blocked).unwrap();
         saver.save(blocked.clone(), "x".into(), 2);
-        assert_eq!(saver.flush(), Ok(()));
+        assert!(saver.flush_all().failures.is_empty());
     }
 
     #[test]
@@ -630,19 +710,107 @@ mod tests {
         saver.track(path.clone(), Expect::Content(Fingerprint::of(b"opened")));
         fs::write(&path, "changed elsewhere").unwrap();
         saver.save(path.clone(), "mine".into(), 1);
-        assert_eq!(saver.flush(), Ok(()));
+        assert!(saver.flush_all().failures.is_empty());
         let copy = results.lock().unwrap()[0].conflict_copy.clone().unwrap();
 
         // The copy can't be written for a moment: the failure is reported...
         fs::remove_file(&copy).unwrap();
         fs::create_dir(&copy).unwrap();
         saver.save(path.clone(), "mine 2".into(), 2);
-        assert!(saver.flush().is_err());
+        assert!(!saver.flush_all().failures.is_empty());
         // ...and cleared once the app, now on the copy, saves it successfully.
         fs::remove_dir(&copy).unwrap();
         saver.save(copy.clone(), "mine 3".into(), 3);
-        assert_eq!(saver.flush(), Ok(()));
+        assert!(saver.flush_all().failures.is_empty());
         assert_eq!(fs::read_to_string(&copy).unwrap(), "mine 3");
+    }
+
+    #[test]
+    fn flush_names_failing_notes_by_their_copy_and_forget_clears_them() {
+        let dir = temp_dir("flush-all");
+        let path = dir.join("a.md");
+        fs::write(&path, "opened").unwrap();
+        let saver = Saver::spawn(|_| {});
+        saver.track(path.clone(), Expect::Content(Fingerprint::of(b"opened")));
+        fs::write(&path, "changed elsewhere").unwrap();
+        saver.save(path.clone(), "mine".into(), 1);
+        let flushed = saver.flush_all();
+        assert!(flushed.failures.is_empty());
+        let copy = flushed.moved[0].1.clone();
+        assert_eq!(flushed.moved, vec![(path.clone(), copy.clone())]);
+
+        // Saves of the old name now fail at the copy, and are reported under the copy's name.
+        fs::remove_file(&copy).unwrap();
+        fs::create_dir(&copy).unwrap();
+        saver.save(path.clone(), "mine 2".into(), 2);
+        let flushed = saver.flush_all();
+        assert_eq!(flushed.failures.len(), 1);
+        assert_eq!(flushed.failures[0].0, copy);
+        // The window was closed without saving: no longer reported.
+        saver.forget(copy.clone());
+        assert_eq!(saver.flush_all().failures, vec![]);
+    }
+
+    #[test]
+    fn writes_keep_only_the_newest_bytes_and_survive_failures() {
+        let dir = temp_dir("write");
+        let saver = Saver::spawn(|_| {});
+        let file = dir.join("state/windows.txt");
+        for n in 0..20 {
+            saver.write(file.clone(), format!("version {n}").into_bytes());
+        }
+        // A write that fails is only logged, and never counts as a failed note.
+        let blocked = dir.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        saver.write(blocked, b"x".to_vec());
+        assert_eq!(saver.flush_all(), Flushed::default());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "version 19");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_note_is_listed_and_a_broken_link_or_folder_link_is_not() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("links");
+        let elsewhere = temp_dir("links-target");
+        fs::write(elsewhere.join("real.md"), "real").unwrap();
+        fs::create_dir_all(elsewhere.join("folder")).unwrap();
+        symlink(elsewhere.join("real.md"), dir.join("linked.md")).unwrap();
+        symlink(elsewhere.join("missing.md"), dir.join("broken.md")).unwrap();
+        symlink(elsewhere.join("folder"), dir.join("folder.md")).unwrap();
+        let names: Vec<_> = list_notes(&dir)
+            .into_iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["linked.md"]);
+    }
+
+    #[test]
+    fn lists_only_the_notes_directly_in_the_folder() {
+        let dir = temp_dir("list");
+        fs::write(dir.join("a.md"), "a").unwrap();
+        fs::write(dir.join("a.md.bak"), "backup").unwrap();
+        fs::write(dir.join("notes.txt"), "x").unwrap();
+        fs::create_dir_all(dir.join("widgets")).unwrap();
+        fs::write(dir.join("widgets/w.md"), "widget").unwrap();
+        fs::create_dir_all(dir.join("folder.md")).unwrap();
+        let names: Vec<_> = list_notes(&dir)
+            .into_iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.md"]);
+    }
+
+    #[test]
+    fn new_names_skip_files_and_open_notes() {
+        let dir = temp_dir("unused");
+        let first = unused_note_path(&dir, |_| false);
+        fs::write(&first, "taken").unwrap();
+        let second = unused_note_path(&dir, |_| false);
+        assert_ne!(first, second);
+        let third = unused_note_path(&dir, |p| p == second);
+        assert!(third != first && third != second);
+        assert_eq!(third.extension().unwrap(), "md");
     }
 
     #[test]
@@ -665,19 +833,21 @@ mod tests {
     }
 
     #[test]
-    fn opens_the_most_recently_changed_note() {
+    fn lists_each_note_with_when_it_last_changed() {
         let dir = temp_dir("pick");
         fs::write(dir.join("old.md"), "old").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(dir.join("new.md"), "new").unwrap();
         fs::write(dir.join("ignored.txt"), "x").unwrap();
-        assert_eq!(pick_note(&dir), dir.join("new.md"));
+        let newest = list_notes(&dir).into_iter().max_by_key(|(_, t)| *t);
+        assert_eq!(newest.map(|(p, _)| p), Some(dir.join("new.md")));
     }
 
     #[test]
     fn empty_folder_gets_a_new_md_name() {
         let dir = temp_dir("empty");
-        let path = pick_note(&dir);
+        assert!(list_notes(&dir).is_empty());
+        let path = new_note_path(&dir);
         assert_eq!(path.extension().unwrap(), "md");
         assert!(!path.exists());
     }
@@ -692,7 +862,7 @@ mod tests {
         for revision in 1..=50 {
             saver.save(path.clone(), format!("text {revision}"), revision);
         }
-        saver.flush().unwrap();
+        assert!(saver.flush_all().failures.is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), "text 50");
         let results = results.lock().unwrap();
         assert!(results.iter().all(|r| r.result.is_ok()));

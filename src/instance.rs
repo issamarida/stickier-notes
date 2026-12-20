@@ -1,10 +1,10 @@
 //! One running copy per notes folder.
 //!
-//! Each launch opens the most recently changed note, so a second copy (started from the menu
-//! while the first runs, or at login and again by hand) would open the same file. No text
-//! would be lost, since saves never replace a version written elsewhere, but the note would
-//! split into a conflict copy. So the first copy holds a lock for its notes folder, and a later
-//! launch asks it to bring its note forward, then quits.
+//! Each launch opens the notes that were open last time, so a second copy (started from the
+//! menu while the first runs, or at login and again by hand) would open the same files. No text
+//! would be lost, since saves never replace a version written elsewhere, but the notes would
+//! split into conflict copies. So the first copy holds a lock for its notes folder, and a later
+//! launch asks it to bring its notes forward, then quits.
 //!
 //! The lock is a file held for as long as the copy runs; the system drops it when the process
 //! ends, even after a crash. The running copy listens on a loopback port and writes the port, a
@@ -62,11 +62,7 @@ pub struct Lock {
 /// The folder for the lock and port files of the notes folder `notes`. The same notes folder
 /// gives the same answer whether or not it exists yet, and through any symlink to it.
 pub fn state_dir(notes: &Path) -> PathBuf {
-    let _ = fs::create_dir_all(notes);
-    let notes = fs::canonicalize(notes)
-        .or_else(|_| std::path::absolute(notes))
-        .unwrap_or_else(|_| notes.to_path_buf());
-    let id = crate::storage::Fingerprint::of(notes.to_string_lossy().as_bytes()).hash;
+    let id = crate::storage::folder_id(notes);
     // A launch without XDG_RUNTIME_DIR (cron, a system service) falls back to the data folder
     // and so doesn't see a copy started from the desktop; neither shows a window there anyway.
     dirs::runtime_dir()
@@ -168,10 +164,11 @@ impl Lock {
 
 impl Waiting {
     /// Waits on a background thread for the copy that didn't answer to quit, then becomes the
-    /// running copy and answers later launches like `Lock::listen`. The lock is then held until
-    /// this process ends.
+    /// running copy, calls `became_first`, and answers later launches like `Lock::listen`. The
+    /// lock is then held until this process ends.
     pub fn take_over(
         self,
+        became_first: impl FnOnce() + Send + 'static,
         deliver: impl Fn(Sender<bool>) -> bool + Send + 'static,
     ) -> io::Result<()> {
         thread::Builder::new()
@@ -182,6 +179,7 @@ impl Waiting {
                     return;
                 }
                 let lock = become_first(&self.dir, self.file);
+                became_first();
                 match &lock.listener {
                     Some((listener, token)) => serve(listener, token, &deliver),
                     // Keep the lock anyway (see `become_first`).
@@ -404,17 +402,23 @@ mod tests {
         };
         let shown = Arc::new(AtomicBool::new(false));
         let flag = shown.clone();
+        let first = Arc::new(AtomicBool::new(false));
+        let became = first.clone();
         waiting
-            .take_over(move |answer| {
-                flag.store(true, Ordering::SeqCst);
-                answer.send(true).is_ok()
-            })
+            .take_over(
+                move || became.store(true, Ordering::SeqCst),
+                move |answer| {
+                    flag.store(true, Ordering::SeqCst);
+                    answer.send(true).is_ok()
+                },
+            )
             .unwrap();
         thread::sleep(Duration::from_millis(200));
         assert!(
             !dir.join("port").exists(),
             "took over while the lock was held"
         );
+        assert!(!first.load(Ordering::SeqCst));
         // The silent copy quits; the next launch finds the one that opened a new note. (The
         // waiting copy's thread then holds the lock until the test run ends.)
         drop(silent);
@@ -428,6 +432,7 @@ mod tests {
         }
         assert!(matches!(claim(&dir).unwrap(), Instance::Shown));
         assert!(shown.load(Ordering::SeqCst));
+        assert!(first.load(Ordering::SeqCst), "told the app it runs now");
         let _ = fs::remove_dir_all(&dir);
     }
 

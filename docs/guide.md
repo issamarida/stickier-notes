@@ -1,5 +1,21 @@
 # Using Stickier Notes
 
+## Many notes
+
+Ctrl+N (⌘N on macOS) makes a new note. Ctrl+W (⌘W) or the × closes a note: it is saved and
+hidden, and its file stays in the notes folder. Closing the last note quits. Ctrl+Q (⌘Q) quits
+and keeps every open note open, so they all come back at the next launch, each where it was and
+with its size and colour.
+
+There is no way yet to reopen a closed note from the app: it is still in the notes folder, and a
+list of every note is coming ([#7](https://github.com/issamarida/stickier-notes/issues/7)).
+Notes that arrive from sync or another program stay hidden until then too; they are safe in the
+notes folder. If no note would open at launch, the newest one opens.
+
+On Linux, notes the desktop closes one right after another (as Plasma does when you log out)
+reopen next time, so closing your last notes quickly with Alt+F4 or "close all" keeps them open
+for next time too.
+
 ## How saving works
 
 - Saves 0.3 s after you stop typing, on a background thread.
@@ -13,12 +29,17 @@
 
   ![A note showing a failed save](save-failed.png)
 
-- Closing the app saves first. If that save fails, the note stays open and says why; closing
-  again quits without saving.
+- Closing a note saves it first and only hides it: its file stays. If that save fails, the note
+  stays open and says why; closing again closes it without saving.
+- Quitting (Ctrl+Q) saves every note first. If a note can't be saved, it comes forward (even
+  from behind another note or minimized; on Wayland the desktop highlights it in the taskbar
+  instead) and says why, the note you pressed Ctrl+Q in says another note isn't saved, and
+  pressing Ctrl+Q again quits without saving.
 - Cut only removes text once it is on the clipboard.
 - One copy runs at a time. Opening the app again (from the menu, or after it started at login)
-  brings the open note forward instead of opening the same file twice. (On Wayland, where no
-  program may take the focus, the desktop highlights it in the taskbar instead.)
+  brings the open notes forward instead of opening the same files twice. (On Wayland, where no
+  program may take the focus, the desktop highlights the one you used last in the taskbar
+  instead.)
 
 ## Formatting
 
@@ -41,9 +62,10 @@ line at the top. Markdown written by hand opens with the same formatting.
 
 ## Keys
 
-Ctrl (⌘ on macOS) plus: B bold, I italic, Z undo, Shift+Z or Y redo, A select all, C/X/V copy,
-cut, paste, Q quit. Escape closes an open row of choices. Ctrl+Backspace/Delete (⌥ on macOS)
-deletes a word. Drag the top bar to move the note and the bottom-right corner to resize it.
+Ctrl (⌘ on macOS) plus: N new note, W close the note, B bold, I italic, Z undo, Shift+Z or Y
+redo, A select all, C/X/V copy, cut, paste, Q quit. Escape closes an open row of choices.
+Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the note and the
+bottom-right corner to resize it.
 
 ## Where notes are kept
 
@@ -52,6 +74,12 @@ deletes a word. Drag the top bar to move the note and the bottom-right corner to
 | Linux | `~/.local/share/stickier-notes/notes/` |
 | macOS | `~/Library/Application Support/stickier-notes/notes/` |
 | Windows | `%APPDATA%\stickier-notes\notes\` |
+
+Where each note's window sits, its size and which notes are open are kept apart from the notes,
+on this machine only, so moving a window never changes a synced note: in
+`~/.local/state/stickier-notes/` on Linux, `~/Library/Application Support/stickier-notes/` on
+macOS and `%LOCALAPPDATA%\stickier-notes\` on Windows. On Wayland only the size is kept, since
+the desktop decides where windows go.
 
 The app used to be called sticky-note. On its first launch it moves the old `sticky-note`
 folder to the new name and leaves a link behind (on Linux and macOS), so nothing is lost.

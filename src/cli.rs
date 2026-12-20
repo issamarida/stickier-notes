@@ -20,14 +20,14 @@ const HELP: &str = "\
 Stickier Notes
 
 Usage:
-  stickier-notes                     open the note
+  stickier-notes                     open your notes
   stickier-notes autostart on|off    start (or stop starting) at login
   stickier-notes autostart status    say whether it starts at login
   stickier-notes --self-test         check fonts, saving and formatting without a window
   stickier-notes --version           print the version
   stickier-notes --help              print this help
 
-  --measure-startup                  open the note, print the time to the first frame, quit
+  --measure-startup                  open the notes, print the time to the first frame, quit
 
 Environment:
   STICKIER_NOTES_DATA_DIR            the folder notes are kept in
