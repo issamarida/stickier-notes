@@ -1,11 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-//! Stickier Notes: a sticky note window that saves as you type.
+//! Stickier Notes: sticky note windows that save as you type.
 
 mod cli;
 mod fonts;
 mod format;
 mod instance;
+mod layout;
 mod note;
 mod render;
 mod storage;
@@ -16,13 +17,13 @@ use cosmic_text::{Action, Buffer, Color, Edit, FontSystem, Metrics, Motion, Shap
 use note::Note;
 use render::{Canvas, Clip, rgb};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use storage::{Expect, SaveResult, Saver};
 use toolbar::{Command, Hover, Rect, Tool, Toolbar};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -32,8 +33,25 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 /// How long to wait before trying again after a failed save.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
-/// How long the "not saved" warning shows before a second close may quit without saving.
+/// How long the "not saved" warning shows before a second close may go on without saving.
 const QUIT_CONFIRM_DELAY: Duration = Duration::from_secs(1);
+/// How long after a window last moved or changed size its place is written down.
+const LAYOUT_DELAY: Duration = Duration::from_millis(500);
+/// Windows the system closed this close together, ending with the last one, were closed by the
+/// session ending (Plasma on Wayland closes every window at logout), not one by one by hand.
+const SESSION_CLOSE: Duration = Duration::from_secs(2);
+/// How far a new note sits from the note it was made from, in logical pixels.
+const NEW_NOTE_OFFSET: f64 = 30.0;
+const DEFAULT_SIZE: (f64, f64) = (320.0, 320.0);
+/// Wide enough for the toolbar and its widest row of colours.
+const MIN_SIZE: (f64, f64) = (240.0, 140.0);
+/// How much of a window's top bar must be on a monitor to restore it there, in logical pixels.
+const REACHABLE: f64 = 24.0;
+const QUIT_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘Q"
+} else {
+    "Ctrl+Q"
+};
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 const FONT_SIZE: f32 = 16.0;
@@ -69,9 +87,15 @@ struct NoteWindow {
     /// Something to tell about the note that isn't an error, and whether the next edit
     /// clears it (a clipboard hiccup) or it stays (the note moved to a conflict copy).
     notice: Option<(String, bool)>,
-    /// When closing was refused because the last save failed. Closing again quits anyway,
-    /// but only once the message has been on screen for `QUIT_CONFIRM_DELAY`.
-    quit_armed: Option<Instant>,
+    /// When closing (or quitting) was refused because the last save failed. Doing it again
+    /// goes ahead without saving, but only once the message has been on screen for
+    /// `QUIT_CONFIRM_DELAY`.
+    close_armed: Option<(Instant, Closing)>,
+    /// The window's outer position in physical pixels, where the system reports it (not on
+    /// Wayland), for the state file.
+    position: Option<(i32, i32)>,
+    /// The window's inner size in logical pixels.
+    size: (f64, f64),
     /// How much taller than the toolbar the bar is, to fit a message under it.
     bar_extra: f64,
     label: Buffer,
@@ -91,19 +115,57 @@ struct NoteWindow {
     input_at: Option<Instant>,
 }
 
+/// What a refused close was going to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closing {
+    /// Close this note's window.
+    Hide,
+    /// Quit the app.
+    Quit,
+}
+
 struct App {
     started: Instant,
     font_system: FontSystem,
     swash: SwashCache,
     saver: Saver,
-    note: Option<NoteWindow>,
+    dir: PathBuf,
+    notes: Vec<NoteWindow>,
+    /// Every note's window as last seen, open or not. Open windows are written over it.
+    layout: layout::Layout,
+    /// Where the layout is written; `None` when this copy must not write it.
+    layout_path: Option<PathBuf>,
+    /// What was last written, to skip writes that change nothing.
+    layout_written: String,
+    /// When the layout is next written, after a window moved, changed size, opened or closed.
+    layout_due: Option<Instant>,
+    /// Windows from least to most recently focused.
+    focus_order: Vec<WindowId>,
+    /// When quitting was refused because a save failed (see `NoteWindow::close_armed`).
+    quit_armed: Option<Instant>,
+    /// Notes whose window the system closed, and when: see `SESSION_CLOSE`.
+    closed_by_system: Vec<(Instant, String)>,
+    opened: bool,
     modifiers: ModifiersState,
     clipboard: Option<arboard::Clipboard>,
     measure_startup: bool,
     timing: bool,
     first_frame_done: bool,
-    /// Open a new, empty note instead of the newest one: another copy holds the newest.
-    new_note: bool,
+    /// Open a new, empty note instead of the notes from last time: another copy has those
+    /// open, and owns the layout.
+    only_new_note: bool,
+}
+
+/// A note's file name, the key of its line in the state file.
+fn note_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn find(notes: &mut [NoteWindow], id: WindowId) -> Option<&mut NoteWindow> {
+    notes.iter_mut().find(|nw| nw.window.id() == id)
 }
 
 fn metrics(scale: f64) -> Metrics {
@@ -207,10 +269,29 @@ impl NoteWindow {
         self.save_due = Some(Instant::now() + SAVE_DELAY);
         self.window.request_redraw();
     }
+
+    fn entry(&self, visible: bool) -> layout::Entry {
+        layout::Entry {
+            visible,
+            position: self.position,
+            size: self.size,
+        }
+    }
+
+    /// The note now saves to a conflict copy: say so, and show the copy from now on.
+    fn moved_to(&mut self, copy: PathBuf) {
+        let name = note_name(&copy);
+        self.notice = Some((
+            format!("This note was changed somewhere else. Your version is saved as {name}."),
+            false,
+        ));
+        self.path = copy;
+        self.window.request_redraw();
+    }
 }
 
 impl App {
-    fn new(proxy: EventLoopProxy<UserEvent>, started: Instant) -> Self {
+    fn new(proxy: EventLoopProxy<UserEvent>, started: Instant, dir: PathBuf) -> Self {
         let saved = proxy.clone();
         let saver = Saver::spawn(move |result| {
             let _ = saved.send_event(UserEvent::Saved(result));
@@ -220,18 +301,29 @@ impl App {
             let _ = fonts.send_event(UserEvent::SystemFonts(Box::new(fs)));
         });
         let args: Vec<String> = std::env::args().collect();
+        let layout_path = layout::path(&dir);
+        let layout = layout::load(&layout_path);
         Self {
             started,
             font_system: fonts::bundled(),
             swash: SwashCache::new(),
             saver,
-            note: None,
+            dir,
+            notes: Vec::new(),
+            layout_written: layout::serialize(&layout),
+            layout,
+            layout_path: Some(layout_path),
+            layout_due: None,
+            focus_order: Vec::new(),
+            quit_armed: None,
+            closed_by_system: Vec::new(),
+            opened: false,
             modifiers: ModifiersState::empty(),
             clipboard: None,
             measure_startup: args.iter().any(|a| a == "--measure-startup"),
             timing: std::env::var_os("STICKIER_NOTES_TIMING").is_some(),
             first_frame_done: false,
-            new_note: false,
+            only_new_note: false,
         }
     }
 
@@ -242,13 +334,76 @@ impl App {
         self.clipboard.as_mut()
     }
 
-    fn open_note(&mut self, event_loop: &ActiveEventLoop) {
-        let dir = storage::notes_dir();
-        let path = if self.new_note {
-            storage::new_note_path(&dir)
+    fn index(&self, id: WindowId) -> Option<usize> {
+        self.notes.iter().position(|nw| nw.window.id() == id)
+    }
+
+    /// A name for a new note that no file and no open window has.
+    fn new_note_path(&self) -> PathBuf {
+        storage::unused_note_path(&self.dir, |p| self.notes.iter().any(|nw| nw.path == p))
+    }
+
+    /// Opens the notes that were open last time (see `layout::notes_to_open`).
+    fn open_at_launch(&mut self, event_loop: &ActiveEventLoop) {
+        if self.only_new_note {
+            let path = self.new_note_path();
+            self.open_note(event_loop, path, None, None);
         } else {
-            storage::pick_note(&dir)
-        };
+            let notes: Vec<(String, std::time::SystemTime)> = storage::list_notes(&self.dir)
+                .into_iter()
+                .filter_map(|(path, modified)| Some((path.file_name()?.to_str()?.into(), modified)))
+                .collect();
+            match layout::notes_to_open(&notes, &self.layout) {
+                Some(names) => {
+                    for name in names {
+                        let entry = self.layout.get(&name).copied();
+                        self.open_note(event_loop, self.dir.join(&name), entry, None);
+                    }
+                }
+                None => {
+                    let path = self.new_note_path();
+                    self.open_note(event_loop, path, None, None);
+                }
+            }
+        }
+        if self.notes.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    /// Whether a window at `position` (physical pixels) with `size` (logical) would have its
+    /// top bar on one of the monitors there are now.
+    fn reachable(event_loop: &ActiveEventLoop, position: (i32, i32), size: (f64, f64)) -> bool {
+        let monitors: Vec<_> = event_loop.available_monitors().collect();
+        let areas: Vec<layout::Area> = monitors
+            .iter()
+            .map(|m| {
+                let (p, s) = (m.position(), m.size());
+                (p.x, p.y, s.width, s.height)
+            })
+            .collect();
+        let scale = monitors
+            .iter()
+            .zip(&areas)
+            .find(|&(_, &(x, y, w, h))| {
+                position.0 >= x
+                    && position.1 >= y
+                    && (position.0 as i64) < x as i64 + w as i64
+                    && (position.1 as i64) < y as i64 + h as i64
+            })
+            .map_or(1.0, |(m, _)| m.scale_factor());
+        let px = |v: f64| (v * scale).round().max(1.0) as u32;
+        layout::reachable(position, (px(size.0), px(size.1)), &areas, px(REACHABLE))
+    }
+
+    /// Opens a window for the note at `path`, where `entry` last had it, or at `position`.
+    fn open_note(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        path: PathBuf,
+        entry: Option<layout::Entry>,
+        position: Option<(i32, i32)>,
+    ) -> Option<WindowId> {
         let (text, expect, load_error) = match storage::load(&path) {
             Ok((text, expect)) => (text, expect, None),
             // Never open a note we couldn't read as empty: the next save would erase it.
@@ -258,17 +413,27 @@ impl App {
             }
         };
         let path = if load_error.is_some() {
-            storage::new_note_path(&dir)
+            self.new_note_path()
         } else {
             path
         };
         self.saver.track(path.clone(), expect);
 
-        let attributes = Window::default_attributes()
+        let size = entry.map_or(DEFAULT_SIZE, |e| e.size);
+        let size = (size.0.max(MIN_SIZE.0), size.1.max(MIN_SIZE.1));
+        // A saved place on a monitor that's gone (or moved) would put the note out of reach.
+        let position = position.or_else(|| {
+            entry
+                .and_then(|e| e.position)
+                .filter(|&p| Self::reachable(event_loop, p, size))
+        });
+        let mut attributes = Window::default_attributes()
             .with_title("Stickier Notes")
-            .with_inner_size(LogicalSize::new(320.0, 320.0))
-            // Wide enough for the toolbar and its widest row of colours.
-            .with_min_inner_size(LogicalSize::new(240.0, 140.0));
+            .with_inner_size(LogicalSize::new(size.0, size.1))
+            .with_min_inner_size(LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1));
+        if let Some((x, y)) = position {
+            attributes = attributes.with_position(PhysicalPosition::new(x, y));
+        }
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let attributes = {
             // The Wayland app id and the X11 window class (both set here) match the .desktop
@@ -291,8 +456,7 @@ impl App {
             Ok(window) => Rc::new(window),
             Err(err) => {
                 eprintln!("could not open a window: {err}");
-                event_loop.exit();
-                return;
+                return None;
             }
         };
         window.set_ime_allowed(true);
@@ -303,16 +467,20 @@ impl App {
         let note = Note::new(&mut self.font_system, metrics(scale), &text);
         let label = Buffer::new(&mut self.font_system, metrics(scale * 0.8));
         let toolbar = Toolbar::new(&mut self.font_system, scale);
+        let inner: LogicalSize<f64> = window.inner_size().to_logical(scale);
         let mut note_window = NoteWindow {
+            // Wayland never says where a window is; a place saved in an X11 session is kept.
+            position: position.or_else(|| window.outer_position().ok().map(|p| (p.x, p.y))),
+            size: (inner.width, inner.height),
             window,
             surface,
             note,
             path,
             save_due: None,
             saved_revision: 0,
-            save_error: load_error.map(|e| format!("Couldn't open the last note: {e}")),
+            save_error: load_error.map(|e| format!("Couldn't open this note: {e}")),
             notice: None,
-            quit_armed: None,
+            close_armed: None,
             bar_extra: 0.0,
             label,
             toolbar,
@@ -328,12 +496,65 @@ impl App {
         };
         note_window.resize_text_area();
         note_window.window.request_redraw();
-        self.note = Some(note_window);
+        let id = note_window.window.id();
+        self.notes.push(note_window);
+        self.focus_order.push(id);
+        self.layout_changed();
+        Some(id)
+    }
+
+    /// Ctrl+N: a new, empty note a little below and right of the note it was made from.
+    fn new_note(&mut self, event_loop: &ActiveEventLoop, from: WindowId) {
+        let near = find(&mut self.notes, from).and_then(|nw| {
+            let p = nw.window.outer_position().ok()?;
+            let offset = (NEW_NOTE_OFFSET * nw.scale).round() as i32;
+            Some((p.x + offset, p.y + offset))
+        });
+        let path = self.new_note_path();
+        if let Some(id) = self.open_note(event_loop, path, None, near)
+            && let Some(nw) = find(&mut self.notes, id)
+        {
+            nw.window.focus_window();
+        }
+    }
+
+    fn layout_changed(&mut self) {
+        if self.layout_path.is_some() {
+            self.layout_due = Some(Instant::now() + LAYOUT_DELAY);
+        }
+    }
+
+    /// The layout to write: what is known of every note, with the open windows over it. A note
+    /// gets a line only once it has a file, so an empty note leaves nothing behind.
+    fn current_layout(&self) -> layout::Layout {
+        let mut current = self.layout.clone();
+        for nw in &self.notes {
+            let name = note_name(&nw.path);
+            if nw.path.is_file() {
+                current.insert(name, nw.entry(true));
+            } else {
+                current.remove(&name);
+            }
+        }
+        current
+    }
+
+    /// Hands the layout to the save thread, unless nothing changed since the last write.
+    fn write_layout(&mut self) {
+        self.layout_due = None;
+        let Some(path) = self.layout_path.clone() else {
+            return;
+        };
+        let text = layout::serialize(&self.current_layout());
+        if text != self.layout_written {
+            self.saver.write(path, text.clone().into_bytes());
+            self.layout_written = text;
+        }
     }
 
     /// Sends the note to the save thread if it changed since the last save.
-    fn save_now(&mut self) {
-        let Some(nw) = self.note.as_mut() else { return };
+    fn save_now(&mut self, i: usize) {
+        let nw = &mut self.notes[i];
         nw.save_due = None;
         if nw.note.revision() == nw.saved_revision {
             return;
@@ -347,32 +568,123 @@ impl App {
         self.saver.save(nw.path.clone(), text, nw.note.revision());
     }
 
-    /// Saves, then quits, unless the save failed: then the note stays open with the reason
-    /// shown, and only a second close quits without saving.
-    fn quit(&mut self, event_loop: &ActiveEventLoop) {
-        self.save_now();
-        let flushed = self.saver.flush();
-        let Some(nw) = self.note.as_mut() else {
-            event_loop.exit();
-            return;
-        };
-        match flushed {
-            // A double-click on × or a held Ctrl+Q must not skip past the warning.
-            Err(_)
-                if nw
-                    .quit_armed
-                    .is_some_and(|at| at.elapsed() < QUIT_CONFIRM_DELAY) => {}
-            Err(err) if nw.quit_armed.is_none() => {
-                nw.quit_armed = Some(Instant::now());
-                nw.save_error = Some(format!("Not saved: {err}"));
-                nw.save_due.get_or_insert(Instant::now() + RETRY_DELAY);
-                nw.window.request_redraw();
+    /// Waits for every queued save, follows notes that moved to conflict copies, and returns
+    /// the notes whose latest save failed, by window, with the reason.
+    fn flush(&mut self) -> Vec<(WindowId, String)> {
+        let flushed = self.saver.flush_all();
+        for (from, to) in flushed.moved {
+            for nw in self.notes.iter_mut().filter(|nw| nw.path == from) {
+                nw.moved_to(to.clone());
             }
-            _ => event_loop.exit(),
+        }
+        flushed
+            .failures
+            .into_iter()
+            .filter_map(|(path, err)| {
+                let nw = self.notes.iter().find(|nw| nw.path == path)?;
+                Some((nw.window.id(), err))
+            })
+            .collect()
+    }
+
+    /// Closes a note's window, after saving it: the note is kept and only hidden. If the save
+    /// failed, the note stays open with the reason shown, and only a second close goes ahead
+    /// without saving. Closing the last note quits.
+    fn close_note(&mut self, event_loop: &ActiveEventLoop, id: WindowId, by_system: bool) {
+        let Some(i) = self.index(id) else { return };
+        self.save_now(i);
+        let failed = self.flush().into_iter().find(|(w, _)| *w == id);
+        let Some(i) = self.index(id) else { return };
+        let nw = &mut self.notes[i];
+        if let Some((_, err)) = failed {
+            match nw.close_armed {
+                // A double-click on × or a held Ctrl+W must not skip past the warning.
+                Some((at, _)) if at.elapsed() < QUIT_CONFIRM_DELAY => return,
+                Some(_) => self.saver.forget(nw.path.clone()),
+                None => {
+                    nw.close_armed = Some((Instant::now(), Closing::Hide));
+                    nw.save_error = Some(format!("Not saved: {err}"));
+                    nw.save_due.get_or_insert(Instant::now() + RETRY_DELAY);
+                    nw.window.request_redraw();
+                    return;
+                }
+            }
+        }
+        let nw = self.notes.remove(i);
+        self.focus_order.retain(|w| *w != id);
+        let name = note_name(&nw.path);
+        if nw.path.is_file() {
+            self.layout.insert(name.clone(), nw.entry(false));
+            if by_system {
+                let now = Instant::now();
+                self.closed_by_system
+                    .retain(|(at, _)| now.duration_since(*at) < SESSION_CLOSE);
+                self.closed_by_system.push((now, name));
+            }
+        } else {
+            self.layout.remove(&name);
+        }
+        drop(nw);
+        if self.notes.is_empty() {
+            // Several notes closed by the system at once: the session is ending, not the user
+            // closing notes one by one, so they all reopen. (One note closed this way can't be
+            // told apart from Alt+F4, so it counts as closed.)
+            let now = Instant::now();
+            let session: Vec<&String> = self
+                .closed_by_system
+                .iter()
+                .filter(|(at, _)| by_system && now.duration_since(*at) < SESSION_CLOSE)
+                .map(|(_, name)| name)
+                .collect();
+            if session.len() > 1 {
+                for name in session {
+                    if let Some(entry) = self.layout.get_mut(name) {
+                        entry.visible = true;
+                    }
+                }
+            }
+            self.write_layout();
+            let _ = self.saver.flush_all();
+            event_loop.exit();
+        } else {
+            self.layout_changed();
         }
     }
 
-    fn handle_key(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) {
+    /// Saves every note, then quits with every open note still marked open, so they all
+    /// reopen. If a save failed, the notes stay open with the reason shown on each failing
+    /// note, and only quitting again quits without saving.
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        for i in 0..self.notes.len() {
+            self.save_now(i);
+        }
+        let failed = self.flush();
+        let go = match self.quit_armed {
+            _ if failed.is_empty() => true,
+            // A held Ctrl+Q must not skip past the warning.
+            Some(at) if at.elapsed() < QUIT_CONFIRM_DELAY => return,
+            Some(_) => true,
+            None => false,
+        };
+        if go {
+            self.write_layout();
+            let _ = self.saver.flush_all();
+            event_loop.exit();
+            return;
+        }
+        let now = Instant::now();
+        self.quit_armed = Some(now);
+        for (id, err) in failed {
+            if let Some(nw) = find(&mut self.notes, id) {
+                nw.close_armed = Some((now, Closing::Quit));
+                nw.save_error = Some(format!("Not saved: {err}"));
+                nw.save_due.get_or_insert(now + RETRY_DELAY);
+                nw.window.request_redraw();
+            }
+        }
+    }
+
+    fn handle_key(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: KeyEvent) {
         // Held keys repeat; a held Ctrl+Q must not count as closing twice.
         if event.state != ElementState::Pressed || event.repeat {
             return;
@@ -391,7 +703,9 @@ impl App {
         };
         let shift = mods.shift_key();
         let fs = &mut self.font_system;
-        let Some(nw) = self.note.as_mut() else { return };
+        let Some(nw) = find(&mut self.notes, id) else {
+            return;
+        };
         if nw.composing {
             return;
         }
@@ -408,6 +722,8 @@ impl App {
         let mut clipboard_out = None;
         let mut paste = false;
         let mut quit = false;
+        let mut close = false;
+        let mut new_note = false;
 
         match &event.logical_key {
             Key::Named(named) => {
@@ -464,6 +780,8 @@ impl App {
                 Some('x') => clipboard_out = nw.note.copy().map(|t| (t, true)),
                 Some('v') => paste = true,
                 Some('q') => quit = true,
+                Some('w') => close = true,
+                Some('n') => new_note = true,
                 _ => moved = false,
             },
             _ => {
@@ -480,9 +798,17 @@ impl App {
             self.quit(event_loop);
             return;
         }
+        if close {
+            self.close_note(event_loop, id, false);
+            return;
+        }
+        if new_note {
+            self.new_note(event_loop, id);
+            return;
+        }
         if let Some((text, cut)) = clipboard_out {
             let copied = self.clipboard().is_some_and(|cb| cb.set_text(text).is_ok());
-            if let Some(nw) = self.note.as_mut() {
+            if let Some(nw) = find(&mut self.notes, id) {
                 if !copied {
                     nw.notice = Some((
                         "Couldn't use the clipboard, so nothing was copied.".into(),
@@ -496,11 +822,13 @@ impl App {
         }
         if paste {
             let pasted = self.clipboard().and_then(|cb| cb.get_text().ok());
-            if let (Some(text), Some(nw)) = (pasted, self.note.as_mut()) {
+            if let (Some(text), Some(nw)) = (pasted, find(&mut self.notes, id)) {
                 nw.note.paste(&text);
             }
         }
-        let Some(nw) = self.note.as_mut() else { return };
+        let Some(nw) = find(&mut self.notes, id) else {
+            return;
+        };
         if nw.note.revision() != before {
             nw.changed();
         } else if moved {
@@ -514,10 +842,13 @@ impl App {
     fn handle_mouse_button(
         &mut self,
         event_loop: &ActiveEventLoop,
+        id: WindowId,
         state: ElementState,
         button: MouseButton,
     ) {
-        let Some(nw) = self.note.as_mut() else { return };
+        let Some(nw) = find(&mut self.notes, id) else {
+            return;
+        };
         if button != MouseButton::Left {
             return;
         }
@@ -538,7 +869,7 @@ impl App {
             }
         }
         if nw.in_close(p) {
-            self.quit(event_loop);
+            self.close_note(event_loop, id, false);
             return;
         }
         if nw.in_grip(p) {
@@ -582,8 +913,10 @@ impl App {
         nw.window.request_redraw();
     }
 
-    fn handle_cursor_moved(&mut self, position: PhysicalPosition<f64>) {
-        let Some(nw) = self.note.as_mut() else { return };
+    fn handle_cursor_moved(&mut self, id: WindowId, position: PhysicalPosition<f64>) {
+        let Some(nw) = find(&mut self.notes, id) else {
+            return;
+        };
         nw.mouse = position;
         if nw.selecting {
             let (x, y) = nw.to_text(position);
@@ -612,11 +945,16 @@ impl App {
         nw.window.set_cursor(icon);
     }
 
-    fn draw(&mut self) {
-        let Some(nw) = self.note.as_mut() else { return };
+    fn draw(&mut self, id: WindowId) {
+        let Some(nw) = find(&mut self.notes, id) else {
+            return;
+        };
         let message = match (&nw.save_error, &nw.notice) {
-            (Some(err), _) if nw.quit_armed.is_some() => Some(format!(
-                "{err}. Your text is still here; close again to quit without saving."
+            (Some(err), _) if nw.close_armed.is_some_and(|(_, c)| c == Closing::Hide) => Some(
+                format!("{err}. Your text is still here; close again to close without saving."),
+            ),
+            (Some(err), _) if nw.close_armed.is_some() => Some(format!(
+                "{err}. Your text is still here; press {QUIT_KEYS} again to quit without saving."
             )),
             (Some(err), _) => Some(err.clone()),
             (None, Some((notice, _))) => Some(notice.clone()),
@@ -801,25 +1139,48 @@ fn resident_memory_kb() -> Option<u64> {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.note.is_none() {
-            self.open_note(event_loop);
+        if !std::mem::replace(&mut self.opened, true) {
+            self.open_at_launch(event_loop);
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => self.quit(event_loop),
-            WindowEvent::Resized(_) => {
-                if let Some(nw) = self.note.as_mut() {
-                    nw.resize_text_area();
-                    nw.window.request_redraw();
-                    if std::mem::take(&mut nw.refocus) {
-                        nw.window.focus_window();
-                    }
+            WindowEvent::CloseRequested => self.close_note(event_loop, id, true),
+            WindowEvent::Resized(size) => {
+                let Some(nw) = find(&mut self.notes, id) else {
+                    return;
+                };
+                nw.resize_text_area();
+                nw.window.request_redraw();
+                if std::mem::take(&mut nw.refocus) {
+                    nw.window.focus_window();
+                }
+                let logical: LogicalSize<f64> = size.to_logical(nw.window.scale_factor());
+                // A minimized window reports no size; keep the last real one.
+                if size != PhysicalSize::new(0, 0)
+                    && nw.window.is_minimized() != Some(true)
+                    && (logical.width, logical.height) != nw.size
+                {
+                    nw.size = (logical.width, logical.height);
+                    self.layout_changed();
+                }
+            }
+            WindowEvent::Moved(_) => {
+                let Some(nw) = find(&mut self.notes, id) else {
+                    return;
+                };
+                // Windows parks a minimized window far off screen; keep where it was.
+                if nw.window.is_minimized() != Some(true)
+                    && let Ok(p) = nw.window.outer_position()
+                    && nw.position != Some((p.x, p.y))
+                {
+                    nw.position = Some((p.x, p.y));
+                    self.layout_changed();
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if let Some(nw) = self.note.as_mut() {
+                if let Some(nw) = find(&mut self.notes, id) {
                     nw.scale = scale_factor;
                     nw.note
                         .relayout(&mut self.font_system, metrics(scale_factor));
@@ -832,22 +1193,24 @@ impl ApplicationHandler<UserEvent> for App {
             // macOS reports a window coming back from the Dock as visible again, often without
             // a resize.
             WindowEvent::Occluded(false) => {
-                if let Some(nw) = self.note.as_mut()
+                if let Some(nw) = find(&mut self.notes, id)
                     && std::mem::take(&mut nw.refocus)
                 {
                     nw.window.focus_window();
                 }
             }
             WindowEvent::Focused(true) => {
-                if let Some(nw) = self.note.as_mut() {
+                if let Some(nw) = find(&mut self.notes, id) {
                     nw.refocus = false;
                 }
+                self.focus_order.retain(|w| *w != id);
+                self.focus_order.push(id);
             }
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
-            WindowEvent::KeyboardInput { event, .. } => self.handle_key(event_loop, event),
+            WindowEvent::KeyboardInput { event, .. } => self.handle_key(event_loop, id, event),
             WindowEvent::Ime(ime) => {
                 let fs = &mut self.font_system;
-                if let Some(nw) = self.note.as_mut() {
+                if let Some(nw) = find(&mut self.notes, id) {
                     match ime {
                         Ime::Preedit(text, _) => nw.composing = !text.is_empty(),
                         Ime::Commit(text) => {
@@ -860,12 +1223,12 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => self.handle_cursor_moved(position),
+            WindowEvent::CursorMoved { position, .. } => self.handle_cursor_moved(id, position),
             WindowEvent::MouseInput { state, button, .. } => {
-                self.handle_mouse_button(event_loop, state, button)
+                self.handle_mouse_button(event_loop, id, state, button)
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if let Some(nw) = self.note.as_mut() {
+                if let Some(nw) = find(&mut self.notes, id) {
                     let line = metrics(nw.scale).line_height;
                     let pixels = match delta {
                         MouseScrollDelta::LineDelta(_, y) => -y * line * 3.0,
@@ -877,7 +1240,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.draw();
+                self.draw(id);
                 if self.measure_startup {
                     self.quit(event_loop);
                 }
@@ -891,7 +1254,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::SystemFonts(font_system) => {
                 self.font_system = *font_system;
                 self.swash = SwashCache::new();
-                if let Some(nw) = self.note.as_mut() {
+                for nw in &mut self.notes {
                     nw.note.relayout(&mut self.font_system, metrics(nw.scale));
                     nw.label = Buffer::new(&mut self.font_system, metrics(nw.scale * 0.8));
                     nw.toolbar = Toolbar::new(&mut self.font_system, nw.scale);
@@ -902,26 +1265,37 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Show(answer) => {
-                let Some(nw) = self.note.as_mut() else {
+                if self.notes.is_empty() {
                     let _ = answer.send(false);
                     return;
-                };
+                }
                 // Nobody waits for the answer once the launch that asked has given up (and may
                 // have opened a new note): then stay where we are.
                 if answer.send(true).is_err() {
                     return;
                 }
-                if nw.window.is_minimized() == Some(true) {
-                    // macOS only raises a window that is no longer minimized.
-                    nw.window.set_minimized(false);
-                    nw.refocus = true;
+                // Every open note comes forward, the one used last on top.
+                let rank = |nw: &NoteWindow| {
+                    let id = nw.window.id();
+                    self.focus_order.iter().position(|w| *w == id)
+                };
+                let mut order: Vec<usize> = (0..self.notes.len()).collect();
+                order.sort_by_key(|&i| rank(&self.notes[i]));
+                for &i in &order {
+                    let nw = &mut self.notes[i];
+                    if nw.window.is_minimized() == Some(true) {
+                        // macOS only raises a window that is no longer minimized.
+                        nw.window.set_minimized(false);
+                        nw.refocus = true;
+                    }
+                    nw.window.focus_window();
                 }
-                nw.window.focus_window();
                 // Wayland lets no program take the focus by itself; this asks the desktop to
                 // bring the note forward or mark it in the taskbar.
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                {
+                if let Some(&last) = order.last() {
                     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    let nw = &self.notes[last];
                     let wayland = nw
                         .window
                         .window_handle()
@@ -934,27 +1308,29 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Saved(result) => {
-                let Some(nw) = self.note.as_mut() else { return };
-                if result.path != nw.path {
+                let Some(nw) = self.notes.iter_mut().find(|nw| {
+                    nw.path == result.path || result.conflict_copy.as_ref() == Some(&nw.path)
+                }) else {
                     return;
+                };
+                if let Some(copy) = result.conflict_copy
+                    && nw.path != copy
+                {
+                    // The window now shows the copy; the note it was opened from stays, hidden.
+                    let old = note_name(&nw.path);
+                    nw.moved_to(copy);
+                    self.layout.remove(&old);
                 }
-                if let Some(copy) = result.conflict_copy {
-                    let name = copy.file_name().unwrap_or_default().to_string_lossy();
-                    nw.notice = Some((
-                        format!(
-                            "This note was changed somewhere else. Your version is saved as {name}."
-                        ),
-                        false,
-                    ));
-                    nw.path = copy;
-                    nw.window.request_redraw();
-                }
+                let first_save = !self.layout.contains_key(&note_name(&nw.path));
                 match result.result {
                     Ok(()) => {
                         nw.saved_revision = nw.saved_revision.max(result.revision);
-                        nw.quit_armed = None;
+                        nw.close_armed = None;
                         if nw.save_error.take().is_some() {
                             nw.window.request_redraw();
+                        }
+                        if self.notes.iter().all(|nw| nw.save_error.is_none()) {
+                            self.quit_armed = None;
                         }
                     }
                     Err(err) => {
@@ -964,28 +1340,46 @@ impl ApplicationHandler<UserEvent> for App {
                         nw.window.request_redraw();
                     }
                 }
+                // A new note's first save gives it a file, and so a line in the layout.
+                if first_save {
+                    self.layout_changed();
+                }
             }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let due = self.note.as_ref().and_then(|nw| nw.save_due);
-        match due {
-            Some(at) if Instant::now() >= at => {
-                self.save_now();
-                event_loop.set_control_flow(ControlFlow::Wait);
+        let now = Instant::now();
+        for i in 0..self.notes.len() {
+            if self.notes[i].save_due.is_some_and(|at| now >= at) {
+                self.save_now(i);
             }
-            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-            // Nothing to do: sleep until the next input, using no processor time.
-            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
+        if self.layout_due.is_some_and(|at| now >= at) {
+            self.write_layout();
+        }
+        let next = self
+            .notes
+            .iter()
+            .filter_map(|nw| nw.save_due)
+            .chain(self.layout_due)
+            .min();
+        event_loop.set_control_flow(match next {
+            Some(at) => ControlFlow::WaitUntil(at),
+            // Nothing to do: sleep until the next input, using no processor time.
+            None => ControlFlow::Wait,
+        });
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.save_now();
+        for i in 0..self.notes.len() {
+            self.save_now(i);
+        }
         // Quitting is already under way (logout, the system closing the app): nothing can
-        // stop it, so the result can't change anything.
-        let _ = self.saver.flush();
+        // stop it, so a failure can't change anything. The open notes reopen next time.
+        let _ = self.flush();
+        self.write_layout();
+        let _ = self.saver.flush_all();
     }
 }
 
@@ -1008,8 +1402,10 @@ fn shortcut_letter(event: &KeyEvent) -> Option<char> {
         KeyCode::KeyB => 'b',
         KeyCode::KeyC => 'c',
         KeyCode::KeyI => 'i',
+        KeyCode::KeyN => 'n',
         KeyCode::KeyQ => 'q',
         KeyCode::KeyV => 'v',
+        KeyCode::KeyW => 'w',
         KeyCode::KeyX => 'x',
         KeyCode::KeyY => 'y',
         KeyCode::KeyZ => 'z',
@@ -1026,14 +1422,15 @@ fn main() {
     if args.first().is_some_and(|a| a == "widget") {
         std::process::exit(widget::run(&args[1..]));
     }
-    // One running copy per notes folder; a later launch shows that copy's note and quits.
+    let dir = storage::notes_dir();
+    // One running copy per notes folder; a later launch shows that copy's notes and quits.
     // `--measure-startup` opens a window every time, to be measured.
     let mut new_note = false;
     let mut waiting = None;
     let instance = if args.iter().any(|a| a == "--measure-startup") {
         None
     } else {
-        match instance::claim(&instance::state_dir(&storage::notes_dir())) {
+        match instance::claim(&instance::state_dir(&dir)) {
             Ok(instance::Instance::Shown) => return,
             Ok(instance::Instance::First(lock)) => Some(lock),
             Ok(instance::Instance::Unreachable(wait, err)) => {
@@ -1066,8 +1463,14 @@ fn main() {
     if let Err(err) = listening {
         eprintln!("could not listen for later launches: {err}");
     }
-    let mut app = App::new(event_loop.create_proxy(), started);
-    app.new_note = new_note;
+    let measure = args.iter().any(|a| a == "--measure-startup");
+    let mut app = App::new(event_loop.create_proxy(), started, dir);
+    app.only_new_note = new_note;
+    // A measuring run, or a copy beside one that didn't answer, leaves the windows' places to
+    // the copy that owns them.
+    if new_note || measure {
+        app.layout_path = None;
+    }
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("stopped with an error: {err}");
     }
