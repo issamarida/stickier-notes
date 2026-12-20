@@ -77,6 +77,22 @@ pub fn quit_step(failing: &[Armed], now: Instant) -> QuitStep {
     )
 }
 
+/// What a refused quit shows, so it is never invisible: the failing notes to bring forward,
+/// in that order, and whether the note Ctrl+Q was pressed in (`pressed`, if it isn't failing)
+/// needs a line saying another note isn't saved. The failing notes come forward from least to
+/// most recently used (`recency`, higher is more recent), and the pressed note last if it is one
+/// of them, so a failing note ends up in front and focused.
+pub fn refused_quit(
+    failing: &[usize],
+    pressed: Option<usize>,
+    recency: impl Fn(usize) -> usize,
+) -> (Vec<usize>, bool) {
+    let mut order = failing.to_vec();
+    order.sort_by_key(|&i| (Some(i) == pressed, recency(i)));
+    let notice = pressed.is_some_and(|p| !failing.contains(&p));
+    (order, notice)
+}
+
 /// Which open notes the failed saves belong to, by position in `open` (each note's file).
 /// A failure with no file (the save thread stopped) belongs to every note: none of them can
 /// be saved.
@@ -200,6 +216,29 @@ mod tests {
             quit_step(&[hide], later(t, 60_000)),
             QuitStep::Stay(vec![0])
         );
+    }
+
+    #[test]
+    fn a_refused_quit_brings_the_failing_notes_forward() {
+        // Notes 0..4, used in the order 3, 0, 2, 1 (1 most recently).
+        let recency = |i: usize| [1, 3, 2, 0][i];
+        // Pressed in note 1, which saved fine; notes 0 and 3 failed.
+        let (order, notice) = refused_quit(&[0, 3], Some(1), recency);
+        assert_eq!(
+            order,
+            vec![3, 0],
+            "the more recently used failing note in front"
+        );
+        assert!(
+            notice,
+            "the note Ctrl+Q was pressed in says another isn't saved"
+        );
+        // Pressed in a failing note: it stays in front, and needs no extra line.
+        let (order, notice) = refused_quit(&[0, 3], Some(3), recency);
+        assert_eq!(order, vec![0, 3]);
+        assert!(!notice);
+        // No window had the key (the system asked to quit): no notice.
+        assert_eq!(refused_quit(&[2], None, recency), (vec![2], false));
     }
 
     #[test]

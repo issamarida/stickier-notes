@@ -69,7 +69,7 @@ fn move_old_folder(old: &Path, new: &Path) {
 }
 
 /// The notes directly in `dir` (never those in a subfolder, such as the KDE widget's
-/// `widgets/`), with when each last changed.
+/// `widgets/`), with when each last changed. A link to a note counts as that note.
 pub fn list_notes(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -78,7 +78,8 @@ pub fn list_notes(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
         .filter_map(Result::ok)
         .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
         .filter_map(|e| {
-            let meta = e.metadata().ok()?;
+            // `DirEntry::metadata` doesn't follow links; this does.
+            let meta = fs::metadata(e.path()).ok()?;
             meta.is_file().then_some((e.path(), meta.modified().ok()?))
         })
         .collect()
@@ -764,6 +765,24 @@ mod tests {
         saver.write(blocked, b"x".to_vec());
         assert_eq!(saver.flush_all(), Flushed::default());
         assert_eq!(fs::read_to_string(&file).unwrap(), "version 19");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_note_is_listed_and_a_broken_link_or_folder_link_is_not() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("links");
+        let elsewhere = temp_dir("links-target");
+        fs::write(elsewhere.join("real.md"), "real").unwrap();
+        fs::create_dir_all(elsewhere.join("folder")).unwrap();
+        symlink(elsewhere.join("real.md"), dir.join("linked.md")).unwrap();
+        symlink(elsewhere.join("missing.md"), dir.join("broken.md")).unwrap();
+        symlink(elsewhere.join("folder"), dir.join("folder.md")).unwrap();
+        let names: Vec<_> = list_notes(&dir)
+            .into_iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["linked.md"]);
     }
 
     #[test]

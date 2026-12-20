@@ -135,9 +135,12 @@ struct App {
     layout_due: Option<Instant>,
     /// Windows from least to most recently focused.
     focus_order: Vec<WindowId>,
-    /// The notes whose windows the system closed one after another, each within
-    /// `closing::SESSION_GAP` of the one before, and when: see `closing::session_closed`.
+    /// The notes whose windows the system closed since the user last closed one, and when:
+    /// see `closing::session_closed`.
     closed_by_system: Vec<(Instant, String)>,
+    /// No layout write before this, while the system may be closing every note (a session
+    /// ending): see `layout_changed`.
+    layout_hold: Option<Instant>,
     opened: bool,
     modifiers: ModifiersState,
     clipboard: Option<arboard::Clipboard>,
@@ -261,6 +264,32 @@ impl NoteWindow {
         self.window.request_redraw();
     }
 
+    /// Un-minimizes the window and brings it forward. Wayland lets no program take the focus by
+    /// itself; there, with `attention`, it asks the desktop to bring the note forward or mark it
+    /// in the taskbar.
+    fn bring_forward(&mut self, attention: bool) {
+        if self.window.is_minimized() == Some(true) {
+            // macOS only raises a window that is no longer minimized.
+            self.window.set_minimized(false);
+            self.refocus = true;
+        }
+        self.window.focus_window();
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if attention {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let wayland = self
+                .window
+                .window_handle()
+                .is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
+            if wayland {
+                self.window
+                    .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let _ = attention;
+    }
+
     fn entry(&self, visible: bool) -> layout::Entry {
         layout::Entry {
             visible,
@@ -308,6 +337,7 @@ impl App {
             layout_due: None,
             focus_order: Vec::new(),
             closed_by_system: Vec::new(),
+            layout_hold: None,
             opened: false,
             modifiers: ModifiersState::empty(),
             clipboard: None,
@@ -528,7 +558,10 @@ impl App {
 
     fn layout_changed(&mut self) {
         if self.owns_layout {
-            self.layout_due = Some(Instant::now() + LAYOUT_DELAY);
+            let due = Instant::now() + LAYOUT_DELAY;
+            // While the system closes notes one after another, wait for the run to end: a write
+            // in between would mark them hidden if the session ends before the last close.
+            self.layout_due = Some(self.layout_hold.map_or(due, |hold| hold.max(due)));
         }
     }
 
@@ -642,20 +675,16 @@ impl App {
         let name = note_name(&nw.path);
         let has_file = nw.path.is_file();
         layout::closed(&mut self.layout, name.as_deref(), has_file, nw.entry(true));
-        // Only an unbroken run of closes by the system can be the session ending.
-        let run_goes_on = self
-            .closed_by_system
-            .last()
-            .is_some_and(|(at, _)| now.duration_since(*at) <= closing::SESSION_GAP);
-        if !by_system || !run_goes_on {
+        // A close by the user ends any run of closes by the system (`session_closed` finds
+        // where the last run starts).
+        if !by_system {
             self.closed_by_system.clear();
-        }
-        if by_system
-            && closing::SESSION_CLOSES_WINDOWS
-            && has_file
-            && let Some(name) = name
-        {
-            self.closed_by_system.push((now, name));
+            self.layout_hold = None;
+        } else if closing::SESSION_CLOSES_WINDOWS {
+            if has_file && let Some(name) = name {
+                self.closed_by_system.push((now, name));
+            }
+            self.layout_hold = Some(now + closing::SESSION_GAP);
         }
         drop(nw);
         if self.notes.is_empty() {
@@ -678,8 +707,10 @@ impl App {
 
     /// Saves every note, then quits with every open note still marked open, so they all
     /// reopen. If a save failed, the notes stay open with the reason shown on each failing
-    /// note, and only quitting again quits without saving.
-    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+    /// note, and only quitting again quits without saving. The failing notes come forward, and
+    /// the note Ctrl+Q was pressed in (`pressed`) says another note isn't saved, so a refused
+    /// quit is never invisible.
+    fn quit(&mut self, event_loop: &ActiveEventLoop, pressed: Option<WindowId>) {
         for i in 0..self.notes.len() {
             self.save_now(i);
         }
@@ -709,6 +740,29 @@ impl App {
                 nw.save_due.get_or_insert(now + RETRY_DELAY);
                 nw.window.request_redraw();
             }
+        }
+        let failing: Vec<usize> = failed
+            .iter()
+            .filter_map(|(id, _)| self.index(*id))
+            .collect();
+        let pressed = pressed.and_then(|id| self.index(id));
+        let recency = |i: usize| {
+            let id = self.notes[i].window.id();
+            self.focus_order.iter().position(|w| *w == id).unwrap_or(0)
+        };
+        let (order, notice) = closing::refused_quit(&failing, pressed, recency);
+        for i in order {
+            self.notes[i].bring_forward(true);
+        }
+        if notice && let Some(p) = pressed {
+            let nw = &mut self.notes[p];
+            nw.notice = Some((
+                format!(
+                    "Another note isn't saved. Press {QUIT_KEYS} again to quit without saving."
+                ),
+                true,
+            ));
+            nw.window.request_redraw();
         }
     }
 
@@ -823,7 +877,7 @@ impl App {
         }
 
         if quit {
-            self.quit(event_loop);
+            self.quit(event_loop, Some(id));
             return;
         }
         if close {
@@ -1270,7 +1324,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => {
                 self.draw(id);
                 if self.measure_startup {
-                    self.quit(event_loop);
+                    self.quit(event_loop, None);
                 }
             }
             _ => {}
@@ -1319,30 +1373,10 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 let mut order: Vec<usize> = (0..self.notes.len()).collect();
                 order.sort_by_key(|&i| rank(&self.notes[i]));
-                for &i in &order {
-                    let nw = &mut self.notes[i];
-                    if nw.window.is_minimized() == Some(true) {
-                        // macOS only raises a window that is no longer minimized.
-                        nw.window.set_minimized(false);
-                        nw.refocus = true;
-                    }
-                    nw.window.focus_window();
-                }
-                // Wayland lets no program take the focus by itself; this asks the desktop to
-                // bring the note forward or mark it in the taskbar.
-                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                if let Some(&last) = order.last() {
-                    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                    let nw = &self.notes[last];
-                    let wayland = nw
-                        .window
-                        .window_handle()
-                        .is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
-                    if wayland {
-                        nw.window.request_user_attention(Some(
-                            winit::window::UserAttentionType::Informational,
-                        ));
-                    }
+                let last = order.last().copied();
+                for i in order {
+                    // On Wayland, only the note that ends in front asks for attention.
+                    self.notes[i].bring_forward(Some(i) == last);
                 }
             }
             UserEvent::Saved(result) => {

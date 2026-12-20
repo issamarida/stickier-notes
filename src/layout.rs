@@ -163,13 +163,16 @@ pub struct Open<'a> {
 }
 
 /// The layout to write: what is known of every note (`known`), with the open windows over it.
-/// `files` are the names of the notes in the folder: lines for notes that are gone (deleted,
-/// renamed, synced away) are dropped. Without it (the folder couldn't be listed, or had no
-/// notes, as when a synced folder isn't mounted) every line is kept.
+/// `files` are the names of the notes in the folder: lines of hidden notes that are gone
+/// (deleted, renamed, synced away) are dropped. A shown line stays even when its file is
+/// missing (a folder mounted late, a synced note the system evicted for now): it does no harm,
+/// since a missing note isn't opened, and the note reopens once its file is back. Without
+/// `files` (the folder couldn't be listed, or had no notes, as when a synced folder isn't
+/// mounted) every line is kept.
 pub fn current(known: &Layout, open: &[Open], files: Option<&HashSet<String>>) -> Layout {
     let mut layout = known.clone();
     if let Some(files) = files {
-        layout.retain(|name, _| files.contains(name));
+        layout.retain(|name, entry| entry.visible || files.contains(name));
     }
     for window in open {
         let Some(name) = window.name else { continue };
@@ -400,13 +403,15 @@ hidden - - 250 150 also good.md\r
     }
 
     #[test]
-    fn lines_for_notes_that_are_gone_are_dropped_only_when_the_folder_was_listed() {
+    fn lines_for_hidden_notes_that_are_gone_are_dropped_only_when_the_folder_was_listed() {
         let mut known = Layout::new();
         known.insert("a.md".into(), entry(false, None, 300.0, 300.0));
-        known.insert("gone.md".into(), entry(true, None, 300.0, 300.0));
+        known.insert("gone.md".into(), entry(false, None, 300.0, 300.0));
+        // Shown but missing for now (mounted late, evicted by iCloud): kept for when it's back.
+        known.insert("away.md".into(), entry(true, None, 300.0, 300.0));
         let files: HashSet<String> = ["a.md".to_string()].into();
         let layout = current(&known, &[], Some(&files));
-        assert_eq!(layout.keys().collect::<Vec<_>>(), vec!["a.md"]);
+        assert_eq!(layout.keys().collect::<Vec<_>>(), vec!["a.md", "away.md"]);
         // The folder couldn't be listed or was empty (a synced folder not mounted): keep all.
         assert_eq!(current(&known, &[], None), known);
     }
