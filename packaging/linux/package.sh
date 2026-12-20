@@ -94,6 +94,8 @@ tardir=sticky-note-linux-$arch
 "$here/stage.sh" "$bin" "$work/$tardir"
 rm -rf "$work/$tardir/share/licenses"
 install -m755 "$here/install-tarball.sh" "$work/$tardir/install.sh"
+# The files install.sh copies; it never goes by what it finds in its folder.
+(cd "$work/$tardir" && find bin share -type f | LC_ALL=C sort) > "$work/$tardir/files"
 tar -C "$work" --owner=0 --group=0 -czf "$out/sticky-note-linux-$arch.tar.gz" "$tardir"
 
 # AppImage: the program, its desktop entry and icons. The widget needs a real install.

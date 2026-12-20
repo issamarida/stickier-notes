@@ -39,7 +39,7 @@ the AppImage. Both use the desktop's own X11 and Wayland libraries, which every 
 Remove it again with `~/.local/lib/sticky-note/uninstall.sh`.
 
 ```sh
-curl -fL https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-linux-x86_64.tar.gz | tar -xz -C /tmp && /tmp/sticky-note-linux-x86_64/install.sh
+d=$(mktemp -d) && curl -fL https://github.com/issamarida/sticky-note/releases/latest/download/sticky-note-linux-x86_64.tar.gz | tar -xz -C "$d" && "$d"/sticky-note-linux-x86_64/install.sh
 ```
 
 On 64-bit ARM, use `arm64` instead of `amd64` and `aarch64` instead of `x86_64` in the lines

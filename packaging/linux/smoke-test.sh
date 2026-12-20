@@ -39,9 +39,10 @@ deb) $sudo apt-get install -yq "$file" ;;
 rpm) $sudo dnf install -yq "$file" ;;
 arch) $sudo pacman -U --noconfirm "$file" ;;
 tarball)
-    # Exactly the README's line.
-    tar -xzf "$file" -C /tmp
-    /tmp/sticky-note-linux-*/install.sh
+    # As the README's line does.
+    unpacked=$(mktemp -d)
+    tar -xzf "$file" -C "$unpacked"
+    "$unpacked"/sticky-note-linux-*/install.sh
     prefix=$HOME/.local
     export PATH="$prefix/bin:$PATH"
     ;;
@@ -151,9 +152,33 @@ deb) $sudo apt-get remove -yq sticky-note >/dev/null ;;
 rpm) $sudo dnf remove -yq sticky-note >/dev/null ;;
 arch) $sudo pacman -R --noconfirm sticky-note >/dev/null ;;
 tarball)
-    # The installed uninstaller, as after a reboot has emptied /tmp, with a stray PREFIX that
-    # it must ignore.
-    rm -rf /tmp/sticky-note-linux-*
+    tardir=$(echo "$unpacked"/sticky-note-linux-*)
+    say "the installer refuses arguments and its own folder as the prefix"
+    if "$tardir/install.sh" --uninstall 2>/dev/null; then fail "install.sh took an argument"; fi
+    if PREFIX=$tardir "$tardir/install.sh" 2>/dev/null; then fail "installed onto itself"; fi
+
+    say "an odd prefix, a file the next version drops, and files that aren't ours"
+    odd="$HOME/odd \$x \"q\" 100% \\b"
+    mkdir -p "$odd/share/sticky-note/notes" "$odd/bin"
+    echo keep > "$odd/share/sticky-note/notes/a.md"
+    echo keep > "$odd/bin/otherapp"
+    PREFIX=$odd "$tardir/install.sh" >/dev/null
+    desktop-file-validate "$odd/share/applications/$id.desktop"
+    "$odd/bin/sticky-note" autostart on
+    # The next version stops shipping the 16 px icon.
+    old16="share/icons/hicolor/16x16/apps/$id.png"
+    grep -vxF "$old16" "$tardir/files" > "$tardir/files.new" && mv "$tardir/files.new" "$tardir/files"
+    PREFIX=$odd "$tardir/install.sh" >/dev/null
+    [ ! -e "$odd/$old16" ] || fail "the reinstall kept a file the new version dropped"
+    "$odd/lib/sticky-note/uninstall.sh"
+    [ ! -e "$XDG_CONFIG_HOME/autostart/$id.desktop" ] || fail "the odd prefix's autostart entry is still there"
+    [ ! -e "$odd/bin/sticky-note" ] || fail "the odd prefix's program is still there"
+    [ -f "$odd/share/sticky-note/notes/a.md" ] && [ -f "$odd/bin/otherapp" ] ||
+        fail "the uninstaller removed files that aren't sticky-note's"
+
+    say "the default install's uninstaller"
+    # As after a reboot has emptied the unpacked folder, with a stray PREFIX it must ignore.
+    rm -rf "$unpacked"
     sticky-note autostart on
     PREFIX=/nonexistent "$prefix/lib/sticky-note/uninstall.sh"
     [ ! -e "$XDG_CONFIG_HOME/autostart/$id.desktop" ] || fail "the autostart entry is still there"

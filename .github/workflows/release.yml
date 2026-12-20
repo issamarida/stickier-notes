@@ -46,8 +46,12 @@ jobs:
           pkgbuild=$(sed -n 's/^pkgver=\([^ ]*\).*/\1/p' packaging/arch/PKGBUILD)
           echo "Cargo.toml $version, widget $widget, PKGBUILD $pkgbuild"
           [ "$widget" = "$version" ] || { echo "::error::widget/package/metadata.json says $widget, Cargo.toml says $version"; exit 1; }
-          # pacman versions can't hold "-rc.1", so the PKGBUILD carries the release it leads to.
-          [ "$pkgbuild" = "${version%%-*}" ] || { echo "::error::packaging/arch/PKGBUILD says $pkgbuild, Cargo.toml says $version"; exit 1; }
+          # pacman versions can't hold "-", and sort 1.2.3rc1 before 1.2.3 (as package.sh writes it).
+          case $version in
+          *-*) arch_version="${version%%-*}$(printf '%s' "${version#*-}" | tr -d '.-')" ;;
+          *) arch_version=$version ;;
+          esac
+          [ "$pkgbuild" = "$arch_version" ] || { echo "::error::packaging/arch/PKGBUILD says $pkgbuild, Cargo.toml says $version"; exit 1; }
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             # The packages and --version carry exactly this version (1.2.3-rc.1 becomes
             # 1.2.3~rc.1 in deb and rpm, so 1.2.3 upgrades over it).
