@@ -1,0 +1,94 @@
+# Using Stickier Notes
+
+## Many notes
+
+Ctrl+N (⌘N on macOS) makes a new note. Ctrl+W (⌘W) or the × closes a note: it is saved and
+hidden, and its file stays in the notes folder. Closing the last note quits. Ctrl+Q (⌘Q) quits
+and keeps every open note open, so they all come back at the next launch, each where it was and
+with its size and colour.
+
+There is no way yet to reopen a closed note from the app: it is still in the notes folder, and a
+list of every note is coming ([#7](https://github.com/issamarida/stickier-notes/issues/7)).
+Notes that arrive from sync or another program stay hidden until then too; they are safe in the
+notes folder. If no note would open at launch, the newest one opens.
+
+On Linux, notes the desktop closes one right after another (as Plasma does when you log out)
+reopen next time, so closing your last notes quickly with Alt+F4 or "close all" keeps them open
+for next time too.
+
+## How saving works
+
+- Saves 0.3 s after you stop typing, on a background thread.
+- Each save writes its own temporary file, flushes it to disk and then swaps it in, so a crash
+  or power cut leaves the old note or the new one, never an empty or half-written file. Saves to
+  the same folder take turns, so two at once can't mix.
+- A save never replaces a note that was changed somewhere else since it was opened (another
+  window, a sync tool, an editor). Your version goes to a new file next to it,
+  `<name> (conflict <time>).md`, and the note says so.
+- If a save fails, the note turns red and says why, then keeps retrying.
+
+  ![A note showing a failed save](save-failed.png)
+
+- Closing a note saves it first and only hides it: its file stays. If that save fails, the note
+  stays open and says why; closing again closes it without saving.
+- Quitting (Ctrl+Q) saves every note first. If a note can't be saved, it comes forward (even
+  from behind another note or minimized) and says why, the note you pressed Ctrl+Q in says
+  another note isn't saved, and pressing Ctrl+Q again quits without saving.
+- Cut only removes text once it is on the clipboard.
+- One copy runs at a time. Opening the app again (from the menu, or after it started at login)
+  brings the open notes forward instead of opening the same files twice. (On Wayland, where no
+  program may take the focus, the desktop highlights them in the taskbar instead.)
+
+## Formatting
+
+The bar across the top of a note sets the text size, bold, italic, the text colour, a highlight
+and the colour of the whole note. With text selected it changes that text; with nothing selected
+it applies to what you type next. The note stays a readable Markdown file:
+
+```markdown
+---
+color: "#ffd6e7"
+---
+Shopping list for **Saturday**
+- eggs, *free range*
+- ==milk== and <span style="color: #c62828">bread</span>
+```
+
+Bold is `**bold**`, italic `*italic*` and the yellow highlight `==highlight==`. Text colour, size
+and the other highlights are written as `<span style="…">`, and the note's colour as a `color:`
+line at the top. Markdown written by hand opens with the same formatting.
+
+## Keys
+
+Ctrl (⌘ on macOS) plus: N new note, W close the note, B bold, I italic, Z undo, Shift+Z or Y
+redo, A select all, C/X/V copy, cut, paste, Q quit. Escape closes an open row of choices. Ctrl+Backspace/Delete (⌥ on macOS)
+deletes a word. Drag the top bar to move the note and the bottom-right corner to resize it.
+
+## Where notes are kept
+
+| System | Folder |
+|---|---|
+| Linux | `~/.local/share/stickier-notes/notes/` |
+| macOS | `~/Library/Application Support/stickier-notes/notes/` |
+| Windows | `%APPDATA%\stickier-notes\notes\` |
+
+Where each note's window sits, its size and which notes are open are kept apart from the notes,
+on this machine only, so moving a window never changes a synced note: in
+`~/.local/state/stickier-notes/` on Linux, `~/Library/Application Support/stickier-notes/` on
+macOS and `%LOCALAPPDATA%\stickier-notes\` on Windows. On Wayland only the size is kept, since
+the desktop decides where windows go.
+
+The app used to be called sticky-note. On its first launch it moves the old `sticky-note`
+folder to the new name and leaves a link behind (on Linux and macOS), so nothing is lost.
+
+## The KDE Plasma widget
+
+The widget uses the program for every read and save, so it gets the same crash-safe saving as the
+app, 0.3 s after you stop typing. Each widget keeps its note in `notes/widgets/`. **Removing the
+widget doesn't delete its note**: the file stays there. If a save fails, a red bar says why and it
+retries every 2 s. Edits made to the file elsewhere show up when you click back into the widget,
+and a save never replaces them: if the file changed while you were typing, your text goes to a
+conflict copy and the widget says so. Opening a note never rewrites it; only your edits do.
+
+macOS and Windows have no desktop widgets you can type into, so there the app's own window is the
+note. How to install the widget: [install.md](install.md#kde-plasma-widget).
