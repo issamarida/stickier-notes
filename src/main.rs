@@ -5,6 +5,7 @@
 mod cli;
 mod fonts;
 mod format;
+mod instance;
 mod note;
 mod render;
 mod storage;
@@ -52,6 +53,8 @@ const SELECTION: Color = Color::rgba(0x3d, 0x7e, 0xe0, 0x55);
 enum UserEvent {
     SystemFonts(Box<FontSystem>),
     Saved(SaveResult),
+    /// Another launch asked for the note; answer whether it came forward.
+    Show(std::sync::mpsc::Sender<bool>),
 }
 
 struct NoteWindow {
@@ -81,6 +84,9 @@ struct NoteWindow {
     selecting: bool,
     last_click: Option<(Instant, PhysicalPosition<f64>, u8)>,
     composing: bool,
+    /// Bring the window forward once it has come back from being minimized (macOS ignores a
+    /// focus request while the window is still minimized). Cleared once the window has focus.
+    refocus: bool,
     /// When the input being drawn arrived, to measure input-to-screen time.
     input_at: Option<Instant>,
 }
@@ -96,6 +102,8 @@ struct App {
     measure_startup: bool,
     timing: bool,
     first_frame_done: bool,
+    /// Open a new, empty note instead of the newest one: another copy holds the newest.
+    new_note: bool,
 }
 
 fn metrics(scale: f64) -> Metrics {
@@ -223,6 +231,7 @@ impl App {
             measure_startup: args.iter().any(|a| a == "--measure-startup"),
             timing: std::env::var_os("STICKIER_NOTES_TIMING").is_some(),
             first_frame_done: false,
+            new_note: false,
         }
     }
 
@@ -235,7 +244,11 @@ impl App {
 
     fn open_note(&mut self, event_loop: &ActiveEventLoop) {
         let dir = storage::notes_dir();
-        let path = storage::pick_note(&dir);
+        let path = if self.new_note {
+            storage::new_note_path(&dir)
+        } else {
+            storage::pick_note(&dir)
+        };
         let (text, expect, load_error) = match storage::load(&path) {
             Ok((text, expect)) => (text, expect, None),
             // Never open a note we couldn't read as empty: the next save would erase it.
@@ -310,6 +323,7 @@ impl App {
             selecting: false,
             last_click: None,
             composing: false,
+            refocus: false,
             input_at: None,
         };
         note_window.resize_text_area();
@@ -799,6 +813,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(nw) = self.note.as_mut() {
                     nw.resize_text_area();
                     nw.window.request_redraw();
+                    if std::mem::take(&mut nw.refocus) {
+                        nw.window.focus_window();
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -810,6 +827,20 @@ impl ApplicationHandler<UserEvent> for App {
                     nw.toolbar = Toolbar::new(&mut self.font_system, scale_factor);
                     nw.resize_text_area();
                     nw.window.request_redraw();
+                }
+            }
+            // macOS reports a window coming back from the Dock as visible again, often without
+            // a resize.
+            WindowEvent::Occluded(false) => {
+                if let Some(nw) = self.note.as_mut()
+                    && std::mem::take(&mut nw.refocus)
+                {
+                    nw.window.focus_window();
+                }
+            }
+            WindowEvent::Focused(true) => {
+                if let Some(nw) = self.note.as_mut() {
+                    nw.refocus = false;
                 }
             }
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
@@ -868,6 +899,38 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if self.timing {
                     eprintln!("system fonts ready: {:?}", self.started.elapsed());
+                }
+            }
+            UserEvent::Show(answer) => {
+                let Some(nw) = self.note.as_mut() else {
+                    let _ = answer.send(false);
+                    return;
+                };
+                // Nobody waits for the answer once the launch that asked has given up (and may
+                // have opened a new note): then stay where we are.
+                if answer.send(true).is_err() {
+                    return;
+                }
+                if nw.window.is_minimized() == Some(true) {
+                    // macOS only raises a window that is no longer minimized.
+                    nw.window.set_minimized(false);
+                    nw.refocus = true;
+                }
+                nw.window.focus_window();
+                // Wayland lets no program take the focus by itself; this asks the desktop to
+                // bring the note forward or mark it in the taskbar.
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                {
+                    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    let wayland = nw
+                        .window
+                        .window_handle()
+                        .is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
+                    if wayland {
+                        nw.window.request_user_attention(Some(
+                            winit::window::UserAttentionType::Informational,
+                        ));
+                    }
                 }
             }
             UserEvent::Saved(result) => {
@@ -963,6 +1026,29 @@ fn main() {
     if args.first().is_some_and(|a| a == "widget") {
         std::process::exit(widget::run(&args[1..]));
     }
+    // One running copy per notes folder; a later launch shows that copy's note and quits.
+    // `--measure-startup` opens a window every time, to be measured.
+    let mut new_note = false;
+    let mut waiting = None;
+    let instance = if args.iter().any(|a| a == "--measure-startup") {
+        None
+    } else {
+        match instance::claim(&instance::state_dir(&storage::notes_dir())) {
+            Ok(instance::Instance::Shown) => return,
+            Ok(instance::Instance::First(lock)) => Some(lock),
+            Ok(instance::Instance::Unreachable(wait, err)) => {
+                eprintln!("another copy is running but didn't answer ({err}); opening a new note");
+                new_note = true;
+                waiting = Some(wait);
+                None
+            }
+            // Never keep someone from their note over this.
+            Err(err) => {
+                eprintln!("could not check for a running copy: {err}");
+                None
+            }
+        }
+    };
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(err) => {
@@ -970,7 +1056,18 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let proxy = event_loop.create_proxy();
+    let deliver = move |answer| proxy.send_event(UserEvent::Show(answer)).is_ok();
+    let listening = match (&instance, waiting) {
+        (Some(lock), _) => lock.listen(deliver),
+        (None, Some(waiting)) => waiting.take_over(deliver),
+        (None, None) => Ok(()),
+    };
+    if let Err(err) = listening {
+        eprintln!("could not listen for later launches: {err}");
+    }
     let mut app = App::new(event_loop.create_proxy(), started);
+    app.new_note = new_note;
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("stopped with an error: {err}");
     }
