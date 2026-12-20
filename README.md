@@ -112,7 +112,9 @@ Measured on a KDE Plasma (Wayland) laptop with a 2048×1280 screen:
   ![A note showing a failed save](docs/save-failed.png)
 
 - Closing a note saves it first and only hides it: its file stays. If that save fails, the note
-  stays open and says why; closing again closes it without saving.
+  stays open and says why; closing again closes it without saving. Quitting (Ctrl+Q) saves every
+  note first the same way: if a save fails, that note says why, and pressing Ctrl+Q again quits
+  without saving.
 - Cut only removes text once it is on the clipboard.
 - One copy runs at a time. Opening the app again (from the menu, or after it started at login)
   brings the open notes forward instead of opening the same files twice. (On Wayland, where no
@@ -177,7 +179,11 @@ macOS and Windows have no desktop widgets you can type into, so there the app's 
 
 Ctrl (⌘ on macOS) plus: N new note, W close the note (it stays in the notes folder), B bold,
 I italic, Z undo, Shift+Z or Y redo, A select all, C/X/V copy, cut, paste, Q quit. Notes open
-when you quit reopen at the next launch. Escape closes an open row of choices. Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the note
+when you quit reopen at the next launch. There is no way yet to reopen a closed note from the
+app: it is still in the notes folder, and a list of every note is coming
+([#7](https://github.com/issamarida/stickier-notes/issues/7)). On Linux, notes the desktop
+closes one right after another (as Plasma does when you log out) reopen next time, so closing
+your last notes quickly with Alt+F4 or "close all" keeps them open for next time too. Escape closes an open row of choices. Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the note
 and the bottom-right corner to resize it.
 
 ## Build
