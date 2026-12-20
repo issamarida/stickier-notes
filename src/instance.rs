@@ -10,9 +10,13 @@
 //! ends, even after a crash. The running copy listens on a loopback port and writes the port, a
 //! random token and its process id to a second file (Windows won't let another process read a
 //! locked one). A later launch sends `show <token>`; the running copy's window answers `ok`
-//! once it has come forward, or `busy` when it can't (it is quitting). Both files live in this
-//! machine's cache folder, named after the notes folder, so a notes folder that a sync tool
-//! shares between machines never carries them.
+//! once it has come forward, or `busy` when it can't (it is quitting). Both files live in a
+//! folder of this machine named after the notes folder (the per-login runtime folder on Linux,
+//! the local app data folder elsewhere), so a notes folder that a sync tool shares between
+//! machines never carries them, and cache cleaners leave them alone.
+//!
+//! A copy that got no answer opens a new note and waits for the lock, so it becomes the running
+//! copy as soon as the silent one quits, and the launch after that finds it.
 
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
@@ -23,8 +27,9 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long a later launch keeps trying: the running copy may have taken the lock a moment ago
-/// and not yet written its port, or be finishing its last save before it quits.
+/// How long a later launch keeps starting new tries: the running copy may have taken the lock a
+/// moment ago and not yet written its port, or be finishing its last save before it quits. A
+/// try started just before then can take another 1.8 s, so a launch waits up to about 5 s.
 const REACH_FOR: Duration = Duration::from_secs(3);
 /// How long the running copy's window has to answer a `show`.
 const SHOW_TIMEOUT: Duration = Duration::from_secs(1);
@@ -36,8 +41,15 @@ pub enum Instance {
     /// The running copy brought its note forward: quit.
     Shown,
     /// Another copy holds the lock but didn't answer. Opening the newest note would put two
-    /// copies on one file, so open a new, empty note instead.
-    Unreachable(io::Error),
+    /// copies on one file, so open a new, empty note instead, and take over from the other copy
+    /// once it quits with `Waiting::take_over`.
+    Unreachable(Waiting, io::Error),
+}
+
+/// The lock this launch didn't get.
+pub struct Waiting {
+    dir: PathBuf,
+    file: File,
 }
 
 /// The held lock. Dropping it lets another copy start.
@@ -54,7 +66,8 @@ pub fn state_dir(notes: &Path) -> PathBuf {
         .or_else(|_| std::path::absolute(notes))
         .unwrap_or_else(|_| notes.to_path_buf());
     let id = crate::storage::Fingerprint::of(notes.to_string_lossy().as_bytes()).hash;
-    dirs::cache_dir()
+    dirs::runtime_dir()
+        .or_else(dirs::data_local_dir)
         .unwrap_or_else(std::env::temp_dir)
         .join("sticky-note")
         .join(format!("instance-{id:08x}"))
@@ -64,11 +77,7 @@ pub fn state_dir(notes: &Path) -> PathBuf {
 /// `state_dir`.
 pub fn claim(dir: &Path) -> io::Result<Instance> {
     private_dir(dir)?;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("lock"))?;
+    let file = open_lock(dir)?;
     let started = Instant::now();
     loop {
         match file.try_lock() {
@@ -78,16 +87,32 @@ pub fn claim(dir: &Path) -> io::Result<Instance> {
         }
         match ask_to_show(dir) {
             Ok(()) => return Ok(Instance::Shown),
-            Err(err) if started.elapsed() >= REACH_FOR => return Ok(Instance::Unreachable(err)),
+            Err(err) if started.elapsed() >= REACH_FOR => {
+                let waiting = Waiting {
+                    dir: dir.to_path_buf(),
+                    file,
+                };
+                return Ok(Instance::Unreachable(waiting, err));
+            }
             Err(_) => {}
         }
         thread::sleep(Duration::from_millis(50));
     }
 }
 
+fn open_lock(dir: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+}
+
 /// Holds on to the lock even if later launches can't be told where to find us: then they
 /// open a new note, which is still better than two copies of this one.
 fn become_first(dir: &Path, file: File) -> Lock {
+    // A port file left by an earlier run points at a port someone else may hold by now.
+    let _ = fs::remove_file(dir.join("port"));
     let listener = (|| {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let token = format!("{:016x}", random());
@@ -129,18 +154,47 @@ impl Lock {
         let token = token.clone();
         thread::Builder::new()
             .name("instance".into())
+            .spawn(move || serve(&listener, &token, &deliver))?;
+        Ok(())
+    }
+}
+
+impl Waiting {
+    /// Waits on a background thread for the copy that didn't answer to quit, then becomes the
+    /// running copy and answers later launches like `Lock::listen`. The lock is then held until
+    /// this process ends.
+    pub fn take_over(
+        self,
+        deliver: impl Fn(Sender<bool>) -> bool + Send + 'static,
+    ) -> io::Result<()> {
+        thread::Builder::new()
+            .name("instance".into())
             .spawn(move || {
-                for stream in listener.incoming() {
-                    match stream {
-                        Ok(stream) => {
-                            let _ = answer(stream, &token, &deliver);
-                        }
-                        // Out of file handles or similar: don't spin.
-                        Err(_) => thread::sleep(Duration::from_millis(100)),
-                    }
+                if self.file.lock().is_err() {
+                    return;
+                }
+                let lock = become_first(&self.dir, self.file);
+                match &lock.listener {
+                    Some((listener, token)) => serve(listener, token, &deliver),
+                    // Keep the lock anyway (see `become_first`).
+                    None => loop {
+                        thread::park();
+                    },
                 }
             })?;
         Ok(())
+    }
+}
+
+fn serve(listener: &TcpListener, token: &str, deliver: &impl Fn(Sender<bool>) -> bool) -> ! {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = answer(stream, token, deliver);
+            }
+            // Out of file handles or similar: don't spin.
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
     }
 }
 
@@ -306,8 +360,55 @@ mod tests {
         // The port file points nowhere useful, as if a cleaner deleted it.
         fs::remove_file(dir.join("port")).unwrap();
         let started = Instant::now();
-        assert!(matches!(claim(&dir).unwrap(), Instance::Unreachable(_)));
+        assert!(matches!(claim(&dir).unwrap(), Instance::Unreachable(..)));
         assert!(started.elapsed() >= REACH_FOR);
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_copy_that_got_no_answer_takes_over() {
+        let dir = temp_dir("take-over");
+        let silent = first(&dir);
+        fs::remove_file(dir.join("port")).unwrap();
+        let Instance::Unreachable(waiting, _) = claim(&dir).unwrap() else {
+            panic!("the silent copy holds the lock");
+        };
+        let shown = Arc::new(AtomicBool::new(false));
+        let flag = shown.clone();
+        waiting
+            .take_over(move |answer| {
+                flag.store(true, Ordering::SeqCst);
+                answer.send(true).is_ok()
+            })
+            .unwrap();
+        // The silent copy quits; the next launch finds the one that opened a new note.
+        drop(silent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("port").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the waiting copy never took over"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(claim(&dir).unwrap(), Instance::Shown));
+        assert!(shown.load(Ordering::SeqCst));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_port_file_is_removed() {
+        let dir = temp_dir("old-port");
+        private_dir(&dir).unwrap();
+        fs::write(dir.join("port"), "1 0000 1\n").unwrap();
+        let file = open_lock(&dir).unwrap();
+        file.try_lock().unwrap();
+        // Even when the new port file can't be written, the old one must go.
+        fs::create_dir(dir.join("port.tmp")).unwrap();
+        let lock = become_first(&dir, file);
+        assert!(lock.listener.is_none());
+        assert!(!dir.join("port").exists());
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
     }
