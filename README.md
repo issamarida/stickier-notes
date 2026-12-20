@@ -27,18 +27,15 @@ The KDE Plasma widget (left) and the app's own window (right).
 | | Stickier Notes | Microsoft Sticky Notes | macOS Stickies | KDE Sticky Note widget | xpad |
 |---|---|---|---|---|---|
 | Runs on Linux, Windows and macOS | ✅ | Windows; the web and phones with an account | macOS only | KDE only | Linux |
-| Notes are files any app can open | ✅ Markdown | ❌ Kept inside the app | RTFD, in the app's private folder | ✅ HTML | ✅ Plain text |
+| Notes are files any app can open | ✅ Markdown | ❌ Kept inside the app | Partly: RTFD, in the app's private folder | ✅ HTML | ✅ Plain text |
 | Text sizes and colours inside a note | ✅ | ❌ | ✅ | ❌ One text colour and size per note | ❌ One font and colour per note |
 | Several notes at once | One window for now | ✅ | ✅ | ✅ | ✅ |
 | Wayland | ✅ | — | — | ✅ | Partly |
-| Opens in, memory, side by side[^1] | 10–12 ms, 12 MB | — | — | Part of the desktop | 73–91 ms, 43 MB |
+| Opens in, memory, side by side | 10–12 ms, 12 MB | — | — | Part of the desktop | 73–91 ms, 43 MB |
 | Open source | ✅ | ❌ | ❌ | ✅ | ✅ |
 
-[^1]: Both started in the same container on a bare X11 screen, with no desktop. On a real
-    desktop both take longer.
-
-Sources, and how the speed was measured with a script you can run yourself:
-[docs/speed.md](docs/speed.md).
+The timing row starts both apps in the same container on a bare X11 screen; on a real desktop
+both take longer. Sources, and a script to measure it yourself: [docs/speed.md](docs/speed.md).
 
 ## Install
 
