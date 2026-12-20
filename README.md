@@ -5,7 +5,7 @@ Markdown files, saved as you type and never overwritten by accident.
 
 ![A sticky note](docs/screenshot.png)
 
-Status: early. One note window for now. The plan is in the
+Status: early. The plan is in the
 [issues](https://github.com/issamarida/stickier-notes/issues).
 
 ## Install
@@ -111,11 +111,11 @@ Measured on a KDE Plasma (Wayland) laptop with a 2048×1280 screen:
 
   ![A note showing a failed save](docs/save-failed.png)
 
-- Closing the app saves first. If that save fails, the note stays open and says why; closing
-  again quits without saving.
+- Closing a note saves it first and only hides it: its file stays. If that save fails, the note
+  stays open and says why; closing again closes it without saving.
 - Cut only removes text once it is on the clipboard.
 - One copy runs at a time. Opening the app again (from the menu, or after it started at login)
-  brings the open note forward instead of opening the same file twice. (On Wayland, where no
+  brings the open notes forward instead of opening the same files twice. (On Wayland, where no
   program may take the focus, the desktop highlights it in the taskbar instead.)
 
 ## Formatting
@@ -145,6 +145,12 @@ line at the top. Markdown written by hand opens with the same formatting.
 | macOS | `~/Library/Application Support/stickier-notes/notes/` |
 | Windows | `%APPDATA%\stickier-notes\notes\` |
 
+Where each note's window sits, its size and which notes are open are kept apart from the notes,
+on this machine only, so moving a window never changes a synced note: in
+`~/.local/state/stickier-notes/` on Linux, `~/Library/Application Support/stickier-notes/` on
+macOS and `%LOCALAPPDATA%\stickier-notes\` on Windows. On Wayland only the size is kept, since
+the desktop decides where windows go.
+
 The app used to be called sticky-note. On its first launch it moves the old `sticky-note`
 folder to the new name and leaves a link behind (on Linux and macOS), so nothing is lost.
 
@@ -169,8 +175,9 @@ macOS and Windows have no desktop widgets you can type into, so there the app's 
 
 ## Keys
 
-Ctrl (⌘ on macOS) plus: B bold, I italic, Z undo, Shift+Z or Y redo, A select all, C/X/V copy,
-cut, paste, Q quit. Escape closes an open row of choices. Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the note
+Ctrl (⌘ on macOS) plus: N new note, W close the note (it stays in the notes folder), B bold,
+I italic, Z undo, Shift+Z or Y redo, A select all, C/X/V copy, cut, paste, Q quit. Notes open
+when you quit reopen at the next launch. Escape closes an open row of choices. Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the note
 and the bottom-right corner to resize it.
 
 ## Build
@@ -180,7 +187,7 @@ cargo build --release
 ./target/release/stickier-notes
 ```
 
-`--measure-startup` opens the note, prints the time to the first frame (and memory on Linux),
+`--measure-startup` opens the notes, prints the time to the first frame (and memory on Linux),
 then quits. `--self-test` checks the bundled font, saving and formatting without opening a
 window; `--help` lists every option. The release downloads are built by
 `.github/workflows/release.yml` from the scripts in `packaging/`. `STICKIER_NOTES_TIMING=1` also prints the time from each key press to the screen.
