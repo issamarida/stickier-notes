@@ -22,13 +22,13 @@ Status: early. One note window for now. The plan is in the
 | Runs on | Linux, Windows, macOS | Windows; the web and phones when signed in[^ms] | macOS | KDE Plasma | Linux |
 | Account | None | None on one PC; a Microsoft account to sync[^ms] | None | None | None |
 | Works offline | Yes | Yes; syncing needs the internet | Yes | Yes | Yes |
-| Your notes are | Markdown files you can open in any editor | Kept by the app, and in Microsoft's cloud when you sign in | RTF files in the app's private folder[^stickies] | Text files in `~/.local/share/plasma_notes` | Files in `~/.config/xpad` |
+| Your notes are | Markdown files you can open in any editor | Kept by the app, and in Microsoft's cloud when you sign in | RTFD files in the app's private folder[^stickies] | Rich-text (HTML) files in `~/.local/share/plasma_notes` | Files in `~/.config/xpad` |
 | Formatting | Bold, italic, 4 text sizes, 7 text colours, 5 highlights, 8 note colours | Bold, italic, underline, strikethrough, bullets, pictures, note colours; no font or size choice[^ms] | Fonts, sizes, colours | Bold, italic, underline, strikethrough; note and text colour, one text size per note | One font and colour per note |
 | Wayland | Yes, and X11 | — | — | Yes | Partly: notes can't be resized or moved by their title bar[^xpad] |
-| Window shown after launch, memory[^cmp] | 11 ms, 12 MB | Not measured (no Linux version) | Not measured (no Linux version) | Part of the Plasma desktop | 73–90 ms, 43 MB |
+| Window shown after launch, memory[^cmp] | 10–12 ms, 12 MB | Not measured (no Linux version) | Not measured (no Linux version) | Part of the Plasma desktop | 73–91 ms, 43 MB |
 | Open source | Yes (MIT) | No | No | Yes (GPL) | Yes (GPL) |
 
-[^ms]: Microsoft: [Get started with Sticky Notes](https://support.microsoft.com/windows/apps/stickynotes/get-started-with-sticky-notes) and [Where did my Sticky Notes go?](https://support.microsoft.com/windows/apps/stickynotes/where-did-my-sticky-notes-go)
+[^ms]: Microsoft: [Create a sticky note](https://support.microsoft.com/windows/apps/stickynotes/create-a-sticky-note), [Get started with Sticky Notes](https://support.microsoft.com/windows/apps/stickynotes/get-started-with-sticky-notes) and [Where did my Sticky Notes go?](https://support.microsoft.com/windows/apps/stickynotes/where-did-my-sticky-notes-go)
 [^stickies]: One RTFD package per note under `~/Library/Containers/com.apple.Stickies/` ([Apple Community](https://discussions.apple.com/thread/255445855)).
 [^xpad]: [xpad bug 1932020](https://bugs.launchpad.net/xpad/+bug/1932020).
 [^cmp]: Both measured the same way by `scripts/compare-xpad.sh`: in one Arch Linux container on a bare virtual X11 screen, the median of 10 launches from start until the window is shown, and memory 3 s later. xpad 6.0.0. On a real desktop both take longer.
@@ -122,19 +122,24 @@ is 400×400 pixels). "XWayland" is the same app running as an X11 program on tha
 
 | | Wayland | XWayland |
 |---|---|---|
-| First frame drawn after launch (median of 10) | 21 ms | 11 ms |
-| Launch, draw the note and quit again (median of 10) | 26 ms | 16 ms |
-| Memory with the first frame drawn | 11.2 MB | 12.6 MB |
-| Memory once the system fonts have loaded | 12.4 MB | 13.1 MB |
+| First frame drawn after launch (median of 10) | 19 ms | 8 ms |
+| Launch, draw the note and quit again (median of 10) | 23 ms | 11 ms |
+| Memory with the first frame drawn | 11.7 MB | 12.6 MB |
+| Memory once the system fonts have loaded | 12.5 MB | 13.1 MB |
 | CPU time used in 10 s of idle | 0 ms | 0 ms |
 | Wakeups of its threads in 10 s of idle | 0 | 0 |
 | Program size | 6.1 MB | 6.1 MB |
 
 The clock starts when the program starts running and stops when the first frame is handed to the
-compositor. The very first launch in a freshly started session took up to 250 ms. Typing the
-text in the GIF above (92 key presses and clicks, on XWayland, with `STICKIER_NOTES_TIMING=1`),
-each new frame was drawn 0.27 ms after the input in the median case and within 0.8 ms for 95% of
-them; the slowest took 7.9 ms. Downloads are 1.7 MB (Windows zip) to 3.5 MB (AppImage).
+compositor. An earlier run gave medians of 21 ms (Wayland) and 11 ms (XWayland). The very first
+launch in a freshly started session took up to 250 ms.
+
+While typing the text in the GIF above (92 key presses and clicks, on XWayland), each new frame
+was drawn 0.27 ms after the input in the median case and within 0.8 ms for 95% of them; the
+slowest took 7.9 ms. Run the app with `STICKIER_NOTES_TIMING=1` and it prints an
+`input to screen:` line for each one.
+
+Downloads are 1.7 MB (Windows zip) to 3.5 MB (AppImage).
 
 Run the same measurements on your machine, from a clone (Linux; the comparison needs x86_64 and
 Docker):

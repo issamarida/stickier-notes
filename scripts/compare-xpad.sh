@@ -67,6 +67,7 @@ EOF
 
 cat > "$work/run.sh" <<'EOF'
 set -e
+trap 'exit 130' INT TERM
 pacman -Syu --noconfirm --needed xpad xorg-server-xvfb python-xlib ttf-dejavu \
     libxkbcommon-x11 libxcursor libxi > /tmp/pacman.log 2>&1 || { cat /tmp/pacman.log; exit 1; }
 echo "Arch Linux container, Xvfb; xpad $(pacman -Q xpad | cut -d' ' -f2)"
@@ -86,5 +87,6 @@ python /w/measure.py xpad xpad xpad
 EOF
 
 # Host networking: Docker's bridge networking doesn't work on every machine, and pacman needs
-# the network. --init lets Ctrl-C stop the container.
-docker run --rm --init --network=host -v "$work:/w" archlinux:latest sh /w/run.sh
+# the network. --init with TINI_KILL_PROCESS_GROUP passes Ctrl-C to every process in the
+# container, so it stops at once instead of finishing the run.
+docker run --rm --init -e TINI_KILL_PROCESS_GROUP=1 --network=host -v "$work:/w" archlinux:latest sh /w/run.sh

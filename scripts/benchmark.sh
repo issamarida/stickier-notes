@@ -68,7 +68,7 @@ done
 
 # Then one note left open, as in normal use: memory once the system fonts have loaded in the
 # background, and the CPU time and wakeups of the whole program while nobody touches it.
-STICKIER_NOTES_TIMING=1 "$bin" > "$tmp/log" 2>&1 &
+STICKIER_NOTES_TIMING=1 STICKY_NOTE_TIMING=1 "$bin" > "$tmp/log" 2>&1 &
 pid=$!
 waited=0
 until grep -q "^system fonts ready" "$tmp/log"; do
@@ -81,11 +81,13 @@ sleep 1
 # utime + stime of the whole program, threads that have finished included. Counted after the
 # ")" that ends the program's name, which may hold spaces.
 ticks() { sed 's/.*) //' /proc/"$pid"/stat | awk '{ print $12 + $13 }'; }
-switches() { cat /proc/"$pid"/task/*/status | awk '/ctxt_switches/ { s += $2 } END { print s }'; }
+# Wakeups: times a thread went to sleep and was woken again (voluntary context switches).
+switches() { cat /proc/"$pid"/task/*/status | awk '/^voluntary_ctxt_switches/ { s += $2 } END { print s }'; }
 threads() { ls /proc/"$pid"/task | wc -l; }
 rss_idle=$(awk '/^VmRSS:/ { print $2 }' /proc/"$pid"/status | kb_to_mb)
 n0=$(threads); t0=$(ticks); w0=$(switches)
 sleep "$idle"
+kill -0 "$pid" 2>/dev/null || { echo "the app quit while idle:" >&2; cat "$tmp/log" >&2; exit 1; }
 n1=$(threads); t1=$(ticks); w1=$(switches)
 kill "$pid"; wait "$pid" 2>/dev/null || true; pid=
 [ "$n0" = "$n1" ] || { echo "a thread started or ended while idle ($n0 → $n1); run it again" >&2; exit 1; }
