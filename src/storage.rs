@@ -14,15 +14,30 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Folder that holds the notes. `STICKY_NOTE_DATA_DIR` overrides it (tests, measurements).
+/// Folder that holds the notes. `STICKIER_NOTES_DATA_DIR` overrides it (tests, measurements).
 pub fn notes_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("STICKY_NOTE_DATA_DIR") {
+    if let Some(dir) = std::env::var_os("STICKIER_NOTES_DATA_DIR") {
         return PathBuf::from(dir);
     }
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("sticky-note")
-        .join("notes")
+    let data = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dir = data.join("stickier-notes");
+    move_old_folder(&data.join("sticky-note"), &dir);
+    dir.join("notes")
+}
+
+/// The app used to be called sticky-note and kept its notes in a folder of that name. Moves
+/// that folder to `new` once, in one rename, and leaves a link in its place so a copy of the
+/// old program (the KDE widget, say) still finds the notes.
+fn move_old_folder(old: &Path, new: &Path) {
+    if new.exists() || old.is_symlink() || !old.is_dir() {
+        return;
+    }
+    if fs::rename(old, new).is_ok() {
+        #[cfg(unix)]
+        if let Some(name) = new.file_name() {
+            let _ = std::os::unix::fs::symlink(name, old);
+        }
+    }
 }
 
 /// The note to open at launch: the most recently changed one, or a new file name.
@@ -158,6 +173,7 @@ pub fn write_checked(path: &Path, bytes: &[u8], expect: Expect) -> io::Result<Wr
         .create(true)
         .truncate(false)
         .write(true)
+        // The old name, shared with copies of the program from before the rename.
         .open(dir.join(".sticky-note.lock"))?;
     lock.lock()?;
 
@@ -383,13 +399,41 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "sticky-note-test-{name}-{}-{:?}",
+            "stickier-notes-test-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn notes_move_from_the_old_folder_once() {
+        let data = temp_dir("rename");
+        let (old, new) = (data.join("sticky-note"), data.join("stickier-notes"));
+        fs::create_dir_all(old.join("notes")).unwrap();
+        fs::write(old.join("notes/a.md"), "kept").unwrap();
+        move_old_folder(&old, &new);
+        assert_eq!(fs::read_to_string(new.join("notes/a.md")).unwrap(), "kept");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_to_string(old.join("notes/a.md")).unwrap(),
+            "kept",
+            "the old program still finds them"
+        );
+        // Later launches leave both alone.
+        fs::write(new.join("notes/b.md"), "new").unwrap();
+        move_old_folder(&old, &new);
+        assert!(new.join("notes/b.md").exists());
+        // With both folders there, nothing moves.
+        let other = temp_dir("rename-both");
+        fs::create_dir_all(other.join("sticky-note")).unwrap();
+        fs::create_dir_all(other.join("stickier-notes")).unwrap();
+        move_old_folder(&other.join("sticky-note"), &other.join("stickier-notes"));
+        assert!(other.join("sticky-note").is_dir() && !other.join("sticky-note").is_symlink());
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&other);
     }
 
     #[test]

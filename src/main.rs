@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-//! A sticky note that never loses what you write.
+//! Stickier Notes: a sticky note window that saves as you type.
 
 mod cli;
 mod fonts;
@@ -221,7 +221,7 @@ impl App {
             modifiers: ModifiersState::empty(),
             clipboard: None,
             measure_startup: args.iter().any(|a| a == "--measure-startup"),
-            timing: std::env::var_os("STICKY_NOTE_TIMING").is_some(),
+            timing: std::env::var_os("STICKIER_NOTES_TIMING").is_some(),
             first_frame_done: false,
         }
     }
@@ -252,7 +252,7 @@ impl App {
         self.saver.track(path.clone(), expect);
 
         let attributes = Window::default_attributes()
-            .with_title("Sticky note")
+            .with_title("Stickier Notes")
             .with_inner_size(LogicalSize::new(320.0, 320.0))
             // Wide enough for the toolbar and its widest row of colours.
             .with_min_inner_size(LogicalSize::new(240.0, 140.0));
@@ -261,7 +261,7 @@ impl App {
             // The Wayland app id and the X11 window class (both set here) match the .desktop
             // file, so the desktop shows the app's name and icon for the window.
             use winit::platform::wayland::WindowAttributesExtWayland;
-            attributes.with_name(cli::APP_ID, "sticky-note")
+            attributes.with_name(cli::APP_ID, "stickier-notes")
         };
         #[cfg(target_os = "macos")]
         let attributes = {

@@ -1,7 +1,7 @@
 // A KDE Plasma widget for one sticky note.
 //
-// QML can't write files, so every read and save runs the `sticky-note` program
-// (`sticky-note widget …`, see src/widget.rs). That keeps one crash-safe save for the app and
+// QML can't write files, so every read and save runs the `stickier-notes` program
+// (`stickier-notes widget …`, see src/widget.rs). That keeps one crash-safe save for the app and
 // the widget: the note is written to a temporary file and renamed over the old one, never
 // overwritten in place. Removing the widget leaves the note's file where it is.
 //
@@ -85,7 +85,7 @@ PlasmoidItem {
     function run(args, done) {
         commandCount += 1
         // ~/.local/bin is where install.sh puts the program, in case it isn't on Plasma's PATH.
-        const source = 'PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin" sticky-note widget '
+        const source = 'PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin" stickier-notes widget '
             + args + " #" + token + "-" + commandCount
         pending[source] = done
         exec.connectSource(source)
@@ -93,7 +93,7 @@ PlasmoidItem {
 
     function failure(code, stderr, what) {
         if (code === 127)
-            return "The sticky-note program isn't installed. Install it from github.com/issamarida/sticky-note/releases."
+            return "The stickier-notes program isn't installed. Install it from github.com/issamarida/stickier-notes/releases."
         return what + ": " + (stderr.trim() || "error " + code)
     }
 

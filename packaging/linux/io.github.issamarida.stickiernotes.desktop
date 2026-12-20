@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Stickier Notes
+GenericName=Sticky Notes
+Exec=stickier-notes
+Icon=io.github.issamarida.stickiernotes
+Terminal=false
+Categories=Utility;
+Keywords=note;notes;sticky;memo;post-it;
+StartupWMClass=io.github.issamarida.stickiernotes

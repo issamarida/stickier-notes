@@ -1,27 +1,27 @@
 #!/bin/sh
-# Installs sticky-note from this folder for the current user, no root needed:
+# Installs stickier-notes from this folder for the current user, no root needed:
 #   ./install.sh                                   into ~/.local
-#   ~/.local/lib/sticky-note/uninstall.sh          removes it again (your notes stay)
+#   ~/.local/lib/stickier-notes/uninstall.sh          removes it again (your notes stay)
 # PREFIX=/some/where ./install.sh installs somewhere else (and uninstalls with
-# /some/where/lib/sticky-note/uninstall.sh). The menu entry and autostart point at the program
+# /some/where/lib/stickier-notes/uninstall.sh). The menu entry and autostart point at the program
 # by its full path, because ~/.local/bin is often not on the desktop's PATH.
 #
-# Only the files named in this folder's `files` list are copied, and only files sticky-note
+# Only the files named in this folder's `files` list are copied, and only files stickier-notes
 # ships (and its own widget and docs folders, once empty) are ever removed, whatever else sits
 # in this folder or the prefix. Shared folders such as share/icons stay, as with a package.
 set -eu
 # With CDPATH set, `cd` prints the folder it found, which would end up in the paths below.
 unset CDPATH
 here=$(cd "$(dirname "$0")" && pwd)
-id=io.github.issamarida.stickynote
+id=io.github.issamarida.stickiernotes
 if [ "$(basename "$0")" = uninstall.sh ]; then
-    # The uninstaller sits in <prefix>/lib/sticky-note, so it removes what it was installed
+    # The uninstaller sits in <prefix>/lib/stickier-notes, so it removes what it was installed
     # with, whatever PREFIX says now.
     prefix=$(cd "$here/../.." && pwd)
 else
     if [ $# -gt 0 ]; then
-        printf 'install.sh takes no arguments. To remove sticky-note, run\n  %s\n' \
-            "${PREFIX:-$HOME/.local}/lib/sticky-note/uninstall.sh" >&2
+        printf 'install.sh takes no arguments. To remove stickier-notes, run\n  %s\n' \
+            "${PREFIX:-$HOME/.local}/lib/stickier-notes/uninstall.sh" >&2
         exit 2
     fi
     prefix=${PREFIX:-$HOME/.local}
@@ -32,16 +32,16 @@ else
         exit 1
     fi
 fi
-lib=$prefix/lib/sticky-note
+lib=$prefix/lib/stickier-notes
 # Every installed file, relative to the prefix, so the uninstaller works without this folder.
 manifest=$lib/files
 
-# Whether `f` (relative to the prefix) is a file sticky-note ships. Nothing else is removed.
+# Whether `f` (relative to the prefix) is a file stickier-notes ships. Nothing else is removed.
 ours() {
     case $1 in
     "" | /* | */ | *..* | . | ./* | */. | */./*) return 1 ;;
-    bin/sticky-note | "share/applications/$id.desktop" | "share/metainfo/$id.metainfo.xml") ;;
-    "share/icons/hicolor/"*"/apps/$id."* | "share/plasma/plasmoids/$id/"* | share/doc/sticky-note/*) ;;
+    bin/stickier-notes | "share/applications/$id.desktop" | "share/metainfo/$id.metainfo.xml") ;;
+    "share/icons/hicolor/"*"/apps/$id."* | "share/plasma/plasmoids/$id/"* | share/doc/stickier-notes/*) ;;
     *) return 1 ;;
     esac
 }
@@ -62,7 +62,7 @@ exec_escape() {
 # The widget and docs folders may be links to a working copy (a common way to develop a Plasma
 # widget). Remove such links, never what they point at, so no file is written or deleted there.
 unlink_dirs() {
-    for d in "$prefix/share/plasma/plasmoids/$id" "$prefix/share/doc/sticky-note"; do
+    for d in "$prefix/share/plasma/plasmoids/$id" "$prefix/share/doc/stickier-notes"; do
         if [ -L "$d" ]; then
             printf 'replacing the link %s (its target is left alone)\n' "$d" >&2
             rm -f "$d"
@@ -71,7 +71,7 @@ unlink_dirs() {
 }
 
 uninstall() {
-    [ -f "$manifest" ] || { printf 'no sticky-note install found in %s\n' "$prefix" >&2; exit 1; }
+    [ -f "$manifest" ] || { printf 'no stickier-notes install found in %s\n' "$prefix" >&2; exit 1; }
     # Start at login, if it was turned on for this copy. `autostart on` writes the program's
     # resolved path, escaped as above, and either the prefix or its bin folder may be a link.
     # The program ignores a relative XDG_CONFIG_HOME, so this does too.
@@ -82,7 +82,7 @@ uninstall() {
     autostart=$autostart/autostart/$id.desktop
     if [ -f "$autostart" ]; then
         for p in "$prefix/bin" "$(cd -P "$prefix" && pwd)/bin" "$(cd -P "$prefix/bin" 2>/dev/null && pwd)"; do
-            if grep -qxF "Exec=\"$(exec_escape "$p/sticky-note")\"" "$autostart"; then
+            if grep -qxF "Exec=\"$(exec_escape "$p/stickier-notes")\"" "$autostart"; then
                 rm -f "$autostart"
                 break
             fi
@@ -93,12 +93,12 @@ uninstall() {
         remove "$f"
     done < "$manifest"
     # Folders only once empty: a widget folder may also hold someone's own files (a clone).
-    find "$prefix/share/plasma/plasmoids/$id" "$prefix/share/doc/sticky-note" -depth -type d \
+    find "$prefix/share/plasma/plasmoids/$id" "$prefix/share/doc/stickier-notes" -depth -type d \
         -empty -exec rmdir {} \; 2>/dev/null || true
     rm -f "$manifest" "$lib/uninstall.sh"
     rmdir "$lib" 2>/dev/null || true
     command -v update-desktop-database >/dev/null && update-desktop-database -q "$prefix/share/applications" || true
-    printf 'sticky-note removed from %s. Your notes are still in their folder.\n' "$prefix"
+    printf 'stickier-notes removed from %s. Your notes are still in their folder.\n' "$prefix"
 }
 
 if [ "$(basename "$0")" = uninstall.sh ]; then
@@ -143,7 +143,7 @@ mv -f "$manifest.new" "$manifest"
 
 # Point the menu entry at the program.
 desktop="$prefix/share/applications/$id.desktop"
-exec_path=$(exec_escape "$prefix/bin/sticky-note")
+exec_path=$(exec_escape "$prefix/bin/stickier-notes")
 while IFS= read -r line; do
     case $line in
     Exec=*) printf 'Exec="%s"\n' "$exec_path" ;;
@@ -154,7 +154,7 @@ mv -f "$desktop.new" "$desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$prefix/share/applications" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$prefix/share/icons/hicolor" || true
 
-printf 'sticky-note installed in %s: open Sticky Note from your app menu.\n' "$prefix"
+printf 'stickier-notes installed in %s: open Stickier Notes from your app menu.\n' "$prefix"
 printf 'To remove it: %s\n' "$lib/uninstall.sh"
 case ":$PATH:" in
 *":$prefix/bin:"*) ;;

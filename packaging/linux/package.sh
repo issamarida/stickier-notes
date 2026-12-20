@@ -1,10 +1,10 @@
 #!/bin/sh
 # Builds every Linux download from a release binary:
-#   package.sh <version> <x86_64|aarch64> <sticky-note binary> <output folder>
+#   package.sh <version> <x86_64|aarch64> <stickier-notes binary> <output folder>
 # Needs nfpm, and appimagetool in $APPIMAGETOOL. Output (x86_64 shown):
-#   sticky-note_amd64.deb  sticky-note.x86_64.rpm  sticky-note-x86_64.pkg.tar.zst
-#   sticky-note-x86_64.AppImage  sticky-note-linux-x86_64.tar.gz
-#   sticky-note-plasma-widget.plasmoid (x86_64 run only; it's the same on every machine)
+#   stickier-notes_amd64.deb  stickier-notes.x86_64.rpm  stickier-notes-x86_64.pkg.tar.zst
+#   stickier-notes-x86_64.AppImage  stickier-notes-linux-x86_64.tar.gz
+#   stickier-notes-plasma-widget.plasmoid (x86_64 run only; it's the same on every machine)
 # File names carry no version, so .../releases/latest/download/<name> always works.
 set -eu
 version=$1
@@ -12,7 +12,7 @@ arch=$2
 bin=$(realpath "$3")
 out=$(realpath -m "$4")
 here=$(cd "$(dirname "$0")" && pwd)
-id=io.github.issamarida.stickynote
+id=io.github.issamarida.stickiernotes
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$out"
@@ -33,7 +33,7 @@ echo "needs glibc $glibc or newer"
 "$here/stage.sh" "$bin" "$work/root/usr"
 {
     cat <<YAML
-name: sticky-note
+name: stickier-notes
 arch: $deb_arch
 platform: linux
 version: $version
@@ -42,10 +42,10 @@ section: utils
 priority: optional
 maintainer: issamarida <issamarida@users.noreply.github.com>
 vendor: issamarida
-homepage: https://github.com/issamarida/sticky-note
+homepage: https://github.com/issamarida/stickier-notes
 license: MIT
 description: |
-  Fast, safe sticky notes that never lose text.
+  Sticky notes.
   A small native program: notes are plain Markdown files, saved as you type, replaced
   in one step so a crash never leaves a half-written note, and never overwritten when
   changed elsewhere. Includes the KDE Plasma widget.
@@ -58,12 +58,12 @@ overrides:
     depends: ["glibc>=$glibc", gcc-libs, libxkbcommon, libxkbcommon-x11, libx11, libxcursor, libxi, wayland]
 rpm:
   group: Applications/Productivity
-  summary: Fast, safe sticky notes that never lose text
+  summary: Sticky notes
 archlinux:
   packager: issamarida <issamarida@users.noreply.github.com>
 contents:
 YAML
-    for dir in share/plasma/plasmoids/$id share/doc/sticky-note share/licenses/sticky-note; do
+    for dir in share/plasma/plasmoids/$id share/doc/stickier-notes share/licenses/stickier-notes; do
         find "$work/root/usr/$dir" -type d | sort | while read -r d; do
             printf '  - dst: %s\n    type: dir\n    file_info: {mode: 0755}\n' "${d#"$work/root"}"
         done
@@ -74,8 +74,8 @@ YAML
         printf '  - src: %s\n    dst: %s\n    file_info: {mode: %s}\n' "$f" "${f#"$work/root"}" "$mode"
     done
 } > "$work/nfpm.yaml"
-nfpm package --config "$work/nfpm.yaml" --packager deb --target "$out/sticky-note_$deb_arch.deb"
-nfpm package --config "$work/nfpm.yaml" --packager rpm --target "$out/sticky-note.$arch.rpm"
+nfpm package --config "$work/nfpm.yaml" --packager deb --target "$out/stickier-notes_$deb_arch.deb"
+nfpm package --config "$work/nfpm.yaml" --packager rpm --target "$out/stickier-notes.$arch.rpm"
 # Arch Linux itself is x86_64 only; Arch Linux ARM users can build with the PKGBUILD.
 if [ "$arch" = x86_64 ]; then
     # nfpm drops "-rc.1" for Arch, which would make a pre-release look like the release.
@@ -85,18 +85,18 @@ if [ "$arch" = x86_64 ]; then
     *) arch_version=$version ;;
     esac
     sed "s/^version: .*/version: $arch_version\nversion_schema: none/" "$work/nfpm.yaml" > "$work/nfpm-arch.yaml"
-    nfpm package --config "$work/nfpm-arch.yaml" --packager archlinux --target "$out/sticky-note-$arch.pkg.tar.zst"
+    nfpm package --config "$work/nfpm-arch.yaml" --packager archlinux --target "$out/stickier-notes-$arch.pkg.tar.zst"
 fi
 
 # Tarball: the ~/.local layout plus install.sh, which copies it there (or to another prefix)
 # and points the menu entry at the program by its full path.
-tardir=sticky-note-linux-$arch
+tardir=stickier-notes-linux-$arch
 "$here/stage.sh" "$bin" "$work/$tardir"
 rm -rf "$work/$tardir/share/licenses"
 install -m755 "$here/install-tarball.sh" "$work/$tardir/install.sh"
 # The files install.sh copies; it never goes by what it finds in its folder.
 (cd "$work/$tardir" && find bin share -type f | LC_ALL=C sort) > "$work/$tardir/files"
-tar -C "$work" --owner=0 --group=0 -czf "$out/sticky-note-linux-$arch.tar.gz" "$tardir"
+tar -C "$work" --owner=0 --group=0 -czf "$out/stickier-notes-linux-$arch.tar.gz" "$tardir"
 
 # AppImage: the program, its desktop entry and icons. The widget needs a real install.
 appdir=$work/AppDir
@@ -105,11 +105,11 @@ rm -rf "$appdir/usr/share/plasma" "$appdir/usr/share/licenses"
 cp "$appdir/usr/share/applications/$id.desktop" "$appdir/"
 cp "$appdir/usr/share/icons/hicolor/256x256/apps/$id.png" "$appdir/$id.png"
 ln -s "$id.png" "$appdir/.DirIcon"
-ln -s usr/bin/sticky-note "$appdir/AppRun"
+ln -s usr/bin/stickier-notes "$appdir/AppRun"
 ARCH=$arch APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL:?set APPIMAGETOOL}" --no-appstream \
-    "$appdir" "$out/sticky-note-$arch.AppImage"
+    "$appdir" "$out/stickier-notes-$arch.AppImage"
 
 if [ "$arch" = x86_64 ]; then
-    (cd "$work/root/usr/share/plasma/plasmoids/$id" && python3 -m zipfile -c "$out/sticky-note-plasma-widget.plasmoid" metadata.json contents)
+    (cd "$work/root/usr/share/plasma/plasmoids/$id" && python3 -m zipfile -c "$out/stickier-notes-plasma-widget.plasmoid" metadata.json contents)
 fi
 ls -l "$out"

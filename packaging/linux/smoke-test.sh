@@ -9,7 +9,7 @@ set -eu
 kind=$1
 file=$(realpath "$2")
 version=$3
-id=io.github.issamarida.stickynote
+id=io.github.issamarida.stickiernotes
 
 say() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -42,24 +42,24 @@ tarball)
     # As the README's line does.
     unpacked=$(mktemp -d)
     tar -xzf "$file" -C "$unpacked"
-    "$unpacked"/sticky-note-linux-*/install.sh
+    "$unpacked"/stickier-notes-linux-*/install.sh
     prefix=$HOME/.local
     export PATH="$prefix/bin:$PATH"
     ;;
 appimage)
     mkdir -p "$HOME/bin"
-    cp "$file" "$HOME/bin/sticky-note"
-    chmod +x "$HOME/bin/sticky-note"
+    cp "$file" "$HOME/bin/stickier-notes"
+    chmod +x "$HOME/bin/stickier-notes"
     # CI machines have no FUSE; the AppImage runs from a temporary copy instead.
     export APPIMAGE_EXTRACT_AND_RUN=1 PATH="$HOME/bin:$PATH"
     ;;
 *) fail "unknown kind $kind" ;;
 esac
 say "version and self-test, before any test tools are installed"
-out=$(sticky-note --version)
+out=$(stickier-notes --version)
 echo "$out"
-[ "$out" = "sticky-note $version" ] || fail "expected sticky-note $version"
-sticky-note --self-test
+[ "$out" = "stickier-notes $version" ] || fail "expected stickier-notes $version"
+stickier-notes --self-test
 
 # The program loads these libraries when it opens a window. The package must have brought
 # them, before Xvfb and Weston (installed next) bring their own.
@@ -102,7 +102,7 @@ if [ -n "$share" ]; then
     if [ "$kind" = tarball ]; then
         # The menu entry must work without ~/.local/bin on the desktop's PATH.
         exec_path=$(sed -n 's/^Exec="\(.*\)"$/\1/p' "$share/applications/$id.desktop")
-        [ "$exec_path" = "$prefix/bin/sticky-note" ] || fail "menu entry runs '$exec_path'"
+        [ "$exec_path" = "$prefix/bin/stickier-notes" ] || fail "menu entry runs '$exec_path'"
         PATH=/usr/bin:/bin "$exec_path" --version
     fi
     appstreamcli validate --no-net "$share/metainfo/$id.metainfo.xml"
@@ -110,19 +110,19 @@ fi
 
 say "autostart"
 export XDG_CONFIG_HOME="$HOME/smoke-config"
-sticky-note autostart on
+stickier-notes autostart on
 desktop-file-validate "$XDG_CONFIG_HOME/autostart/$id.desktop"
-[ "$(sticky-note autostart status)" = on ] || fail "autostart status isn't on"
-sticky-note autostart off
-[ "$(sticky-note autostart status)" = off ] || fail "autostart status isn't off"
+[ "$(stickier-notes autostart status)" = on ] || fail "autostart status isn't on"
+stickier-notes autostart off
+[ "$(stickier-notes autostart status)" = off ] || fail "autostart status isn't off"
 
-export STICKY_NOTE_DATA_DIR="$HOME/smoke-notes"
+export STICKIER_NOTES_DATA_DIR="$HOME/smoke-notes"
 
 say "opens a note window on X11 (Xvfb)"
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
 xvfb=$!
 for _ in $(seq 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
-DISPLAY=:99 WAYLAND_DISPLAY= sticky-note --measure-startup 2>&1 | tee "$HOME/x11.txt"
+DISPLAY=:99 WAYLAND_DISPLAY= stickier-notes --measure-startup 2>&1 | tee "$HOME/x11.txt"
 grep -q "first frame on screen" "$HOME/x11.txt" || fail "no window on X11"
 kill "$xvfb"
 
@@ -142,25 +142,25 @@ for backend in headless headless-backend.so; do
     [ -e "$XDG_RUNTIME_DIR/smoke-wayland" ] && break
 done
 [ -e "$XDG_RUNTIME_DIR/smoke-wayland" ] || { cat "$HOME/weston.log"; fail "weston didn't start"; }
-DISPLAY= WAYLAND_DISPLAY=smoke-wayland sticky-note --measure-startup 2>&1 | tee "$HOME/wayland.txt"
+DISPLAY= WAYLAND_DISPLAY=smoke-wayland stickier-notes --measure-startup 2>&1 | tee "$HOME/wayland.txt"
 grep -q "first frame on screen" "$HOME/wayland.txt" || fail "no window on Wayland"
 kill "$weston"
 
 say "uninstall"
 case $kind in
-deb) $sudo apt-get remove -yq sticky-note >/dev/null ;;
-rpm) $sudo dnf remove -yq sticky-note >/dev/null ;;
-arch) $sudo pacman -R --noconfirm sticky-note >/dev/null ;;
+deb) $sudo apt-get remove -yq stickier-notes >/dev/null ;;
+rpm) $sudo dnf remove -yq stickier-notes >/dev/null ;;
+arch) $sudo pacman -R --noconfirm stickier-notes >/dev/null ;;
 tarball)
-    tardir=$(echo "$unpacked"/sticky-note-linux-*)
+    tardir=$(echo "$unpacked"/stickier-notes-linux-*)
     say "the installer refuses arguments and its own folder as the prefix"
     if "$tardir/install.sh" --uninstall 2>/dev/null; then fail "install.sh took an argument"; fi
     if PREFIX=$tardir "$tardir/install.sh" 2>/dev/null; then fail "installed onto itself"; fi
 
     say "an odd prefix, a file the next version drops, and files that aren't ours"
     odd="$HOME/odd \$x \"q\" 100% \\b"
-    mkdir -p "$odd/share/sticky-note/notes" "$odd/bin"
-    echo keep > "$odd/share/sticky-note/notes/a.md"
+    mkdir -p "$odd/share/stickier-notes/notes" "$odd/bin"
+    echo keep > "$odd/share/stickier-notes/notes/a.md"
     echo keep > "$odd/bin/otherapp"
     # A widget folder linked to a developer's working copy: the link goes, the copy stays.
     mkdir -p "$HOME/widget-src" "$odd/share/plasma/plasmoids"
@@ -170,32 +170,32 @@ tarball)
     [ "$(cat "$HOME/widget-src/metadata.json")" = mine ] || fail "the install wrote through a linked widget folder"
     [ ! -L "$odd/share/plasma/plasmoids/$id" ] || fail "the widget folder is still a link"
     desktop-file-validate "$odd/share/applications/$id.desktop"
-    "$odd/bin/sticky-note" autostart on
+    "$odd/bin/stickier-notes" autostart on
     # The next version stops shipping the 16 px icon.
     old16="share/icons/hicolor/16x16/apps/$id.png"
     grep -vxF "$old16" "$tardir/files" > "$tardir/files.new" && mv "$tardir/files.new" "$tardir/files"
     PREFIX=$odd "$tardir/install.sh" >/dev/null
     [ ! -e "$odd/$old16" ] || fail "the reinstall kept a file the new version dropped"
-    "$odd/lib/sticky-note/uninstall.sh"
+    "$odd/lib/stickier-notes/uninstall.sh"
     [ ! -e "$XDG_CONFIG_HOME/autostart/$id.desktop" ] || fail "the odd prefix's autostart entry is still there"
-    [ ! -e "$odd/bin/sticky-note" ] || fail "the odd prefix's program is still there"
-    [ -f "$odd/share/sticky-note/notes/a.md" ] && [ -f "$odd/bin/otherapp" ] ||
-        fail "the uninstaller removed files that aren't sticky-note's"
+    [ ! -e "$odd/bin/stickier-notes" ] || fail "the odd prefix's program is still there"
+    [ -f "$odd/share/stickier-notes/notes/a.md" ] && [ -f "$odd/bin/otherapp" ] ||
+        fail "the uninstaller removed files that aren't stickier-notes's"
 
     say "the default install's uninstaller"
     # As after a reboot has emptied the unpacked folder, with a stray PREFIX it must ignore.
     rm -rf "$unpacked"
-    sticky-note autostart on
-    PREFIX=/nonexistent "$prefix/lib/sticky-note/uninstall.sh"
+    stickier-notes autostart on
+    PREFIX=/nonexistent "$prefix/lib/stickier-notes/uninstall.sh"
     [ ! -e "$XDG_CONFIG_HOME/autostart/$id.desktop" ] || fail "the autostart entry is still there"
-    [ ! -e "$prefix/lib/sticky-note" ] || fail "the uninstaller is still there"
-    [ ! -e "$prefix/bin/sticky-note" ] || fail "$prefix/bin/sticky-note is still there"
+    [ ! -e "$prefix/lib/stickier-notes" ] || fail "the uninstaller is still there"
+    [ ! -e "$prefix/bin/stickier-notes" ] || fail "$prefix/bin/stickier-notes is still there"
     [ ! -e "$share/applications/$id.desktop" ] || fail "the menu entry is still there"
     echo "all checks passed"
     exit 0
     ;;
 *) exit 0 ;;
 esac
-[ ! -e /usr/bin/sticky-note ] || fail "/usr/bin/sticky-note is still there"
+[ ! -e /usr/bin/stickier-notes ] || fail "/usr/bin/stickier-notes is still there"
 [ ! -e "/usr/share/plasma/plasmoids/$id" ] || fail "the widget is still there"
 echo "all checks passed"

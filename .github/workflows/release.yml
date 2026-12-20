@@ -101,7 +101,7 @@ jobs:
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
           echo "APPIMAGETOOL=$RUNNER_TEMP/tools/appimagetool" >> "$GITHUB_ENV"
       - name: Package
-        run: packaging/linux/package.sh "${{ needs.version.outputs.version }}" ${{ matrix.arch }} target/release/sticky-note dist
+        run: packaging/linux/package.sh "${{ needs.version.outputs.version }}" ${{ matrix.arch }} target/release/stickier-notes dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-${{ matrix.arch }}
@@ -116,13 +116,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, runner: ubuntu-latest, image: 'debian:12', kind: deb, file: sticky-note_amd64.deb }
-          - { arch: x86_64, runner: ubuntu-latest, image: 'ubuntu:22.04', kind: deb, file: sticky-note_amd64.deb }
-          - { arch: x86_64, runner: ubuntu-latest, image: 'ubuntu:24.04', kind: deb, file: sticky-note_amd64.deb }
-          - { arch: x86_64, runner: ubuntu-latest, image: 'fedora:latest', kind: rpm, file: sticky-note.x86_64.rpm }
-          - { arch: x86_64, runner: ubuntu-latest, image: 'archlinux:latest', kind: arch, file: sticky-note-x86_64.pkg.tar.zst }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, image: 'debian:12', kind: deb, file: sticky-note_arm64.deb }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, image: 'fedora:latest', kind: rpm, file: sticky-note.aarch64.rpm }
+          - { arch: x86_64, runner: ubuntu-latest, image: 'debian:12', kind: deb, file: stickier-notes_amd64.deb }
+          - { arch: x86_64, runner: ubuntu-latest, image: 'ubuntu:22.04', kind: deb, file: stickier-notes_amd64.deb }
+          - { arch: x86_64, runner: ubuntu-latest, image: 'ubuntu:24.04', kind: deb, file: stickier-notes_amd64.deb }
+          - { arch: x86_64, runner: ubuntu-latest, image: 'fedora:latest', kind: rpm, file: stickier-notes.x86_64.rpm }
+          - { arch: x86_64, runner: ubuntu-latest, image: 'archlinux:latest', kind: arch, file: stickier-notes-x86_64.pkg.tar.zst }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, image: 'debian:12', kind: deb, file: stickier-notes_arm64.deb }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, image: 'fedora:latest', kind: rpm, file: stickier-notes.aarch64.rpm }
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     steps:
@@ -142,10 +142,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, runner: ubuntu-latest, kind: appimage, file: sticky-note-x86_64.AppImage }
-          - { arch: x86_64, runner: ubuntu-latest, kind: tarball, file: sticky-note-linux-x86_64.tar.gz }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, kind: appimage, file: sticky-note-aarch64.AppImage }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, kind: tarball, file: sticky-note-linux-aarch64.tar.gz }
+          - { arch: x86_64, runner: ubuntu-latest, kind: appimage, file: stickier-notes-x86_64.AppImage }
+          - { arch: x86_64, runner: ubuntu-latest, kind: tarball, file: stickier-notes-linux-x86_64.tar.gz }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, kind: appimage, file: stickier-notes-aarch64.AppImage }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, kind: tarball, file: stickier-notes-linux-aarch64.tar.gz }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -176,14 +176,14 @@ jobs:
           # makepkg refuses to run as root, and the build user can't read the CI workspace,
           # so it builds its own copy of the checkout, the way a user's clone would be.
           useradd -m builder
-          cp -R "$GITHUB_WORKSPACE" /home/builder/sticky-note
-          chown -R builder: /home/builder/sticky-note
-          su builder -c 'cd ~/sticky-note/packaging/arch && CARGO_BUILD_JOBS=4 makepkg --noconfirm'
-          pacman -U --noconfirm /home/builder/sticky-note/packaging/arch/sticky-note-*.pkg.tar.zst
-          test "$(sticky-note --version)" = "sticky-note ${{ needs.version.outputs.version }}"
-          sticky-note --self-test
-          test -f /usr/share/applications/io.github.issamarida.stickynote.desktop
-          test -f /usr/share/plasma/plasmoids/io.github.issamarida.stickynote/metadata.json
+          cp -R "$GITHUB_WORKSPACE" /home/builder/stickier-notes
+          chown -R builder: /home/builder/stickier-notes
+          su builder -c 'cd ~/stickier-notes/packaging/arch && CARGO_BUILD_JOBS=4 makepkg --noconfirm'
+          pacman -U --noconfirm /home/builder/stickier-notes/packaging/arch/stickier-notes-*.pkg.tar.zst
+          test "$(stickier-notes --version)" = "stickier-notes ${{ needs.version.outputs.version }}"
+          stickier-notes --self-test
+          test -f /usr/share/applications/io.github.issamarida.stickiernotes.desktop
+          test -f /usr/share/plasma/plasmoids/io.github.issamarida.stickiernotes/metadata.json
 
   windows:
     name: Build Windows
@@ -204,13 +204,13 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          & $iscc /Qp "/DAppVersion=${{ needs.version.outputs.version }}" packaging\windows\sticky-note.iss
+          & $iscc /Qp "/DAppVersion=${{ needs.version.outputs.version }}" packaging\windows\stickier-notes.iss
           if ($LASTEXITCODE -ne 0) { throw "iscc failed" }
-          $zip = New-Item -ItemType Directory "$env:RUNNER_TEMP\zip\sticky-note"
-          Copy-Item target\release\sticky-note.exe $zip
+          $zip = New-Item -ItemType Directory "$env:RUNNER_TEMP\zip\stickier-notes"
+          Copy-Item target\release\stickier-notes.exe $zip
           Copy-Item LICENSE "$zip\LICENSE.txt"
           Copy-Item assets\fonts\Inter-LICENSE.txt $zip
-          Compress-Archive -Path "$zip\*" -DestinationPath dist\sticky-note-windows-x64.zip
+          Compress-Archive -Path "$zip\*" -DestinationPath dist\stickier-notes-windows-x64.zip
           Get-ChildItem dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -242,28 +242,28 @@ jobs:
           # for it and keep the exit code.
           function Run($exe) { $out = & $exe @args 2>&1 | Out-String; Write-Host $out; if ($LASTEXITCODE -ne 0) { throw "$exe $args exited with $LASTEXITCODE" }; $out.Trim() }
 
-          $p = Start-Process dist\sticky-note-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/TASKS=autostart', '/LOG=install.log' -Wait -PassThru
+          $p = Start-Process dist\stickier-notes-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/TASKS=autostart', '/LOG=install.log' -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content install.log; throw "installer exited with $($p.ExitCode)" }
-          $exe = "$env:LOCALAPPDATA\Programs\Sticky Note\sticky-note.exe"
+          $exe = "$env:LOCALAPPDATA\Programs\Stickier Notes\stickier-notes.exe"
           Check 'installed for the current user without admin' (Test-Path $exe)
-          Check 'Start menu entry' (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Sticky Note.lnk")
-          Check 'uninstall entry' ((Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'Sticky Note') -ne $null)
+          Check 'Start menu entry' (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Stickier Notes.lnk")
+          Check 'uninstall entry' ((Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'Stickier Notes') -ne $null)
 
-          Check "version $version" ((Run $exe --version) -eq "sticky-note $version")
+          Check "version $version" ((Run $exe --version) -eq "stickier-notes $version")
           Run $exe --self-test | Out-Null
           Check 'installer turned on start at login' ((Run $exe autostart status) -eq 'on')
           Run $exe autostart off | Out-Null
           Check 'autostart off' ((Run $exe autostart status) -eq 'off')
           Run $exe autostart on | Out-Null
-          Check 'autostart on' ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').'Sticky Note' -eq "`"$exe`"")
+          Check 'autostart on' ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').'Stickier Notes' -eq "`"$exe`"")
 
           # An upgrade must not turn start at login back on after the user turned it off.
           Run $exe autostart off | Out-Null
-          $p = Start-Process dist\sticky-note-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait -PassThru
+          $p = Start-Process dist\stickier-notes-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait -PassThru
           Check 'upgrade over an existing install' ($p.ExitCode -eq 0)
           Check 'upgrade left start at login off' ((Run $exe autostart status) -eq 'off')
 
-          $env:STICKY_NOTE_DATA_DIR = "$env:RUNNER_TEMP\notes"
+          $env:STICKIER_NOTES_DATA_DIR = "$env:RUNNER_TEMP\notes"
           $startup = Run $exe --measure-startup
           Check 'opens a note window' ($startup -match 'first frame on screen')
           $app = Start-Process $exe -PassThru
@@ -271,16 +271,16 @@ jobs:
           Check 'keeps running after launch' (-not $app.HasExited)
           Stop-Process -Id $app.Id
 
-          $uninstaller = "$env:LOCALAPPDATA\Programs\Sticky Note\unins000.exe"
+          $uninstaller = "$env:LOCALAPPDATA\Programs\Stickier Notes\unins000.exe"
           $p = Start-Process $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
           Check 'uninstaller succeeded' ($p.ExitCode -eq 0)
           # The uninstaller finishes removing itself in the background.
           for ($i = 0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep -Milliseconds 500 }
           Check 'program removed' (-not (Test-Path $exe))
-          Check 'start at login removed' ($null -eq (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').'Sticky Note')
+          Check 'start at login removed' ($null -eq (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').'Stickier Notes')
 
-          Expand-Archive dist\sticky-note-windows-x64.zip "$env:RUNNER_TEMP\portable"
-          Check 'portable zip runs' ((Run "$env:RUNNER_TEMP\portable\sticky-note.exe" --version) -eq "sticky-note $version")
+          Expand-Archive dist\stickier-notes-windows-x64.zip "$env:RUNNER_TEMP\portable"
+          Check 'portable zip runs' ((Run "$env:RUNNER_TEMP\portable\stickier-notes.exe" --version) -eq "stickier-notes $version")
 
   macos:
     name: Build macOS (universal)
@@ -300,7 +300,7 @@ jobs:
           cargo build --release --locked --target x86_64-apple-darwin
           cargo build --release --locked --target aarch64-apple-darwin
       - name: App and disk image
-        run: packaging/macos/package.sh "${{ needs.version.outputs.version }}" target/x86_64-apple-darwin/release/sticky-note target/aarch64-apple-darwin/release/sticky-note dist
+        run: packaging/macos/package.sh "${{ needs.version.outputs.version }}" target/x86_64-apple-darwin/release/stickier-notes target/aarch64-apple-darwin/release/stickier-notes dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos
@@ -327,38 +327,38 @@ jobs:
           set -eu
           version='${{ needs.version.outputs.version }}'
           # As the README's line does it.
-          mount=/tmp/sticky-note-dmg
-          hdiutil attach -nobrowse -quiet -mountpoint "$mount" dist/sticky-note-macos.dmg
+          mount=/tmp/stickier-notes-dmg
+          hdiutil attach -nobrowse -quiet -mountpoint "$mount" dist/stickier-notes-macos.dmg
           test -L "$mount/Applications"
-          cp -R "$mount/Sticky Note.app" /Applications/
+          cp -R "$mount/Stickier Notes.app" /Applications/
           hdiutil detach "$mount"
-          app="/Applications/Sticky Note.app"
-          bin="$app/Contents/MacOS/sticky-note"
+          app="/Applications/Stickier Notes.app"
+          bin="$app/Contents/MacOS/stickier-notes"
           codesign --verify --strict --verbose=2 "$app"
           lipo "$bin" -verify_arch x86_64 arm64
-          test -f "$app/Contents/Resources/sticky-note.icns"
-          test "$("$bin" --version)" = "sticky-note $version"
+          test -f "$app/Contents/Resources/stickier-notes.icns"
+          test "$("$bin" --version)" = "stickier-notes $version"
           "$bin" --self-test
           # The Intel half: natively on the Intel Mac, through Rosetta on Apple silicon.
           if [ "$(uname -m)" = arm64 ] && ! /usr/bin/pgrep -q oahd; then
             softwareupdate --install-rosetta --agree-to-license
           fi
-          test "$(arch -x86_64 "$bin" --version)" = "sticky-note $version"
+          test "$(arch -x86_64 "$bin" --version)" = "stickier-notes $version"
           arch -x86_64 "$bin" --self-test
           echo "ok  Intel build runs"
-          export STICKY_NOTE_DATA_DIR="$RUNNER_TEMP/notes"
+          export STICKIER_NOTES_DATA_DIR="$RUNNER_TEMP/notes"
           "$bin" --measure-startup 2>&1 | tee startup.txt
           grep -q "first frame on screen" startup.txt
           "$bin" autostart on
-          test -f "$HOME/Library/LaunchAgents/io.github.issamarida.stickynote.plist"
-          plutil -lint "$HOME/Library/LaunchAgents/io.github.issamarida.stickynote.plist"
+          test -f "$HOME/Library/LaunchAgents/io.github.issamarida.stickiernotes.plist"
+          plutil -lint "$HOME/Library/LaunchAgents/io.github.issamarida.stickiernotes.plist"
           "$bin" autostart off
           test "$("$bin" autostart status)" = off
           open -a "$app"
           sleep 3
           /usr/bin/pgrep -f "$bin" >/dev/null
           echo "ok  keeps running after launch"
-          /usr/bin/pkill -f "Sticky Note.app/Contents/MacOS/sticky-note"
+          /usr/bin/pkill -f "Stickier Notes.app/Contents/MacOS/stickier-notes"
 
   release:
     name: ${{ startsWith(github.ref, 'refs/tags/') && 'Draft the GitHub Release' || 'Collect the release files (dry run)' }}
@@ -379,11 +379,11 @@ jobs:
           [ -z "$dupes" ] || { echo "::error::two artifacts hold $dupes"; exit 1; }
           find artifacts -type f -exec mv {} release/ \;
           cd release
-          expected="sticky-note_amd64.deb sticky-note.x86_64.rpm sticky-note-x86_64.pkg.tar.zst
-            sticky-note-x86_64.AppImage sticky-note-linux-x86_64.tar.gz
-            sticky-note_arm64.deb sticky-note.aarch64.rpm sticky-note-aarch64.AppImage
-            sticky-note-linux-aarch64.tar.gz sticky-note-plasma-widget.plasmoid
-            sticky-note-setup.exe sticky-note-windows-x64.zip sticky-note-macos.dmg"
+          expected="stickier-notes_amd64.deb stickier-notes.x86_64.rpm stickier-notes-x86_64.pkg.tar.zst
+            stickier-notes-x86_64.AppImage stickier-notes-linux-x86_64.tar.gz
+            stickier-notes_arm64.deb stickier-notes.aarch64.rpm stickier-notes-aarch64.AppImage
+            stickier-notes-linux-aarch64.tar.gz stickier-notes-plasma-widget.plasmoid
+            stickier-notes-setup.exe stickier-notes-windows-x64.zip stickier-notes-macos.dmg"
           for f in $expected; do test -s "$f" || { echo "::error::missing $f"; exit 1; }; done
           test "$(ls | wc -l)" = "$(echo $expected | wc -w)" || { echo "::error::unexpected files: $(ls)"; exit 1; }
           sha256sum * > SHA256SUMS
@@ -404,7 +404,7 @@ jobs:
           prerelease=
           case $TAG in *-*) prerelease=--prerelease ;; esac
           gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --generate-notes --title "Sticky Note ${TAG#v}" $prerelease
+            --generate-notes --title "Stickier Notes ${TAG#v}" $prerelease
           echo "Draft release $TAG created. Publish it on GitHub after checking it." >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the files (dry run)
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}

@@ -4,7 +4,7 @@
       xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
   <kcfgfile name=""/>
   <group name="General">
-    <!-- The note this widget shows, made by `sticky-note widget new` the first time. -->
+    <!-- The note this widget shows, made by `stickier-notes widget new` the first time. -->
     <entry name="notePath" type="String">
       <default></default>
     </entry>

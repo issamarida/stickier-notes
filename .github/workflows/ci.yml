@@ -40,7 +40,7 @@ jobs:
       - name: Binary size
         shell: bash
         run: |
-          f=target/release/sticky-note
+          f=target/release/stickier-notes
           [ -f "$f.exe" ] && f="$f.exe"
           echo "Binary size on ${{ matrix.os }}: $(wc -c < "$f") bytes" >> "$GITHUB_STEP_SUMMARY"
       - name: Startup time (X11 under Xvfb)
@@ -48,9 +48,9 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq xvfb libxkbcommon-x11-0
-          export STICKY_NOTE_DATA_DIR="$RUNNER_TEMP/notes"
+          export STICKIER_NOTES_DATA_DIR="$RUNNER_TEMP/notes"
           for i in 1 2 3 4 5; do
-            xvfb-run -a ./target/release/sticky-note --measure-startup 2>&1
+            xvfb-run -a ./target/release/stickier-notes --measure-startup 2>&1
           done | tee startup.txt
           grep -q "first frame on screen" startup.txt
           {

@@ -14,24 +14,24 @@ use crate::{fonts, format, note};
 /// The id the app is known by to the desktop: its .desktop file, icon, window class,
 /// macOS bundle and KDE widget. Windows has no use for it in code: there the installer sets it.
 #[cfg_attr(windows, allow(dead_code))]
-pub const APP_ID: &str = "io.github.issamarida.stickynote";
+pub const APP_ID: &str = "io.github.issamarida.stickiernotes";
 
 const HELP: &str = "\
-sticky-note: sticky notes that never lose text
+Stickier Notes
 
 Usage:
-  sticky-note                     open the note
-  sticky-note autostart on|off    start (or stop starting) at login
-  sticky-note autostart status    say whether it starts at login
-  sticky-note --self-test         check fonts, saving and formatting without a window
-  sticky-note --version           print the version
-  sticky-note --help              print this help
+  stickier-notes                     open the note
+  stickier-notes autostart on|off    start (or stop starting) at login
+  stickier-notes autostart status    say whether it starts at login
+  stickier-notes --self-test         check fonts, saving and formatting without a window
+  stickier-notes --version           print the version
+  stickier-notes --help              print this help
 
-  --measure-startup               open the note, print the time to the first frame, quit
+  --measure-startup                  open the note, print the time to the first frame, quit
 
 Environment:
-  STICKY_NOTE_DATA_DIR            the folder notes are kept in
-  STICKY_NOTE_TIMING=1            print the time from each key press to the screen
+  STICKIER_NOTES_DATA_DIR            the folder notes are kept in
+  STICKIER_NOTES_TIMING=1            print the time from each key press to the screen
 ";
 
 /// Runs a command that needs no window and returns its exit code, or `None` when the
@@ -41,7 +41,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     let result = match args.as_slice() {
         ["--version" | "-V"] => {
             attach_console();
-            println!("sticky-note {}", env!("CARGO_PKG_VERSION"));
+            println!("stickier-notes {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         ["--help" | "-h"] => {
@@ -57,14 +57,14 @@ pub fn run(args: &[String]) -> Option<i32> {
             attach_console();
             match rest {
                 ["on"] => {
-                    autostart::enable().map(|()| println!("Sticky note now starts at login."))
+                    autostart::enable().map(|()| println!("Stickier Notes now starts at login."))
                 }
                 ["off"] => autostart::disable()
-                    .map(|()| println!("Sticky note no longer starts at login.")),
+                    .map(|()| println!("Stickier Notes no longer starts at login.")),
                 ["status"] => {
                     autostart::enabled().map(|on| println!("{}", if on { "on" } else { "off" }))
                 }
-                _ => Err(invalid("usage: sticky-note autostart on|off|status")),
+                _ => Err(invalid("usage: stickier-notes autostart on|off|status")),
             }
         }
         _ => return None,
@@ -113,11 +113,11 @@ fn attach_console() {}
 /// note crash-safely, keep a note changed elsewhere, and read back its own formatting. It works
 /// in a fresh temporary folder and never touches the real notes.
 fn self_test() -> io::Result<()> {
-    let glyphs = draw_text("Sticky note ✓ Ünïcödé")?;
+    let glyphs = draw_text("Stickier Notes ✓ Ünïcödé")?;
     println!("ok  bundled font draws text ({glyphs} pixels)");
 
     let dir = std::env::temp_dir().join(format!(
-        "sticky-note-self-test-{}-{}",
+        "stickier-notes-self-test-{}-{}",
         std::process::id(),
         storage::new_note_path(Path::new(""))
             .file_stem()
@@ -274,8 +274,8 @@ mod autostart {
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn enable() -> io::Result<()> {
         let text = format!(
-            "[Desktop Entry]\nType=Application\nName=Sticky Note\n\
-             Comment=Sticky notes that never lose text\nExec={}\nIcon={}\nTerminal=false\n\
+            "[Desktop Entry]\nType=Application\nName=Stickier Notes\n\
+             Exec={}\nIcon={}\nTerminal=false\n\
              X-GNOME-Autostart-enabled=true\n",
             desktop_exec(&program()?),
             super::APP_ID
@@ -328,9 +328,9 @@ mod autostart {
 
     #[cfg(windows)]
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    /// Must match the value name in packaging/windows/sticky-note.iss.
+    /// Must match the value name in packaging/windows/stickier-notes.iss.
     #[cfg(windows)]
-    const RUN_VALUE: &str = "Sticky Note";
+    const RUN_VALUE: &str = "Stickier Notes";
 
     #[cfg(windows)]
     fn reg(args: &[&std::ffi::OsStr]) -> io::Result<std::process::Output> {
@@ -406,8 +406,8 @@ mod autostart {
         #[test]
         fn exec_lines_quote_paths() {
             assert_eq!(
-                desktop_exec(Path::new("/usr/bin/sticky-note")),
-                "\"/usr/bin/sticky-note\""
+                desktop_exec(Path::new("/usr/bin/stickier-notes")),
+                "\"/usr/bin/stickier-notes\""
             );
             assert_eq!(
                 desktop_exec(Path::new("/home/a b/$x\\100%.AppImage")),

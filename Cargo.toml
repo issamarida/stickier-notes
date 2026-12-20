@@ -1,10 +1,9 @@
 [package]
-name = "sticky-note"
+name = "stickier-notes"
 version = "0.1.0"
 edition = "2024"
-description = "Fast, safe sticky notes that never lose text"
 license = "MIT"
-repository = "https://github.com/issamarida/sticky-note"
+repository = "https://github.com/issamarida/stickier-notes"
 
 [dependencies]
 arboard = { version = "3", features = ["wayland-data-control"] }
