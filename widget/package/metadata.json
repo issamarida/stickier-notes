@@ -1,6 +1,6 @@
 {
   "KPlugin": {
-    "Id": "io.github.issamarida.stickiernotes",
+    "Id": "io.github.issamarida.stickynote",
     "Name": "Stickier Notes",
     "Description": "A sticky note that saves as you type, survives crashes and keeps its text when the widget is removed.",
     "Icon": "knotes",

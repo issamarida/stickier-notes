@@ -132,7 +132,7 @@ fn self_test() -> io::Result<()> {
     check_formatting()?;
     println!("ok  formatting reads back as written");
 
-    println!("notes folder: {}", storage::notes_dir().display());
+    println!("notes folder: {}", storage::notes_location().display());
     println!("self-test passed");
     Ok(())
 }

@@ -13,6 +13,7 @@ bin=$(realpath "$3")
 out=$(realpath -m "$4")
 here=$(cd "$(dirname "$0")" && pwd)
 id=io.github.issamarida.stickiernotes
+widget_id=io.github.issamarida.stickynote  # see stage.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$out"
@@ -63,7 +64,7 @@ archlinux:
   packager: issamarida <issamarida@users.noreply.github.com>
 contents:
 YAML
-    for dir in share/plasma/plasmoids/$id share/doc/stickier-notes share/licenses/stickier-notes; do
+    for dir in share/plasma/plasmoids/$widget_id share/doc/stickier-notes share/licenses/stickier-notes; do
         find "$work/root/usr/$dir" -type d | sort | while read -r d; do
             printf '  - dst: %s\n    type: dir\n    file_info: {mode: 0755}\n' "${d#"$work/root"}"
         done
@@ -110,6 +111,6 @@ ARCH=$arch APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL:?set APPIMAGETOOL}" --no-a
     "$appdir" "$out/stickier-notes-$arch.AppImage"
 
 if [ "$arch" = x86_64 ]; then
-    (cd "$work/root/usr/share/plasma/plasmoids/$id" && python3 -m zipfile -c "$out/stickier-notes-plasma-widget.plasmoid" metadata.json contents)
+    (cd "$work/root/usr/share/plasma/plasmoids/$widget_id" && python3 -m zipfile -c "$out/stickier-notes-plasma-widget.plasmoid" metadata.json contents)
 fi
 ls -l "$out"

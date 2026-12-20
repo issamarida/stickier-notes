@@ -183,7 +183,7 @@ jobs:
           test "$(stickier-notes --version)" = "stickier-notes ${{ needs.version.outputs.version }}"
           stickier-notes --self-test
           test -f /usr/share/applications/io.github.issamarida.stickiernotes.desktop
-          test -f /usr/share/plasma/plasmoids/io.github.issamarida.stickiernotes/metadata.json
+          test -f /usr/share/plasma/plasmoids/io.github.issamarida.stickynote/metadata.json
 
   windows:
     name: Build Windows

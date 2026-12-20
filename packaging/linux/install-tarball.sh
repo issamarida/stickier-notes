@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs stickier-notes from this folder for the current user, no root needed:
-#   ./install.sh                                   into ~/.local
+#   ./install.sh                                      into ~/.local
 #   ~/.local/lib/stickier-notes/uninstall.sh          removes it again (your notes stay)
 # PREFIX=/some/where ./install.sh installs somewhere else (and uninstalls with
 # /some/where/lib/stickier-notes/uninstall.sh). The menu entry and autostart point at the program
@@ -14,6 +14,7 @@ set -eu
 unset CDPATH
 here=$(cd "$(dirname "$0")" && pwd)
 id=io.github.issamarida.stickiernotes
+widget_id=io.github.issamarida.stickynote  # the widget keeps its first plugin id
 if [ "$(basename "$0")" = uninstall.sh ]; then
     # The uninstaller sits in <prefix>/lib/stickier-notes, so it removes what it was installed
     # with, whatever PREFIX says now.
@@ -41,7 +42,7 @@ ours() {
     case $1 in
     "" | /* | */ | *..* | . | ./* | */. | */./*) return 1 ;;
     bin/stickier-notes | "share/applications/$id.desktop" | "share/metainfo/$id.metainfo.xml") ;;
-    "share/icons/hicolor/"*"/apps/$id."* | "share/plasma/plasmoids/$id/"* | share/doc/stickier-notes/*) ;;
+    "share/icons/hicolor/"*"/apps/$id."* | "share/plasma/plasmoids/$widget_id/"* | share/doc/stickier-notes/*) ;;
     *) return 1 ;;
     esac
 }
@@ -62,7 +63,7 @@ exec_escape() {
 # The widget and docs folders may be links to a working copy (a common way to develop a Plasma
 # widget). Remove such links, never what they point at, so no file is written or deleted there.
 unlink_dirs() {
-    for d in "$prefix/share/plasma/plasmoids/$id" "$prefix/share/doc/stickier-notes"; do
+    for d in "$prefix/share/plasma/plasmoids/$widget_id" "$prefix/share/doc/stickier-notes"; do
         if [ -L "$d" ]; then
             printf 'replacing the link %s (its target is left alone)\n' "$d" >&2
             rm -f "$d"
@@ -93,7 +94,7 @@ uninstall() {
         remove "$f"
     done < "$manifest"
     # Folders only once empty: a widget folder may also hold someone's own files (a clone).
-    find "$prefix/share/plasma/plasmoids/$id" "$prefix/share/doc/stickier-notes" -depth -type d \
+    find "$prefix/share/plasma/plasmoids/$widget_id" "$prefix/share/doc/stickier-notes" -depth -type d \
         -empty -exec rmdir {} \; 2>/dev/null || true
     rm -f "$manifest" "$lib/uninstall.sh"
     rmdir "$lib" 2>/dev/null || true

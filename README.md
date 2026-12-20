@@ -77,9 +77,9 @@ in the download folder (`shasum -a 256 -c` on macOS), or compare with `Get-FileH
 PowerShell.
 
 **Uninstall:** if you turned on start at login, run `stickier-notes autostart off` first, then
-uninstall with your package manager (`sudo apt remove stickier-notes`, `sudo dnf remove
-stickier-notes`, `sudo pacman -R stickier-notes`), **Settings → Apps** on Windows, or by moving the app
-to the Trash on macOS. Your notes stay in the notes folder below.
+uninstall with your package manager (`sudo apt remove stickier-notes`,
+`sudo dnf remove stickier-notes`, `sudo pacman -R stickier-notes`), **Settings → Apps** on
+Windows, or by moving the app to the Trash on macOS. Your notes stay in the notes folder below.
 
 ## Why it's fast
 

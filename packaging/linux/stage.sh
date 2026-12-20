@@ -8,6 +8,9 @@ bin=$1
 prefix=$2
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 id=io.github.issamarida.stickiernotes
+# The widget keeps the plugin id it was first published under, so a widget already on someone's
+# desktop updates in place and keeps its note (Plasma shows the name, never the id).
+widget_id=io.github.issamarida.stickynote
 
 install -Dm755 "$bin" "$prefix/bin/stickier-notes"
 install -Dm644 "$repo/packaging/linux/$id.desktop" "$prefix/share/applications/$id.desktop"
@@ -19,7 +22,7 @@ done
 install -Dm644 "$repo/packaging/icons/stickier-notes.svg" "$prefix/share/icons/hicolor/scalable/apps/$id.svg"
 
 # The KDE Plasma widget, with the fonts it shows notes in (as widget/install.sh does).
-widget="$prefix/share/plasma/plasmoids/$id"
+widget="$prefix/share/plasma/plasmoids/$widget_id"
 mkdir -p "$widget"
 cp -R "$repo/widget/package/." "$widget/"
 install -Dm644 -t "$widget/contents/fonts" \

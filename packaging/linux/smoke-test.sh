@@ -10,6 +10,7 @@ kind=$1
 file=$(realpath "$2")
 version=$3
 id=io.github.issamarida.stickiernotes
+widget_id=io.github.issamarida.stickynote
 
 say() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -94,8 +95,8 @@ if [ -n "$share" ]; then
     say "desktop integration in $share"
     for f in "applications/$id.desktop" "metainfo/$id.metainfo.xml" \
         "icons/hicolor/256x256/apps/$id.png" "icons/hicolor/scalable/apps/$id.svg" \
-        "plasma/plasmoids/$id/metadata.json" "plasma/plasmoids/$id/contents/ui/main.qml" \
-        "plasma/plasmoids/$id/contents/fonts/Inter-Regular.ttf"; do
+        "plasma/plasmoids/$widget_id/metadata.json" "plasma/plasmoids/$widget_id/contents/ui/main.qml" \
+        "plasma/plasmoids/$widget_id/contents/fonts/Inter-Regular.ttf"; do
         [ -f "$share/$f" ] || fail "missing $share/$f"
     done
     desktop-file-validate "$share/applications/$id.desktop"
@@ -165,10 +166,10 @@ tarball)
     # A widget folder linked to a developer's working copy: the link goes, the copy stays.
     mkdir -p "$HOME/widget-src" "$odd/share/plasma/plasmoids"
     echo mine > "$HOME/widget-src/metadata.json"
-    ln -s "$HOME/widget-src" "$odd/share/plasma/plasmoids/$id"
+    ln -s "$HOME/widget-src" "$odd/share/plasma/plasmoids/$widget_id"
     PREFIX=$odd "$tardir/install.sh" >/dev/null
     [ "$(cat "$HOME/widget-src/metadata.json")" = mine ] || fail "the install wrote through a linked widget folder"
-    [ ! -L "$odd/share/plasma/plasmoids/$id" ] || fail "the widget folder is still a link"
+    [ ! -L "$odd/share/plasma/plasmoids/$widget_id" ] || fail "the widget folder is still a link"
     desktop-file-validate "$odd/share/applications/$id.desktop"
     "$odd/bin/stickier-notes" autostart on
     # The next version stops shipping the 16 px icon.
@@ -180,7 +181,7 @@ tarball)
     [ ! -e "$XDG_CONFIG_HOME/autostart/$id.desktop" ] || fail "the odd prefix's autostart entry is still there"
     [ ! -e "$odd/bin/stickier-notes" ] || fail "the odd prefix's program is still there"
     [ -f "$odd/share/stickier-notes/notes/a.md" ] && [ -f "$odd/bin/otherapp" ] ||
-        fail "the uninstaller removed files that aren't stickier-notes's"
+        fail "the uninstaller removed files that aren't from stickier-notes"
 
     say "the default install's uninstaller"
     # As after a reboot has emptied the unpacked folder, with a stray PREFIX it must ignore.
@@ -197,5 +198,5 @@ tarball)
 *) exit 0 ;;
 esac
 [ ! -e /usr/bin/stickier-notes ] || fail "/usr/bin/stickier-notes is still there"
-[ ! -e "/usr/share/plasma/plasmoids/$id" ] || fail "the widget is still there"
+[ ! -e "/usr/share/plasma/plasmoids/$widget_id" ] || fail "the widget is still there"
 echo "all checks passed"
