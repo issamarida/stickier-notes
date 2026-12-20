@@ -9,6 +9,8 @@
 # Only the files named in this folder's `files` list are copied, and only files sticky-note
 # ships are ever removed, whatever else sits in this folder or the prefix.
 set -eu
+# With CDPATH set, `cd` prints the folder it found, which would end up in the paths below.
+unset CDPATH
 here=$(cd "$(dirname "$0")" && pwd)
 id=io.github.issamarida.stickynote
 if [ "$(basename "$0")" = uninstall.sh ]; then
@@ -36,7 +38,7 @@ manifest=$lib/files
 # Whether `f` (relative to the prefix) is a file sticky-note ships. Nothing else is removed.
 ours() {
     case $1 in
-    "" | /* | *..*) return 1 ;;
+    "" | /* | */ | *..*) return 1 ;;
     bin/sticky-note | "share/applications/$id.desktop" | "share/metainfo/$id.metainfo.xml") ;;
     "share/icons/hicolor/"*"/apps/$id."* | "share/plasma/plasmoids/$id/"* | share/doc/sticky-note/*) ;;
     *) return 1 ;;
@@ -49,19 +51,31 @@ exec_escape() {
     printf '%s' "$1" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g; s/%/%%/g'
 }
 
+# The widget and docs folders may be links to a working copy (a common way to develop a Plasma
+# widget). Remove such links, never what they point at, so no file is written or deleted there.
+unlink_dirs() {
+    for d in "$prefix/share/plasma/plasmoids/$id" "$prefix/share/doc/sticky-note"; do
+        if [ -L "$d" ]; then
+            printf 'replacing the link %s (its target is left alone)\n' "$d" >&2
+            rm -f "$d"
+        fi
+    done
+}
+
 uninstall() {
     [ -f "$manifest" ] || { printf 'no sticky-note install found in %s\n' "$prefix" >&2; exit 1; }
-    # Start at login, if it was turned on for this copy (`autostart on` writes the program's
-    # resolved path, escaped as above).
+    # Start at login, if it was turned on for this copy. `autostart on` writes the program's
+    # resolved path, escaped as above, and either the prefix or its bin folder may be a link.
     autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$id.desktop"
     if [ -f "$autostart" ]; then
-        for p in "$prefix" "$(cd -P "$prefix" && pwd)"; do
-            if grep -qF "$(exec_escape "$p/bin/sticky-note")" "$autostart"; then
+        for p in "$prefix/bin" "$(cd -P "$prefix" && pwd)/bin" "$(cd -P "$prefix/bin" 2>/dev/null && pwd)"; do
+            if grep -qxF "Exec=\"$(exec_escape "$p/sticky-note")\"" "$autostart"; then
                 rm -f "$autostart"
                 break
             fi
         done
     fi
+    unlink_dirs
     while IFS= read -r f; do
         if ours "$f"; then rm -f "$prefix/$f"; fi
     done < "$manifest"
@@ -78,7 +92,9 @@ fi
 [ -f "$here/files" ] || { printf '%s/files is missing: download the release again\n' "$here" >&2; exit 1; }
 while IFS= read -r f; do
     ours "$f" || { printf 'unexpected file in the list: %s\n' "$f" >&2; exit 1; }
+    [ -f "$here/$f" ] || { printf '%s is missing: download the release again\n' "$here/$f" >&2; exit 1; }
 done < "$here/files"
+unlink_dirs
 while IFS= read -r f; do
     mkdir -p "$prefix/$(dirname "$f")"
     # A new file, then a rename, so a running copy keeps working until it exits.

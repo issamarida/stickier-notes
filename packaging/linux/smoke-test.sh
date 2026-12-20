@@ -162,7 +162,13 @@ tarball)
     mkdir -p "$odd/share/sticky-note/notes" "$odd/bin"
     echo keep > "$odd/share/sticky-note/notes/a.md"
     echo keep > "$odd/bin/otherapp"
+    # A widget folder linked to a developer's working copy: the link goes, the copy stays.
+    mkdir -p "$HOME/widget-src" "$odd/share/plasma/plasmoids"
+    echo mine > "$HOME/widget-src/metadata.json"
+    ln -s "$HOME/widget-src" "$odd/share/plasma/plasmoids/$id"
     PREFIX=$odd "$tardir/install.sh" >/dev/null
+    [ "$(cat "$HOME/widget-src/metadata.json")" = mine ] || fail "the install wrote through a linked widget folder"
+    [ ! -L "$odd/share/plasma/plasmoids/$id" ] || fail "the widget folder is still a link"
     desktop-file-validate "$odd/share/applications/$id.desktop"
     "$odd/bin/sticky-note" autostart on
     # The next version stops shipping the 16 px icon.
