@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.issamarida.stickiernotes</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Stickier Notes</name>
+  <summary>Sticky notes</summary>
+  <description>
+    <p>
+      Sticky notes in a small native program. A note is on screen in a few dozen milliseconds,
+      uses about 11 MB of memory and no processor time while you aren't typing.
+    </p>
+    <p>
+      Notes are plain Markdown files, saved as you type. Each save replaces the file in one step,
+      so a crash or power cut never leaves a half-written note, and a note changed in another
+      program is never overwritten. Text can be bold, italic, coloured and highlighted.
+    </p>
+    <p>On KDE Plasma the note also comes as a desktop widget.</p>
+  </description>
+  <launchable type="desktop-id">io.github.issamarida.stickiernotes.desktop</launchable>
+  <provides>
+    <binary>stickier-notes</binary>
+  </provides>
+  <url type="homepage">https://github.com/issamarida/stickier-notes</url>
+  <url type="bugtracker">https://github.com/issamarida/stickier-notes/issues</url>
+  <developer id="io.github.issamarida">
+    <name>issamarida</name>
+  </developer>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/issamarida/stickier-notes/main/docs/screenshot.png</image>
+      <caption>A sticky note</caption>
+    </screenshot>
+  </screenshots>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>

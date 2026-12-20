@@ -1,4 +1,4 @@
-//! `sticky-note widget …`: the storage side of the KDE Plasma widget.
+//! `stickier-notes widget …`: the storage side of the KDE Plasma widget.
 //!
 //! A Plasma widget written in QML can't write files itself, so it runs this program for every
 //! read and save. That keeps one crash-safe save path (`storage::write_checked`) for the app and
@@ -67,7 +67,7 @@ pub fn run(args: &[String]) -> i32 {
             _ => Err(invalid("bad fingerprint or part numbers")),
         },
         _ => Err(invalid(
-            "usage: sticky-note widget new | read[-styled] <path> | \
+            "usage: stickier-notes widget new | read[-styled] <path> | \
              write[-styled] <path> <fingerprint|any> <save-id> <part> <parts> <text>",
         )),
     };

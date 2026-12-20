@@ -1,0 +1,415 @@
+# Builds every download, installs each one on clean systems to check it works, and on a version
+# tag puts them in a draft GitHub Release with
+# SHA256SUMS. The tag must be the version in Cargo.toml: v1.2.3, or v1.2.3-rc.1 for a
+# pre-release (set version = "1.2.3-rc.1" first). Pull requests that change the program or its
+# packaging, and a manual run, do everything except the
+# release: the files are kept as a "release-dry-run" artifact of the run.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - docs/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  NFPM_VERSION: 2.49.2
+  APPIMAGETOOL_VERSION: 1.9.1
+
+jobs:
+  version:
+    name: Version
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Read the version and check every file agrees
+        id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          widget=$(python3 -c 'import json; print(json.load(open("widget/package/metadata.json"))["KPlugin"]["Version"])')
+          pkgbuild=$(sed -n 's/^pkgver=\([^ ]*\).*/\1/p' packaging/arch/PKGBUILD)
+          echo "Cargo.toml $version, widget $widget, PKGBUILD $pkgbuild"
+          [ "$widget" = "$version" ] || { echo "::error::widget/package/metadata.json says $widget, Cargo.toml says $version"; exit 1; }
+          # pacman versions can't hold "-", and sort 1.2.3rc1 before 1.2.3 (as package.sh writes it).
+          case $version in
+          *-*) arch_version="${version%%-*}$(printf '%s' "${version#*-}" | tr -d '.-')" ;;
+          *) arch_version=$version ;;
+          esac
+          [ "$pkgbuild" = "$arch_version" ] || { echo "::error::packaging/arch/PKGBUILD says $pkgbuild, Cargo.toml says $version"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            # The packages and --version carry exactly this version (1.2.3-rc.1 becomes
+            # 1.2.3~rc.1 in deb and rpm, so 1.2.3 upgrades over it).
+            [ "${GITHUB_REF#refs/tags/v}" = "$version" ] || { echo "::error::tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Build Linux ${{ matrix.arch }}
+    timeout-minutes: 30
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported runner, so the program needs no newer glibc than 2.35
+          # (Ubuntu 22.04, Debian 12, Fedora 36 and later all have it).
+          - arch: x86_64
+            runner: ubuntu-22.04
+            nfpm: x86_64
+            nfpm_sha256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+            appimagetool_sha256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            nfpm: arm64
+            nfpm_sha256: c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde
+            appimagetool_sha256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Install nfpm and appimagetool (pinned, checksums verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          curl -fsSLo nfpm.tar.gz "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${{ matrix.nfpm }}.tar.gz"
+          echo "${{ matrix.nfpm_sha256 }}  nfpm.tar.gz" | sha256sum -c
+          tar -xzf nfpm.tar.gz nfpm
+          curl -fsSLo appimagetool "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${{ matrix.arch }}.AppImage"
+          echo "${{ matrix.appimagetool_sha256 }}  appimagetool" | sha256sum -c
+          chmod +x appimagetool
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          echo "APPIMAGETOOL=$RUNNER_TEMP/tools/appimagetool" >> "$GITHUB_ENV"
+      - name: Package
+        run: packaging/linux/package.sh "${{ needs.version.outputs.version }}" ${{ matrix.arch }} target/release/stickier-notes dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  linux-install:
+    name: Install ${{ matrix.kind }} on ${{ matrix.image }} ${{ matrix.arch }}
+    timeout-minutes: 20
+    needs: [version, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest, image: 'debian:12', kind: deb, file: stickier-notes_amd64.deb }
+          - { arch: x86_64, runner: ubuntu-latest, image: 'ubuntu:22.04', kind: deb, file: stickier-notes_amd64.deb }
+          - { arch: x86_64, runner: ubuntu-latest, image: 'ubuntu:24.04', kind: deb, file: stickier-notes_amd64.deb }
+          - { arch: x86_64, runner: ubuntu-latest, image: 'fedora:latest', kind: rpm, file: stickier-notes.x86_64.rpm }
+          - { arch: x86_64, runner: ubuntu-latest, image: 'archlinux:latest', kind: arch, file: stickier-notes-x86_64.pkg.tar.zst }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, image: 'debian:12', kind: deb, file: stickier-notes_arm64.deb }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, image: 'fedora:latest', kind: rpm, file: stickier-notes.aarch64.rpm }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist
+      - name: Install, run, open a window, uninstall
+        run: sh packaging/linux/smoke-test.sh ${{ matrix.kind }} "dist/${{ matrix.file }}" "${{ needs.version.outputs.version }}"
+
+  linux-portable:
+    name: Run the ${{ matrix.kind }} on ${{ matrix.runner }}
+    timeout-minutes: 15
+    needs: [version, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest, kind: appimage, file: stickier-notes-x86_64.AppImage }
+          - { arch: x86_64, runner: ubuntu-latest, kind: tarball, file: stickier-notes-linux-x86_64.tar.gz }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, kind: appimage, file: stickier-notes-aarch64.AppImage }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, kind: tarball, file: stickier-notes-linux-aarch64.tar.gz }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist
+      - name: Unpack, run, open a window
+        run: sh packaging/linux/smoke-test.sh ${{ matrix.kind }} "dist/${{ matrix.file }}" "${{ needs.version.outputs.version }}"
+
+  pkgbuild:
+    name: Build the PKGBUILD on Arch Linux
+    timeout-minutes: 40
+    needs: version
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed base-devel git rust
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: makepkg, install, run
+        shell: bash
+        run: |
+          set -euo pipefail
+          # makepkg runs as a normal user, so it can't install the dependencies itself.
+          # shellcheck disable=SC2046
+          pacman -S --noconfirm --needed $(source packaging/arch/PKGBUILD && echo "${depends[@]}")
+          # makepkg refuses to run as root, and the build user can't read the CI workspace,
+          # so it builds its own copy of the checkout, the way a user's clone would be.
+          useradd -m builder
+          cp -R "$GITHUB_WORKSPACE" /home/builder/stickier-notes
+          chown -R builder: /home/builder/stickier-notes
+          su builder -c 'cd ~/stickier-notes/packaging/arch && CARGO_BUILD_JOBS=4 makepkg --noconfirm'
+          pacman -U --noconfirm /home/builder/stickier-notes/packaging/arch/stickier-notes-*.pkg.tar.zst
+          test "$(stickier-notes --version)" = "stickier-notes ${{ needs.version.outputs.version }}"
+          stickier-notes --self-test
+          test -f /usr/share/applications/io.github.issamarida.stickiernotes.desktop
+          test -f /usr/share/plasma/plasmoids/io.github.issamarida.stickynote/metadata.json
+
+  windows:
+    name: Build Windows
+    timeout-minutes: 30
+    needs: version
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Installer and portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc /Qp "/DAppVersion=${{ needs.version.outputs.version }}" packaging\windows\stickier-notes.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed" }
+          $zip = New-Item -ItemType Directory "$env:RUNNER_TEMP\zip\stickier-notes"
+          Copy-Item target\release\stickier-notes.exe $zip
+          Copy-Item LICENSE "$zip\LICENSE.txt"
+          Copy-Item assets\fonts\Inter-LICENSE.txt $zip
+          Compress-Archive -Path "$zip\*" -DestinationPath dist\stickier-notes-windows-x64.zip
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  windows-install:
+    name: Install on ${{ matrix.runner }}
+    timeout-minutes: 15
+    needs: [version, windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows
+          path: dist
+      - name: Install, run, open a window, uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ needs.version.outputs.version }}'
+          function Check($what, $ok) { if (-not $ok) { throw "FAIL: $what" } ; Write-Host "ok  $what" }
+          # The program has no console of its own; piping its output makes PowerShell wait
+          # for it and keep the exit code.
+          function Run($exe) { $out = & $exe @args 2>&1 | Out-String; Write-Host $out; if ($LASTEXITCODE -ne 0) { throw "$exe $args exited with $LASTEXITCODE" }; $out.Trim() }
+
+          $p = Start-Process dist\stickier-notes-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/TASKS=autostart', '/LOG=install.log' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content install.log; throw "installer exited with $($p.ExitCode)" }
+          $exe = "$env:LOCALAPPDATA\Programs\Stickier Notes\stickier-notes.exe"
+          Check 'installed for the current user without admin' (Test-Path $exe)
+          Check 'Start menu entry' (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Stickier Notes.lnk")
+          Check 'uninstall entry' ((Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'Stickier Notes') -ne $null)
+
+          Check "version $version" ((Run $exe --version) -eq "stickier-notes $version")
+          Run $exe --self-test | Out-Null
+          Check 'installer turned on start at login' ((Run $exe autostart status) -eq 'on')
+          Run $exe autostart off | Out-Null
+          Check 'autostart off' ((Run $exe autostart status) -eq 'off')
+          Run $exe autostart on | Out-Null
+          Check 'autostart on' ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').'Stickier Notes' -eq "`"$exe`"")
+
+          # An upgrade must not turn start at login back on after the user turned it off.
+          Run $exe autostart off | Out-Null
+          $p = Start-Process dist\stickier-notes-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait -PassThru
+          Check 'upgrade over an existing install' ($p.ExitCode -eq 0)
+          Check 'upgrade left start at login off' ((Run $exe autostart status) -eq 'off')
+
+          $env:STICKIER_NOTES_DATA_DIR = "$env:RUNNER_TEMP\notes"
+          $startup = Run $exe --measure-startup
+          Check 'opens a note window' ($startup -match 'first frame on screen')
+          $app = Start-Process $exe -PassThru
+          Start-Sleep -Seconds 3
+          Check 'keeps running after launch' (-not $app.HasExited)
+          Stop-Process -Id $app.Id
+
+          $uninstaller = "$env:LOCALAPPDATA\Programs\Stickier Notes\unins000.exe"
+          $p = Start-Process $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          Check 'uninstaller succeeded' ($p.ExitCode -eq 0)
+          # The uninstaller finishes removing itself in the background.
+          for ($i = 0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep -Milliseconds 500 }
+          Check 'program removed' (-not (Test-Path $exe))
+          Check 'start at login removed' ($null -eq (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').'Stickier Notes')
+
+          Expand-Archive dist\stickier-notes-windows-x64.zip "$env:RUNNER_TEMP\portable"
+          Check 'portable zip runs' ((Run "$env:RUNNER_TEMP\portable\stickier-notes.exe" --version) -eq "stickier-notes $version")
+
+  macos:
+    name: Build macOS (universal)
+    timeout-minutes: 40
+    needs: version
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '10.13'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-apple-darwin, aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build both
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+      - name: App and disk image
+        run: packaging/macos/package.sh "${{ needs.version.outputs.version }}" target/x86_64-apple-darwin/release/stickier-notes target/aarch64-apple-darwin/release/stickier-notes dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+
+  macos-install:
+    name: Install on ${{ matrix.runner }}
+    timeout-minutes: 15
+    needs: [version, macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        # Apple silicon, and an Intel Mac to run the Intel half natively.
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos
+          path: dist
+      - name: Install, run, open a window
+        run: |
+          set -eu
+          version='${{ needs.version.outputs.version }}'
+          # As the README's line does it.
+          mount=/tmp/stickier-notes-dmg
+          hdiutil attach -nobrowse -quiet -mountpoint "$mount" dist/stickier-notes-macos.dmg
+          test -L "$mount/Applications"
+          cp -R "$mount/Stickier Notes.app" /Applications/
+          hdiutil detach "$mount"
+          app="/Applications/Stickier Notes.app"
+          bin="$app/Contents/MacOS/stickier-notes"
+          codesign --verify --strict --verbose=2 "$app"
+          lipo "$bin" -verify_arch x86_64 arm64
+          test -f "$app/Contents/Resources/stickier-notes.icns"
+          test "$("$bin" --version)" = "stickier-notes $version"
+          "$bin" --self-test
+          # The Intel half: natively on the Intel Mac, through Rosetta on Apple silicon.
+          if [ "$(uname -m)" = arm64 ] && ! /usr/bin/pgrep -q oahd; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
+          test "$(arch -x86_64 "$bin" --version)" = "stickier-notes $version"
+          arch -x86_64 "$bin" --self-test
+          echo "ok  Intel build runs"
+          export STICKIER_NOTES_DATA_DIR="$RUNNER_TEMP/notes"
+          "$bin" --measure-startup 2>&1 | tee startup.txt
+          grep -q "first frame on screen" startup.txt
+          "$bin" autostart on
+          test -f "$HOME/Library/LaunchAgents/io.github.issamarida.stickiernotes.plist"
+          plutil -lint "$HOME/Library/LaunchAgents/io.github.issamarida.stickiernotes.plist"
+          "$bin" autostart off
+          test "$("$bin" autostart status)" = off
+          open -a "$app"
+          sleep 3
+          /usr/bin/pgrep -f "$bin" >/dev/null
+          echo "ok  keeps running after launch"
+          /usr/bin/pkill -f "Stickier Notes.app/Contents/MacOS/stickier-notes"
+
+  release:
+    name: ${{ startsWith(github.ref, 'refs/tags/') && 'Draft the GitHub Release' || 'Collect the release files (dry run)' }}
+    timeout-minutes: 10
+    needs: [version, linux-install, linux-portable, pkgbuild, windows-install, macos-install]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+      - name: Gather the files and SHA256SUMS
+        run: |
+          set -eu
+          mkdir release
+          dupes=$(find artifacts -type f -printf '%f\n' | sort | uniq -d)
+          [ -z "$dupes" ] || { echo "::error::two artifacts hold $dupes"; exit 1; }
+          find artifacts -type f -exec mv {} release/ \;
+          cd release
+          expected="stickier-notes_amd64.deb stickier-notes.x86_64.rpm stickier-notes-x86_64.pkg.tar.zst
+            stickier-notes-x86_64.AppImage stickier-notes-linux-x86_64.tar.gz
+            stickier-notes_arm64.deb stickier-notes.aarch64.rpm stickier-notes-aarch64.AppImage
+            stickier-notes-linux-aarch64.tar.gz stickier-notes-plasma-widget.plasmoid
+            stickier-notes-setup.exe stickier-notes-windows-x64.zip stickier-notes-macos.dmg"
+          for f in $expected; do test -s "$f" || { echo "::error::missing $f"; exit 1; }; done
+          test "$(ls | wc -l)" = "$(echo $expected | wc -w)" || { echo "::error::unexpected files: $(ls)"; exit 1; }
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          {
+            echo '### Release files'
+            echo '| File | Size |'
+            echo '|---|---|'
+            for f in *; do echo "| $f | $(numfmt --to=iec --suffix=B "$(stat -c %s "$f")") |"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Draft the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          prerelease=
+          case $TAG in *-*) prerelease=--prerelease ;; esac
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --generate-notes --title "Stickier Notes ${TAG#v}" $prerelease
+          echo "Draft release $TAG created. Publish it on GitHub after checking it." >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the files (dry run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-dry-run
+          path: release/*
+          if-no-files-found: error
