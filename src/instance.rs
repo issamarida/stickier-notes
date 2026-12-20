@@ -10,10 +10,11 @@
 //! ends, even after a crash. The running copy listens on a loopback port and writes the port, a
 //! random token and its process id to a second file (Windows won't let another process read a
 //! locked one). A later launch sends `show <token>`; the running copy's window answers `ok`
-//! once it has come forward, or `busy` when it can't (it is quitting). Both files live in a
-//! folder of this machine named after the notes folder (the per-login runtime folder on Linux,
-//! the local app data folder elsewhere), so a notes folder that a sync tool shares between
-//! machines never carries them, and cache cleaners leave them alone.
+//! when it agrees to come forward (it moves right after), or `busy` when it can't (it is
+//! quitting). Both files live in a folder of this machine named after the notes folder (the
+//! per-login runtime folder on Linux, the local app data folder elsewhere), so a notes folder
+//! that a sync tool shares between machines never carries them, and cache cleaners leave them
+//! alone (on Linux their sticky bit asks the system to keep them, as the XDG spec allows).
 //!
 //! A copy that got no answer opens a new note and waits for the lock, so it becomes the running
 //! copy as soon as the silent one quits, and the launch after that finds it.
@@ -66,6 +67,8 @@ pub fn state_dir(notes: &Path) -> PathBuf {
         .or_else(|_| std::path::absolute(notes))
         .unwrap_or_else(|_| notes.to_path_buf());
     let id = crate::storage::Fingerprint::of(notes.to_string_lossy().as_bytes()).hash;
+    // A launch without XDG_RUNTIME_DIR (cron, a system service) falls back to the data folder
+    // and so doesn't see a copy started from the desktop; neither shows a window there anyway.
     dirs::runtime_dir()
         .or_else(dirs::data_local_dir)
         .unwrap_or_else(std::env::temp_dir)
@@ -101,11 +104,13 @@ pub fn claim(dir: &Path) -> io::Result<Instance> {
 }
 
 fn open_lock(dir: &Path) -> io::Result<File> {
-    fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("lock"))
+        .open(dir.join("lock"))?;
+    keep(&dir.join("lock"));
+    Ok(file)
 }
 
 /// Holds on to the lock even if later launches can't be told where to find us: then they
@@ -121,6 +126,7 @@ fn become_first(dir: &Path, file: File) -> Lock {
         // later launch never reads half of it.
         let tmp = dir.join("port.tmp");
         private_file(&tmp, &format!("{port} {token} {}\n", std::process::id()))?;
+        keep(&tmp);
         fs::rename(&tmp, dir.join("port"))?;
         io::Result::Ok((listener, token))
     })();
@@ -141,8 +147,9 @@ fn become_first(dir: &Path, file: File) -> Lock {
 
 impl Lock {
     /// Answers later launches on a background thread. `deliver` hands a request to the window
-    /// and returns whether it could; the window then answers on the sender whether its note
-    /// came forward. No answer within a second counts as no (the window is busy quitting).
+    /// and returns whether it could; the window then answers on the sender whether it will
+    /// bring its note forward. No answer within a second counts as no (the window is busy
+    /// quitting), and the window then sees its answer fail and stays where it is.
     pub fn listen(
         &self,
         deliver: impl Fn(Sender<bool>) -> bool + Send + 'static,
@@ -170,7 +177,8 @@ impl Waiting {
         thread::Builder::new()
             .name("instance".into())
             .spawn(move || {
-                if self.file.lock().is_err() {
+                if let Err(err) = self.file.lock() {
+                    eprintln!("won't take over from the copy that didn't answer: {err}");
                     return;
                 }
                 let lock = become_first(&self.dir, self.file);
@@ -210,6 +218,8 @@ fn answer(
     }
     let (tx, rx) = mpsc::channel();
     let shown = deliver(tx) && rx.recv_timeout(SHOW_TIMEOUT).unwrap_or(false);
+    // From here a late answer fails, so the window never moves after we said busy.
+    drop(rx);
     let reply: &[u8] = if shown { b"ok\n" } else { b"busy\n" };
     (&stream).write_all(reply)
 }
@@ -269,6 +279,18 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)
 }
+
+/// Files in the XDG runtime folder that go unused for 6 hours may be deleted, unless their
+/// sticky bit is set; a deleted lock file would let a second copy start. (Elsewhere the bit
+/// means nothing, and macOS refuses it on files.)
+#[cfg(target_os = "linux")]
+fn keep(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o1600));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn keep(_path: &Path) {}
 
 fn private_file(path: &Path, text: &str) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
@@ -333,6 +355,12 @@ mod tests {
         .unwrap();
         assert!(matches!(claim(&dir).unwrap(), Instance::Shown));
         assert_eq!(shown.load(Ordering::SeqCst), 1);
+        #[cfg(target_os = "linux")]
+        for name in ["lock", "port"] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o1600, "{name}");
+        }
         drop(lock);
         assert!(matches!(claim(&dir).unwrap(), Instance::First(_)));
         let _ = fs::remove_dir_all(&dir);
@@ -382,7 +410,13 @@ mod tests {
                 answer.send(true).is_ok()
             })
             .unwrap();
-        // The silent copy quits; the next launch finds the one that opened a new note.
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !dir.join("port").exists(),
+            "took over while the lock was held"
+        );
+        // The silent copy quits; the next launch finds the one that opened a new note. (The
+        // waiting copy's thread then holds the lock until the test run ends.)
         drop(silent);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !dir.join("port").exists() {
@@ -394,6 +428,32 @@ mod tests {
         }
         assert!(matches!(claim(&dir).unwrap(), Instance::Shown));
         assert!(shown.load(Ordering::SeqCst));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_late_answer_fails() {
+        let dir = temp_dir("late");
+        let lock = first(&dir);
+        let late = Arc::new(std::sync::Mutex::new(None));
+        let result = late.clone();
+        lock.listen(move |answer| {
+            let result = result.clone();
+            thread::spawn(move || {
+                thread::sleep(SHOW_TIMEOUT + Duration::from_millis(200));
+                *result.lock().unwrap() = Some(answer.send(true).is_ok());
+            });
+            true
+        })
+        .unwrap();
+        assert!(ask_to_show(&dir).is_err(), "no answer in time means busy");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            *late.lock().unwrap(),
+            Some(false),
+            "the window must see it was too late"
+        );
+        drop(lock);
         let _ = fs::remove_dir_all(&dir);
     }
 
