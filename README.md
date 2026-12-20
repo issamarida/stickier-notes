@@ -41,6 +41,8 @@ Measured on a KDE Plasma (Wayland) laptop with a 2048×1280 screen:
 - Closing the app saves first. If that save fails, the note stays open and says why; closing
   again quits without saving.
 - Cut only removes text once it is on the clipboard.
+- One copy runs at a time. Opening the app again (from the menu, or after it started at login)
+  brings the open note forward instead of opening the same file twice.
 
 ## Formatting
 

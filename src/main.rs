@@ -4,6 +4,7 @@
 
 mod fonts;
 mod format;
+mod instance;
 mod note;
 mod render;
 mod storage;
@@ -51,6 +52,8 @@ const SELECTION: Color = Color::rgba(0x3d, 0x7e, 0xe0, 0x55);
 enum UserEvent {
     SystemFonts(Box<FontSystem>),
     Saved(SaveResult),
+    /// Another launch asked for the note.
+    Show,
 }
 
 struct NoteWindow {
@@ -867,6 +870,26 @@ impl ApplicationHandler<UserEvent> for App {
                     eprintln!("system fonts ready: {:?}", self.started.elapsed());
                 }
             }
+            UserEvent::Show => {
+                let Some(nw) = self.note.as_ref() else { return };
+                nw.window.set_minimized(false);
+                nw.window.focus_window();
+                // Wayland lets no program take the focus by itself; this asks the desktop to
+                // bring the note forward or mark it in the taskbar.
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                {
+                    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    let wayland = nw
+                        .window
+                        .window_handle()
+                        .is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
+                    if wayland {
+                        nw.window.request_user_attention(Some(
+                            winit::window::UserAttentionType::Informational,
+                        ));
+                    }
+                }
+            }
             UserEvent::Saved(result) => {
                 let Some(nw) = self.note.as_mut() else { return };
                 if result.path != nw.path {
@@ -957,6 +980,21 @@ fn main() {
     if args.first().is_some_and(|a| a == "widget") {
         std::process::exit(widget::run(&args[1..]));
     }
+    // One running copy per notes folder; a later launch shows that copy's note and quits.
+    // `--measure-startup` opens a window every time, to be measured.
+    let instance = if args.iter().any(|a| a == "--measure-startup") {
+        None
+    } else {
+        match instance::claim(&instance::state_dir(&storage::notes_dir())) {
+            Ok(instance::Instance::Shown) => return,
+            Ok(instance::Instance::First(lock)) => Some(lock),
+            // Never keep someone from their note over this.
+            Err(err) => {
+                eprintln!("could not check for a running copy: {err}");
+                None
+            }
+        }
+    };
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(err) => {
@@ -964,6 +1002,14 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(lock) = &instance {
+        let proxy = event_loop.create_proxy();
+        if let Err(err) = lock.listen(move || {
+            let _ = proxy.send_event(UserEvent::Show);
+        }) {
+            eprintln!("could not listen for later launches: {err}");
+        }
+    }
     let mut app = App::new(event_loop.create_proxy(), started);
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("stopped with an error: {err}");
