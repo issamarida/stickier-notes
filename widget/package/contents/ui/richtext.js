@@ -2,7 +2,7 @@
 //
 // Qt's text box holds the note as rich text and reports it as HTML. This file turns that HTML
 // into pieces of text with one style each, applies the toolbar's changes to them, and turns
-// pieces back into HTML for the box. `sticky-note widget read|write` exchanges notes with the
+// pieces back into HTML for the box. `stickier-notes widget read|write` exchanges notes with the
 // widget in the same pieces (the "wire" format, see src/format.rs) and keeps the file as
 // Markdown, so the HTML never reaches the disk.
 //

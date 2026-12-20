@@ -802,7 +802,7 @@ fn safe_line(pieces: &[(Style, &str)], out: &mut String) {
 // ---------------------------------------------------------------------------------------------
 // The widget's wire format
 //
-// The KDE widget edits rich text in Qt and sends the note to `sticky-note widget write` as
+// The KDE widget edits rich text in Qt and sends the note to `stickier-notes widget write` as
 // pieces: the note colour, then for each piece U+001E, its style, U+001F and its text. A style
 // is a comma-separated list of `b`, `i`, `s<px>`, `c#rrggbb` and `h#rrggbb`. Those two control
 // characters, and the others in `never_sent`, are dropped from note text.
