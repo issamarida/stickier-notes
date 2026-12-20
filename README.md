@@ -3,10 +3,33 @@
 Fast, safe sticky notes for macOS, Windows and Linux, written in Rust. Your notes are plain
 Markdown files, saved as you type and never overwritten by accident.
 
-![A sticky note](docs/screenshot.png)
+![Typing a shopping list into a note, making words bold, italic, highlighted, red and large, then turning the note pink](docs/demo.gif)
+
+**On screen 8–16 ms after launch · 13 MB of memory · no CPU at all while idle · 1.7–3.5 MB
+download · no account · no browser engine.** [Measured](#speed), with a script you can run.
+
+[Install](#install) on Linux (with a KDE Plasma widget), Windows or macOS. Free and open source
+(MIT).
 
 Status: early. One note window for now. The plan is in the
 [issues](https://github.com/issamarida/stickier-notes/issues).
+
+## How it compares
+
+| | Stickier Notes | Microsoft Sticky Notes | macOS Stickies | KDE Notes widget | xpad |
+|---|---|---|---|---|---|
+| Runs on | Linux, Windows, macOS | Windows; phones through OneNote | macOS | KDE Plasma | Linux |
+| Account | None | None on one PC; a Microsoft account to sync[^ms] | None | None | None |
+| Your notes are | Markdown files you can open in any editor | Kept by the app, and in Microsoft's cloud when you sign in | RTF files in the app's private folder[^stickies] | Files in `~/.local/share/plasma_notes` | Files in `~/.config/xpad` |
+| Formatting | Bold, italic, 4 sizes, 6 text colours, 5 highlights, 8 note colours | Bold, italic, underline, strikethrough, lists | Fonts, sizes, colours | Bold, italic, underline; no font choice | One font and colour per note |
+| Wayland | Yes, and X11 | — | — | Yes | Partly: note positions aren't kept[^xpad] |
+| Window shown after launch, memory[^cmp] | 10 ms, 12 MB | Not measured (no Linux build) | Not measured (no Linux build) | Part of the Plasma desktop | 73 ms, 43 MB |
+| Open source | Yes (MIT) | No | No | Yes (GPL) | Yes (GPL) |
+
+[^ms]: Microsoft: [Get started with Sticky Notes](https://support.microsoft.com/windows/apps/stickynotes/get-started-with-sticky-notes) and [Where did my Sticky Notes go?](https://support.microsoft.com/windows/apps/stickynotes/where-did-my-sticky-notes-go)
+[^stickies]: One RTFD package per note under `~/Library/Containers/com.apple.stickies/` since macOS 10.15 ([Apple Community](https://discussions.apple.com/thread/255445855)).
+[^xpad]: [xpad bug 1932020](https://bugs.launchpad.net/xpad/+bug/1932020): notes don't keep their places on Wayland.
+[^cmp]: Both measured the same way by `scripts/compare-xpad.sh`: in one Arch Linux container on a virtual X11 screen, the median of 10 launches from start until the window is shown, and memory 3 s later. xpad 6.0.0.
 
 ## Install
 
@@ -81,22 +104,38 @@ uninstall with your package manager (`sudo apt remove stickier-notes`,
 `sudo dnf remove stickier-notes`, `sudo pacman -R stickier-notes`), **Settings → Apps** on
 Windows, or by moving the app to the Trash on macOS. Your notes stay in the notes folder below.
 
-## Why it's fast
+## Speed
 
 - **Native code.** No browser engine inside, unlike Electron or Tauri apps.
 - **Opens with a bundled font.** Loading every system font can take half a second; that runs in
   the background after the note is already on screen.
-- **Sleeps when idle.** Nothing runs until you type, click or a save is due, so it uses 0% CPU.
+- **Sleeps when idle.** Nothing runs until you type, click or a save is due: no timers, no
+  polling.
 - **Draws on the processor.** A note is small, so a full repaint takes well under a millisecond.
 
-Measured on a KDE Plasma (Wayland) laptop with a 2048×1280 screen:
+Measured with `scripts/benchmark.sh` on a laptop with an AMD Ryzen 9 7945HX, Arch-based Linux
+and KDE Plasma 6.8 (in a nested KWin session), release build:
 
-| | |
-|---|---|
-| Note on screen after launch | 22–46 ms |
-| Handling a key press and drawing the new frame | 0.07–0.43 ms |
-| Memory | about 11 MB |
-| CPU while idle | 0 |
+| | Wayland | X11 |
+|---|---|---|
+| Note on screen after launch (median of 10) | 16 ms | 8 ms |
+| Launch, draw the note and quit again (median of 10) | 19 ms | 12 ms |
+| Memory with the note on screen | 11.5 MB | 12.8 MB |
+| Memory once the system fonts have loaded | 13.0 MB | 13.3 MB |
+| CPU time used in 10 s of idle | 0 ms | 0 ms |
+| Thread wakeups in 10 s of idle | 0 | 0 |
+| Program size | 6.1 MB | 6.1 MB |
+
+The first launch in a freshly started session took 220–250 ms; the medians above are the
+launches after it. Downloads are 1.7 MB (Windows zip) to 3.5 MB (AppImage).
+
+Run the same measurements on your machine, from a clone:
+
+```sh
+cargo build --release
+scripts/benchmark.sh        # in your desktop session; flashes a note open 10 times
+scripts/compare-xpad.sh     # Stickier Notes and xpad side by side, in Docker
+```
 
 ## Why it's safe
 
@@ -152,7 +191,9 @@ folder to the new name and leaves a link behind (on Linux and macOS), so nothing
 
 On KDE Plasma the note also comes as a real desktop widget, like the built-in Sticky Note, for the desktop or a panel.
 
-![The Stickier Notes widget](docs/widget.png)
+![The Stickier Notes widget on a KDE Plasma desktop, next to the app's own note window](docs/plasma-desktop.png)
+
+The widget (left) and the app (right) on the same desktop.
 
 The Linux packages and the `~/.local` tarball above include it. Right-click the desktop, choose
 **Add Widgets** and search for "Stickier Notes".
