@@ -39,8 +39,8 @@ Anyway**; on older versions, right-click the app and choose **Open**. Or run
 
 ## KDE Plasma widget
 
-The Debian, Fedora and Arch packages and the `~/.local` install include the widget. Right-click
-the desktop, choose **Add Widgets** and search for "Stickier Notes".
+The widget needs KDE Plasma 6. The Debian, Fedora and Arch packages and the `~/.local` install
+include it. Right-click the desktop, choose **Add Widgets** and search for "Stickier Notes".
 
 The widget is also on each release page as `stickier-notes-plasma-widget.plasmoid`, for **Add
 Widgets → Get New → Install Widget From Local File**. It needs the program from a Linux package

@@ -33,4 +33,7 @@ find "$widget" -type f -exec chmod 644 {} +
 
 install -Dm644 -t "$prefix/share/doc/stickier-notes" "$repo/README.md" "$repo/LICENSE" \
     "$repo/assets/fonts/Inter-LICENSE.txt"
+# The README links to these.
+install -Dm644 -t "$prefix/share/doc/stickier-notes/docs" \
+    "$repo/docs/install.md" "$repo/docs/guide.md" "$repo/docs/speed.md"
 install -Dm644 "$repo/LICENSE" "$prefix/share/licenses/stickier-notes/LICENSE"

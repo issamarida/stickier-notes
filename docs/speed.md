@@ -7,8 +7,8 @@
 | Runs on | Linux, Windows, macOS | Windows; the web and phones when signed in[^ms] | macOS | KDE Plasma | Linux |
 | Account | None | None on one PC; a Microsoft account to sync[^ms] | None | None | None |
 | Works offline | Yes | Yes; syncing needs the internet | Yes | Yes | Yes |
-| Your notes are | Markdown files you can open in any editor | Kept by the app, and in Microsoft's cloud when you sign in | RTFD files in the app's private folder[^stickies] | Rich-text (HTML) files in `~/.local/share/plasma_notes` | Files in `~/.config/xpad` |
-| Formatting | Bold, italic, 4 text sizes, 7 text colours, 5 highlights, 8 note colours | Bold, italic, underline, strikethrough, bullets, pictures, note colours; no font or size choice[^ms] | Fonts, sizes, colours | Bold, italic, underline, strikethrough; note and text colour, one text size per note | One font and colour per note |
+| Your notes are | Markdown files you can open in any editor | Kept by the app, and in Microsoft's cloud when you sign in | RTFD files in the app's private folder[^stickies] | Rich-text (HTML) files in `~/.local/share/plasma_notes`[^kde] | Plain-text files in `~/.config/xpad`[^xpadfaq] |
+| Formatting | Bold, italic, 4 text sizes, 7 text colours, 5 highlights, 8 note colours | Bold, italic, underline, strikethrough, bullets, pictures, note colours; no font or size choice[^ms] | Fonts, sizes, colours | Bold, italic, underline, strikethrough; note colour; one text colour and one text size per note[^kde] | One font and colour per note |
 | Wayland | Yes, and X11 | — | — | Yes | Partly: notes can't be resized or moved by their title bar[^xpad] |
 | Window shown after launch, memory[^cmp] | 10–12 ms, 12 MB | Not measured (no Linux version) | Not measured (no Linux version) | Part of the Plasma desktop | 73–91 ms, 43 MB |
 | Open source | Yes (MIT) | No | No | Yes (GPL) | Yes (GPL) |
@@ -16,6 +16,8 @@
 [^ms]: Microsoft: [Create a sticky note](https://support.microsoft.com/windows/apps/stickynotes/create-a-sticky-note), [Get started with Sticky Notes](https://support.microsoft.com/windows/apps/stickynotes/get-started-with-sticky-notes) and [Where did my Sticky Notes go?](https://support.microsoft.com/windows/apps/stickynotes/where-did-my-sticky-notes-go)
 [^stickies]: One RTFD package per note under `~/Library/Containers/com.apple.Stickies/` ([Apple Community](https://discussions.apple.com/thread/255445855)).
 [^xpad]: [xpad bug 1932020](https://bugs.launchpad.net/xpad/+bug/1932020).
+[^xpadfaq]: [xpad FAQ](https://wiki.gnome.org/Apps/Xpad/FAQ) on the GNOME wiki.
+[^kde]: The widget's source in KDE's `kdeplasma-addons`: [filesystemnoteloader.cpp](https://invent.kde.org/plasma/kdeplasma-addons/-/blob/master/applets/notes/filesystemnoteloader.cpp) and [main.qml](https://invent.kde.org/plasma/kdeplasma-addons/-/blob/master/applets/notes/qml/main.qml).
 [^cmp]: Both measured the same way by `scripts/compare-xpad.sh`: in one Arch Linux container on a bare virtual X11 screen, the median of 10 launches from start until the window is shown, and memory 3 s later. xpad 6.0.0. On a real desktop both take longer.
 
 ## Why it's fast
@@ -48,7 +50,7 @@ The clock starts when the program starts running and stops when the first frame 
 compositor. An earlier run gave medians of 21 ms (Wayland) and 11 ms (XWayland). The very first
 launch in a freshly started session took up to 250 ms.
 
-While typing the text in the README's GIF (92 key presses and clicks, on XWayland), each new frame
+While typing the text in [the README's GIF](../README.md) (92 key presses and clicks, on XWayland), each new frame
 was drawn 0.27 ms after the input in the median case and within 0.8 ms for 95% of them; the
 slowest took 7.9 ms. Run the app with `STICKIER_NOTES_TIMING=1` and it prints an
 `input to screen:` line for each one. `--measure-startup` opens the note, prints the time to the
