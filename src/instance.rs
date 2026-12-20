@@ -3,95 +3,140 @@
 //! Each launch opens the most recently changed note, so a second copy (started from the menu
 //! while the first runs, or at login and again by hand) would open the same file. No text
 //! would be lost, since saves never replace a version written elsewhere, but the note would
-//! split into a conflict copy. So the first copy holds a lock in the notes folder, and a later
-//! launch asks it to bring its window to the front, then quits.
+//! split into a conflict copy. So the first copy holds a lock for its notes folder, and a later
+//! launch asks it to bring its note forward, then quits.
 //!
 //! The lock is a file held for as long as the copy runs; the system drops it when the process
-//! ends, even after a crash. The running copy listens on a loopback port and writes the port and
-//! a random token to a second file (Windows won't let another process read a locked one). A
-//! later launch sends `show <token>` and waits for `ok`. Both files live in this machine's own
-//! cache folder, named after the notes folder, so a notes folder that a sync tool shares between
-//! machines never carries them.
+//! ends, even after a crash. The running copy listens on a loopback port and writes the port, a
+//! random token and its process id to a second file (Windows won't let another process read a
+//! locked one). A later launch sends `show <token>`; the running copy's window answers `ok`
+//! once it has come forward, or `busy` when it can't (it is quitting). Both files live in this
+//! machine's cache folder, named after the notes folder, so a notes folder that a sync tool
+//! shares between machines never carries them.
 
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long a later launch keeps trying to reach the running copy, which may have taken the
-/// lock a moment ago and not yet written its port.
+/// How long a later launch keeps trying: the running copy may have taken the lock a moment ago
+/// and not yet written its port, or be finishing its last save before it quits.
 const REACH_FOR: Duration = Duration::from_secs(3);
+/// How long the running copy's window has to answer a `show`.
+const SHOW_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Whether this launch is the one that shows the note.
+/// What this launch should do.
 pub enum Instance {
-    /// No other copy runs. Keep this for as long as the app runs.
+    /// No other copy runs: open the note. Keep the lock for as long as the app runs.
     First(Lock),
-    /// Another copy runs and was asked to show its note.
+    /// The running copy brought its note forward: quit.
     Shown,
+    /// Another copy holds the lock but didn't answer. Opening the newest note would put two
+    /// copies on one file, so open a new, empty note instead.
+    Unreachable(io::Error),
 }
 
 /// The held lock. Dropping it lets another copy start.
 pub struct Lock {
     _file: File,
-    listener: TcpListener,
-    token: String,
+    listener: Option<(TcpListener, String)>,
 }
 
-/// Where the lock and port files for the notes folder `notes` live.
+/// The folder for the lock and port files of the notes folder `notes`. The same notes folder
+/// gives the same answer whether or not it exists yet, and through any symlink to it.
 pub fn state_dir(notes: &Path) -> PathBuf {
-    let base = dirs::runtime_dir()
-        .or_else(dirs::cache_dir)
-        .unwrap_or_else(std::env::temp_dir);
-    let notes = fs::canonicalize(notes).unwrap_or_else(|_| notes.to_path_buf());
+    let _ = fs::create_dir_all(notes);
+    let notes = fs::canonicalize(notes)
+        .or_else(|_| std::path::absolute(notes))
+        .unwrap_or_else(|_| notes.to_path_buf());
     let id = crate::storage::Fingerprint::of(notes.to_string_lossy().as_bytes()).hash;
-    base.join("sticky-note").join(format!("instance-{id:08x}"))
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("sticky-note")
+        .join(format!("instance-{id:08x}"))
 }
 
-/// Becomes the running copy, or asks the running one to show itself. `dir` comes from
+/// Becomes the running copy, or asks the running one to show its note. `dir` comes from
 /// `state_dir`.
 pub fn claim(dir: &Path) -> io::Result<Instance> {
-    fs::create_dir_all(dir)?;
+    private_dir(dir)?;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("lock"))?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => {
-            ask_to_show(dir)?;
-            return Ok(Instance::Shown);
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Instance::First(become_first(dir, file))),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(err)) => return Err(err),
         }
-        Err(fs::TryLockError::Error(err)) => return Err(err),
+        match ask_to_show(dir) {
+            Ok(()) => return Ok(Instance::Shown),
+            Err(err) if started.elapsed() >= REACH_FOR => return Ok(Instance::Unreachable(err)),
+            Err(_) => {}
+        }
+        thread::sleep(Duration::from_millis(50));
     }
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let token = format!("{:016x}", random());
-    let port = listener.local_addr()?.port();
-    // A new file, then a rename, so a later launch never reads half of it.
-    let tmp = dir.join(format!("port.{}.tmp", std::process::id()));
-    fs::write(&tmp, format!("{port} {token}\n"))?;
-    fs::rename(&tmp, dir.join("port"))?;
-    Ok(Instance::First(Lock {
-        _file: file,
-        listener,
-        token,
-    }))
+}
+
+/// Holds on to the lock even if later launches can't be told where to find us: then they
+/// open a new note, which is still better than two copies of this one.
+fn become_first(dir: &Path, file: File) -> Lock {
+    let listener = (|| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let token = format!("{:016x}", random());
+        let port = listener.local_addr()?.port();
+        // Only the lock holder writes here, so one temporary name is enough; the rename means a
+        // later launch never reads half of it.
+        let tmp = dir.join("port.tmp");
+        private_file(&tmp, &format!("{port} {token} {}\n", std::process::id()))?;
+        fs::rename(&tmp, dir.join("port"))?;
+        io::Result::Ok((listener, token))
+    })();
+    match listener {
+        Ok(listener) => Lock {
+            _file: file,
+            listener: Some(listener),
+        },
+        Err(err) => {
+            eprintln!("later launches won't find this one: {err}");
+            Lock {
+                _file: file,
+                listener: None,
+            }
+        }
+    }
 }
 
 impl Lock {
-    /// Calls `show` on a background thread each time a later launch asks for the note.
-    pub fn listen(&self, show: impl Fn() + Send + 'static) -> io::Result<()> {
-        let listener = self.listener.try_clone()?;
-        let token = self.token.clone();
+    /// Answers later launches on a background thread. `deliver` hands a request to the window
+    /// and returns whether it could; the window then answers on the sender whether its note
+    /// came forward. No answer within a second counts as no (the window is busy quitting).
+    pub fn listen(
+        &self,
+        deliver: impl Fn(Sender<bool>) -> bool + Send + 'static,
+    ) -> io::Result<()> {
+        let Some((listener, token)) = &self.listener else {
+            return Ok(());
+        };
+        let listener = listener.try_clone()?;
+        let token = token.clone();
         thread::Builder::new()
             .name("instance".into())
             .spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    if answer(stream, &token).unwrap_or(false) {
-                        show();
+                for stream in listener.incoming() {
+                    match stream {
+                        Ok(stream) => {
+                            let _ = answer(stream, &token, &deliver);
+                        }
+                        // Out of file handles or similar: don't spin.
+                        Err(_) => thread::sleep(Duration::from_millis(100)),
                     }
                 }
             })?;
@@ -99,65 +144,54 @@ impl Lock {
     }
 }
 
-/// Reads one request; true when it was a valid `show`.
-fn answer(stream: TcpStream, token: &str) -> io::Result<bool> {
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    let mut line = String::new();
-    BufReader::new(&stream).take_line(&mut line)?;
-    if line.trim_end() != format!("show {token}") {
-        return Ok(false);
+fn answer(
+    stream: TcpStream,
+    token: &str,
+    deliver: &impl Fn(Sender<bool>) -> bool,
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let line = read_line(&stream)?;
+    if line != format!("show {token}") {
+        return Ok(());
     }
-    (&stream).write_all(b"ok\n")?;
-    Ok(true)
+    let (tx, rx) = mpsc::channel();
+    let shown = deliver(tx) && rx.recv_timeout(SHOW_TIMEOUT).unwrap_or(false);
+    let reply: &[u8] = if shown { b"ok\n" } else { b"busy\n" };
+    (&stream).write_all(reply)
 }
 
 fn ask_to_show(dir: &Path) -> io::Result<()> {
-    allow_focus_to_running_copy();
-    let started = Instant::now();
-    let mut last_err = io::Error::other("the running copy didn't answer");
-    while started.elapsed() < REACH_FOR {
-        match read_port(&dir.join("port")).and_then(|(port, token)| send_show(port, &token)) {
-            Ok(()) => return Ok(()),
-            Err(err) => last_err = err,
-        }
-        thread::sleep(Duration::from_millis(50));
+    let (port, token, pid) = read_port(&dir.join("port"))?;
+    allow_focus(pid);
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300))?;
+    stream.set_read_timeout(Some(SHOW_TIMEOUT + Duration::from_millis(500)))?;
+    (&stream).write_all(format!("show {token}\n").as_bytes())?;
+    match read_line(&stream)?.as_str() {
+        "ok" => Ok(()),
+        "busy" => Err(io::Error::other("the running copy is quitting")),
+        _ => Err(io::Error::other("something else answered on the port")),
     }
-    Err(last_err)
 }
 
-fn read_port(path: &PathBuf) -> io::Result<(u16, String)> {
+fn read_port(path: &Path) -> io::Result<(u16, String, u32)> {
     let text = fs::read_to_string(path)?;
     let mut parts = text.split_whitespace();
-    match (parts.next().and_then(|p| p.parse().ok()), parts.next()) {
-        (Some(port), Some(token)) => Ok((port, token.to_string())),
+    match (
+        parts.next().and_then(|p| p.parse().ok()),
+        parts.next(),
+        parts.next().and_then(|p| p.parse().ok()),
+    ) {
+        (Some(port), Some(token), Some(pid)) => Ok((port, token.to_string(), pid)),
         _ => Err(io::Error::other("unreadable port file")),
     }
 }
 
-fn send_show(port: u16, token: &str) -> io::Result<()> {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    (&stream).write_all(format!("show {token}\n").as_bytes())?;
-    let mut reply = String::new();
-    BufReader::new(&stream).take_line(&mut reply)?;
-    if reply.trim_end() == "ok" {
-        Ok(())
-    } else {
-        Err(io::Error::other("something else answered on the port"))
-    }
-}
-
-trait TakeLine {
-    fn take_line(&mut self, line: &mut String) -> io::Result<()>;
-}
-
-impl<R: BufRead> TakeLine for R {
-    /// Reads one line of at most 256 bytes.
-    fn take_line(&mut self, line: &mut String) -> io::Result<()> {
-        use std::io::Read;
-        self.take(256).read_line(line).map(|_| ())
-    }
+/// Reads one line of at most 256 bytes, without its line ending.
+fn read_line(stream: &TcpStream) -> io::Result<String> {
+    let mut line = String::new();
+    BufReader::new(stream.take(256)).read_line(&mut line)?;
+    Ok(line.trim_end().to_string())
 }
 
 /// A random number from the standard library's per-process hash keys.
@@ -173,28 +207,45 @@ fn random() -> u64 {
     hasher.finish()
 }
 
+/// Only this user may read the token (other users could otherwise bring the window forward).
+fn private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+fn private_file(path: &Path, text: &str) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
+}
+
 /// Windows only lets the program the user just started take the foreground. This launch is
 /// that program, so it passes the right on to the running copy before asking it to show.
 #[cfg(windows)]
-fn allow_focus_to_running_copy() {
+fn allow_focus(pid: u32) {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn AllowSetForegroundWindow(process_id: u32) -> i32;
     }
-    const ASFW_ANY: u32 = u32::MAX;
     // SAFETY: takes a plain integer and only changes foreground rights.
     unsafe {
-        AllowSetForegroundWindow(ASFW_ANY);
+        AllowSetForegroundWindow(pid);
     }
 }
 
 #[cfg(not(windows))]
-fn allow_focus_to_running_copy() {}
+fn allow_focus(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -205,34 +256,99 @@ mod tests {
         dir
     }
 
+    fn first(dir: &Path) -> Lock {
+        match claim(dir).unwrap() {
+            Instance::First(lock) => lock,
+            _ => panic!("the first launch must run"),
+        }
+    }
+
+    // Locks are per open file, so a second claim in the same process behaves like a second
+    // process.
+
     #[test]
     fn a_second_launch_shows_the_first() {
         let dir = temp_dir("second");
-        let Instance::First(lock) = claim(&dir).unwrap() else {
-            panic!("the first launch must run");
-        };
-        let (tx, rx) = mpsc::channel();
-        lock.listen(move || tx.send(()).unwrap()).unwrap();
-        // Locks are per open file, so a second claim in the same process behaves like a
-        // second process.
+        let lock = first(&dir);
+        let shown = Arc::new(AtomicUsize::new(0));
+        let count = shown.clone();
+        lock.listen(move |answer| {
+            count.fetch_add(1, Ordering::SeqCst);
+            answer.send(true).is_ok()
+        })
+        .unwrap();
         assert!(matches!(claim(&dir).unwrap(), Instance::Shown));
-        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(shown.load(Ordering::SeqCst), 1);
         drop(lock);
         assert!(matches!(claim(&dir).unwrap(), Instance::First(_)));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
+    fn a_quitting_copy_hands_over_the_lock() {
+        let dir = temp_dir("quitting");
+        let lock = first(&dir);
+        lock.listen(|_| false).unwrap();
+        // The copy is quitting: it answers busy, then lets go of the lock a moment later.
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            drop(lock);
+        });
+        assert!(matches!(claim(&dir).unwrap(), Instance::First(_)));
+        releaser.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_silent_copy_means_a_new_note() {
+        let dir = temp_dir("silent");
+        let lock = first(&dir);
+        // The port file points nowhere useful, as if a cleaner deleted it.
+        fs::remove_file(dir.join("port")).unwrap();
+        let started = Instant::now();
+        assert!(matches!(claim(&dir).unwrap(), Instance::Unreachable(_)));
+        assert!(started.elapsed() >= REACH_FOR);
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_wrong_token_is_ignored() {
         let dir = temp_dir("token");
-        let Instance::First(lock) = claim(&dir).unwrap() else {
-            panic!("the first launch must run");
-        };
-        let (tx, rx) = mpsc::channel();
-        lock.listen(move || tx.send(()).unwrap()).unwrap();
-        let (port, _) = read_port(&dir.join("port")).unwrap();
-        assert!(send_show(port, "0000").is_err());
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let lock = first(&dir);
+        let shown = Arc::new(AtomicBool::new(false));
+        let flag = shown.clone();
+        lock.listen(move |answer| {
+            flag.store(true, Ordering::SeqCst);
+            answer.send(true).is_ok()
+        })
+        .unwrap();
+        let (port, token, pid) = read_port(&dir.join("port")).unwrap();
+        fs::write(dir.join("port"), format!("{port} 0000 {pid}\n")).unwrap();
+        assert!(ask_to_show(&dir).is_err());
+        assert!(!shown.load(Ordering::SeqCst));
+        // The listener is still there for the right token.
+        fs::write(dir.join("port"), format!("{port} {token} {pid}\n")).unwrap();
+        ask_to_show(&dir).unwrap();
+        assert!(shown.load(Ordering::SeqCst));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_state_folder_doesnt_change_when_the_notes_folder_appears() {
+        let notes = temp_dir("notes-appear").join("notes");
+        let parent = notes.parent().unwrap().to_path_buf();
+        let _ = fs::remove_dir_all(&parent);
+        fs::create_dir_all(&parent).unwrap();
+        let before = state_dir(&notes);
+        assert!(notes.exists(), "state_dir creates the notes folder");
+        assert_eq!(state_dir(&notes), before);
+        #[cfg(unix)]
+        {
+            let link = parent.join("link");
+            std::os::unix::fs::symlink(&notes, &link).unwrap();
+            assert_eq!(state_dir(&link), before, "a symlink to the same folder");
+        }
+        let _ = fs::remove_dir_all(&parent);
     }
 }

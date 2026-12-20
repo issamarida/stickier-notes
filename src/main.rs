@@ -52,8 +52,8 @@ const SELECTION: Color = Color::rgba(0x3d, 0x7e, 0xe0, 0x55);
 enum UserEvent {
     SystemFonts(Box<FontSystem>),
     Saved(SaveResult),
-    /// Another launch asked for the note.
-    Show,
+    /// Another launch asked for the note; answer whether it came forward.
+    Show(std::sync::mpsc::Sender<bool>),
 }
 
 struct NoteWindow {
@@ -83,6 +83,8 @@ struct NoteWindow {
     selecting: bool,
     last_click: Option<(Instant, PhysicalPosition<f64>, u8)>,
     composing: bool,
+    /// Bring the window forward once it has come back from being minimized.
+    refocus: bool,
     /// When the input being drawn arrived, to measure input-to-screen time.
     input_at: Option<Instant>,
 }
@@ -98,6 +100,8 @@ struct App {
     measure_startup: bool,
     timing: bool,
     first_frame_done: bool,
+    /// Open a new, empty note instead of the newest one: another copy holds the newest.
+    new_note: bool,
 }
 
 fn metrics(scale: f64) -> Metrics {
@@ -225,6 +229,7 @@ impl App {
             measure_startup: args.iter().any(|a| a == "--measure-startup"),
             timing: std::env::var_os("STICKY_NOTE_TIMING").is_some(),
             first_frame_done: false,
+            new_note: false,
         }
     }
 
@@ -237,7 +242,11 @@ impl App {
 
     fn open_note(&mut self, event_loop: &ActiveEventLoop) {
         let dir = storage::notes_dir();
-        let path = storage::pick_note(&dir);
+        let path = if self.new_note {
+            storage::new_note_path(&dir)
+        } else {
+            storage::pick_note(&dir)
+        };
         let (text, expect, load_error) = match storage::load(&path) {
             Ok((text, expect)) => (text, expect, None),
             // Never open a note we couldn't read as empty: the next save would erase it.
@@ -310,6 +319,7 @@ impl App {
             selecting: false,
             last_click: None,
             composing: false,
+            refocus: false,
             input_at: None,
         };
         note_window.resize_text_area();
@@ -799,6 +809,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(nw) = self.note.as_mut() {
                     nw.resize_text_area();
                     nw.window.request_redraw();
+                    if std::mem::take(&mut nw.refocus) {
+                        nw.window.focus_window();
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -870,10 +883,18 @@ impl ApplicationHandler<UserEvent> for App {
                     eprintln!("system fonts ready: {:?}", self.started.elapsed());
                 }
             }
-            UserEvent::Show => {
-                let Some(nw) = self.note.as_ref() else { return };
-                nw.window.set_minimized(false);
+            UserEvent::Show(answer) => {
+                let Some(nw) = self.note.as_mut() else {
+                    let _ = answer.send(false);
+                    return;
+                };
+                if nw.window.is_minimized() == Some(true) {
+                    // macOS only raises a window that is no longer minimized.
+                    nw.window.set_minimized(false);
+                    nw.refocus = true;
+                }
                 nw.window.focus_window();
+                let _ = answer.send(true);
                 // Wayland lets no program take the focus by itself; this asks the desktop to
                 // bring the note forward or mark it in the taskbar.
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -982,12 +1003,18 @@ fn main() {
     }
     // One running copy per notes folder; a later launch shows that copy's note and quits.
     // `--measure-startup` opens a window every time, to be measured.
+    let mut new_note = false;
     let instance = if args.iter().any(|a| a == "--measure-startup") {
         None
     } else {
         match instance::claim(&instance::state_dir(&storage::notes_dir())) {
             Ok(instance::Instance::Shown) => return,
             Ok(instance::Instance::First(lock)) => Some(lock),
+            Ok(instance::Instance::Unreachable(err)) => {
+                eprintln!("another copy is running but didn't answer ({err}); opening a new note");
+                new_note = true;
+                None
+            }
             // Never keep someone from their note over this.
             Err(err) => {
                 eprintln!("could not check for a running copy: {err}");
@@ -1004,13 +1031,14 @@ fn main() {
     };
     if let Some(lock) = &instance {
         let proxy = event_loop.create_proxy();
-        if let Err(err) = lock.listen(move || {
-            let _ = proxy.send_event(UserEvent::Show);
-        }) {
+        if let Err(err) =
+            lock.listen(move |answer| proxy.send_event(UserEvent::Show(answer)).is_ok())
+        {
             eprintln!("could not listen for later launches: {err}");
         }
     }
     let mut app = App::new(event_loop.create_proxy(), started);
+    app.new_note = new_note;
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("stopped with an error: {err}");
     }
