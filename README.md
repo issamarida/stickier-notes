@@ -2,12 +2,12 @@
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/stickier-still.webp">
-  <img src="docs/stickier.webp" width="960" alt="A ten-second comic. The old sticky note, a villain with a top hat and a curly moustache, hangs on a classroom chalkboard and laughs: I'll lose all your notes! His glue starts to peel. Uh-oh. He falls, screaming, head first into the bin. Clang! A pink hero note splats onto the board in his place and stays there. A far too realistic close-up of his handsome, sticky face: he does not peel. BOOM! Sticky notes just got stickier!!">
+  <img src="docs/stickier.webp" width="960" alt="A ten-second black-and-white manga. Monday: a professor, his head out of the picture, sticks a tired old sticky note on the blackboard and says: stay up there! I'll try, says the note. It peels off and flops onto the floor. The next day the professor smacks a note with a mask and a cape onto the same spot. Stay up there! Always, says Stickier. One panel shows him drawn far too well, all jawline and dripping glue. BOOM! Sticky notes just got stickier!!">
 </picture>
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/features-still.webp">
-  <img src="docs/features.webp" width="960" alt="Real recordings of the app, with the hero cheering it on: crossing a line out, making text big, red and highlighted, undo going back to the change in place of the bottom of the note, and the widget on a desktop.">
+  <img src="docs/features.webp" width="960" alt="Real recordings of the app in black and white, with Stickier acting them out as a manga: cross things out, make it loud, undo that goes back to the change, and the widget on a desktop.">
 </picture>
 
 Fast, safe sticky notes for **Windows, macOS and Linux**. They save as you type, open in a blink,
