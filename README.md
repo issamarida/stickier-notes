@@ -17,16 +17,12 @@ and never fall off.
 
 - **Built not to lose your text.** There is no save button: every change is saved 0.3 seconds
   after you stop typing. If the power goes out in the middle of a save, you get the note from just
-  before it, never half a note. If another program changed the same note, both versions are kept.
+  before it. If another program changed the same note, both versions are kept.
 - **It opens before you notice.** About 20 ms on a KDE Plasma laptop, 12–13 MB of memory, and no
   CPU at all while you aren't typing ([measured](docs/speed.md#measurements)).
-- **Undo stays put.** Ctrl+Z puts back what you changed without throwing you to the bottom of the
-  note.
-- **Make it yours.** Bold, italic, underline, ~~cross out~~, text sizes, text colours, highlights,
-  and a colour for the whole note.
 - **Your notes are yours.** Each one is a plain Markdown file that any editor can open, sync or
   back up. No account, no cloud, works offline.
-- **The same app everywhere.** Windows, macOS and Linux, plus a real widget for the KDE Plasma
+- **The same app everywhere.** Windows, macOS and Linux, plus a widget for the KDE Plasma
   desktop.
 - **Free and open source.**
 
