@@ -40,10 +40,11 @@ struct UndoEntry {
     at: Instant,
     /// How the touched lines were formatted before this entry's first edit.
     before: Region,
+    /// Where the cursor was right after its last edit. Typing anywhere else is another step.
+    end: Cursor,
     /// How many lines the note had before it, to find the touched lines after it.
     lines_before: usize,
-    /// The text a formatting step changed; undo and redo go there and select it.
-    formatted: Option<(Cursor, Cursor)>,
+    place: Place,
 }
 
 struct RedoEntry {
@@ -51,7 +52,18 @@ struct RedoEntry {
     before: Region,
     after: Region,
     lines_before: usize,
-    formatted: Option<(Cursor, Cursor)>,
+    place: Place,
+}
+
+/// Where a step's change is, for undo and redo to go to.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Typed or deleted text: the editor puts the cursor there.
+    Text,
+    /// Formatted text, from start to end, which is selected again.
+    Formatted(Cursor, Cursor),
+    /// The note's colour, with the other colour of the step. Nowhere in the text.
+    Color(Option<Rgb>),
 }
 
 /// A toolbar or shortcut action on the selection, or on what is typed next.
@@ -233,10 +245,24 @@ impl Note {
     }
 
     pub fn set_color(&mut self, color: Option<Rgb>) {
-        if self.color != color {
-            self.color = color;
-            self.revision += 1;
+        if self.color == color {
+            return;
         }
+        let place = Place::Color(std::mem::replace(&mut self.color, color));
+        self.undo.push(UndoEntry {
+            change: Change::default(),
+            kind: EditKind::Other,
+            at: Instant::now(),
+            before: Region {
+                first: 0,
+                lines: Vec::new(),
+            },
+            end: self.editor.cursor(),
+            lines_before: self.line_count(),
+            place,
+        });
+        self.redo.clear();
+        self.revision += 1;
     }
 
     /// The note as it looks now.
@@ -369,21 +395,23 @@ impl Note {
         self.editor.set_selection(selection);
         if cursor_shown {
             // Other fonts can make the lines above it taller.
-            self.go_to_change(None);
+            self.go_to_change(&mut Place::Text, None);
         }
         self.editor.shape_as_needed(font_system, false);
     }
 
     fn record(&mut self, kind: EditKind, edit: impl FnOnce(&mut Editor<'static>)) {
         let now = Instant::now();
-        let line = self.editor.cursor().line;
-        // Typing joins the step before only on the lines that step saved, so undo and redo
-        // can put their formatting back.
+        let cursor = self.editor.cursor();
+        // Typing joins the step before only where that step left off, and only on the lines it
+        // saved, so undo and redo can put their formatting back.
         let joins = self.undo.last().is_some_and(|last| {
             kind == EditKind::Typing
                 && last.kind == EditKind::Typing
                 && now.duration_since(last.at) < TYPING_GROUP
-                && (last.before.first..last.before.first + last.before.lines.len()).contains(&line)
+                && (last.before.first..last.before.first + last.before.lines.len())
+                    .contains(&cursor.line)
+                && (last.end.line, last.end.index) == (cursor.line, cursor.index)
         });
         let lines_before = self.line_count();
         let before = if joins {
@@ -407,6 +435,7 @@ impl Note {
         if joins && let Some(last) = self.undo.last_mut() {
             last.change.items.extend(change.items);
             last.at = now;
+            last.end = self.editor.cursor();
             return;
         }
         self.undo.push(UndoEntry {
@@ -414,8 +443,9 @@ impl Note {
             kind,
             at: now,
             before,
+            end: self.editor.cursor(),
             lines_before,
-            formatted: None,
+            place: Place::Text,
         });
     }
 
@@ -679,8 +709,9 @@ impl Note {
             kind: EditKind::Other,
             at: Instant::now(),
             before,
+            end: self.editor.cursor(),
             lines_before,
-            formatted: Some((start, end)),
+            place: Place::Formatted(start, end),
         });
         self.redo.clear();
         self.revision += 1;
@@ -701,16 +732,48 @@ impl Note {
         Some(text)
     }
 
-    /// After an undo or redo: puts the cursor at the change and makes the next redraw scroll to
-    /// it if it is off screen. The editor moves the cursor to a change it applies, but only
-    /// scrolls after a move it was told about.
-    fn go_to_change(&mut self, formatted: Option<(Cursor, Cursor)>) {
-        let cursor = match formatted {
-            Some((start, end)) => {
-                self.editor.set_selection(Selection::Normal(start));
-                end
+    /// The first and last line on screen, as last drawn.
+    fn lines_shown(&self) -> Option<(usize, usize)> {
+        self.editor.with_buffer(|b| {
+            let mut runs = b.layout_runs().map(|run| run.line_i);
+            let first = runs.next()?;
+            Some((first, runs.last().unwrap_or(first)))
+        })
+    }
+
+    /// After an undo or redo: puts the cursor at the change (or puts the note's other colour
+    /// back) and makes the next redraw scroll to it if it is off screen. `shown` is what was on
+    /// screen before it. The editor moves the cursor to a change it applies, but only scrolls
+    /// after a move it was told about.
+    fn go_to_change(&mut self, place: &mut Place, shown: Option<(usize, usize)>) {
+        let cursor = match place {
+            Place::Text => self.editor.cursor(),
+            Place::Formatted(start, end) => {
+                let (start, end) = (*start, *end);
+                let on_screen = |line: usize| shown.is_some_and(|(a, b)| (a..=b).contains(&line));
+                let around = shown.is_some_and(|(a, b)| start.line < a && end.line > b);
+                let now = self.editor.cursor();
+                // The cursor goes to the end that is on screen, if one is.
+                let (anchor, cursor) =
+                    if !on_screen(end.line) && (on_screen(start.line) || around && now == start) {
+                        (end, start)
+                    } else {
+                        (start, end)
+                    };
+                if around && now != cursor {
+                    // The change is all around what is on screen: stay there.
+                    return;
+                }
+                self.editor.set_selection(Selection::Normal(anchor));
+                if around {
+                    return;
+                }
+                cursor
             }
-            None => self.editor.cursor(),
+            Place::Color(other) => {
+                std::mem::swap(&mut self.color, other);
+                return;
+            }
         };
         self.editor
             .set_cursor(Cursor::new(cursor.line, cursor.index + 1));
@@ -718,7 +781,9 @@ impl Note {
     }
 
     pub fn undo(&mut self) {
-        let Some(entry) = self.undo.pop() else { return };
+        let Some(mut entry) = self.undo.pop() else {
+            return;
+        };
         self.typing = None;
         // The touched lines as they are now, after the edit: as many as before it, plus the
         // lines it added (or minus those it joined).
@@ -727,36 +792,43 @@ impl Note {
         let after = self.region(entry.before.first, count);
         let mut reverse = entry.change.clone();
         reverse.reverse();
-        self.editor.set_selection(Selection::None);
+        let shown = self.lines_shown();
+        if !matches!(entry.place, Place::Color(_)) {
+            self.editor.set_selection(Selection::None);
+        }
         self.editor.apply_change(&reverse);
         self.restore(&entry.before);
-        self.go_to_change(entry.formatted);
+        self.go_to_change(&mut entry.place, shown);
         self.redo.push(RedoEntry {
             change: entry.change,
             before: entry.before,
             after,
             lines_before: entry.lines_before,
-            formatted: entry.formatted,
+            place: entry.place,
         });
         self.revision += 1;
     }
 
     pub fn redo(&mut self) {
-        let Some(entry) = self.redo.pop() else {
+        let Some(mut entry) = self.redo.pop() else {
             return;
         };
         self.typing = None;
-        self.editor.set_selection(Selection::None);
+        let shown = self.lines_shown();
+        if !matches!(entry.place, Place::Color(_)) {
+            self.editor.set_selection(Selection::None);
+        }
         self.editor.apply_change(&entry.change);
         self.restore(&entry.after);
-        self.go_to_change(entry.formatted);
+        self.go_to_change(&mut entry.place, shown);
         self.undo.push(UndoEntry {
             change: entry.change,
             kind: EditKind::Other,
             at: Instant::now(),
             before: entry.before,
+            end: self.editor.cursor(),
             lines_before: entry.lines_before,
-            formatted: entry.formatted,
+            place: entry.place,
         });
         self.revision += 1;
     }
@@ -1197,5 +1269,76 @@ pub(crate) mod tests {
         assert_eq!(shown_lines(&mut n, fs), scrolled);
         n.relayout(fs, Metrics::new(32.0, 44.0));
         assert_eq!(shown_lines(&mut n, fs).0, 20);
+    }
+
+    #[test]
+    fn undoing_formatting_taller_than_the_window_does_not_scroll() {
+        for (from, to, down) in [(2, 55, 0.0), (0, 59, 0.0), (0, 59, 300.0), (2, 55, 5000.0)] {
+            for backwards in [false, true] {
+                let fs = &mut font_system();
+                let mut n = sixty_lines(fs);
+                let ends = [Cursor::new(from, 0), Cursor::new(to, 4)];
+                n.editor()
+                    .set_selection(Selection::Normal(ends[backwards as usize]));
+                n.editor().set_cursor(ends[!backwards as usize]);
+                shown_lines(&mut n, fs);
+                n.pointer(fs, Action::Scroll { pixels: -5000.0 });
+                n.pointer(fs, Action::Scroll { pixels: down });
+                let top = shown_lines(&mut n, fs);
+                n.format(Format::Bold);
+                assert_eq!(shown_lines(&mut n, fs), top);
+                n.undo();
+                assert_eq!(shown_lines(&mut n, fs), top, "undo {from} {to} {down}");
+                n.redo();
+                assert_eq!(shown_lines(&mut n, fs), top, "redo {from} {to} {down}");
+            }
+        }
+    }
+
+    #[test]
+    fn typing_in_two_places_is_two_steps() {
+        let fs = &mut font_system();
+        let mut n = sixty_lines(fs);
+        n.editor().set_cursor(Cursor::new(5, 0));
+        type_str(&mut n, fs, "abc");
+        n.move_cursor(fs, Motion::Down, false);
+        type_str(&mut n, fs, "def");
+        n.undo();
+        assert!(n.text().contains("abcline 5"));
+        assert!(!n.text().contains("def"));
+    }
+
+    #[test]
+    fn undoing_a_note_colour_keeps_the_selection() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "hello world");
+        select(&mut n, fs, 0, 4);
+        let selected = n.copy();
+        assert!(selected.is_some());
+        n.set_color(Some(0xffd6e7));
+        n.undo();
+        assert_eq!(n.copy(), selected);
+    }
+
+    #[test]
+    fn undo_takes_back_the_note_colour_and_not_the_text() {
+        let fs = &mut font_system();
+        let mut n = sixty_lines(fs);
+        type_str(&mut n, fs, "abc");
+        let md = n.markdown();
+        n.move_cursor(fs, Motion::BufferStart, false);
+        let place = shown_lines(&mut n, fs);
+        n.set_color(Some(0xffd6e7));
+        n.set_color(Some(0xffd6e7));
+        let saved = n.revision();
+        n.undo();
+        assert_eq!((n.color(), n.markdown()), (None, md.clone()));
+        assert!(n.revision() > saved, "the undo has to be saved too");
+        assert_eq!(shown_lines(&mut n, fs), place);
+        n.redo();
+        assert_eq!(n.color(), Some(0xffd6e7));
+        n.undo();
+        n.undo();
+        assert!(n.text().ends_with("line 59"));
     }
 }
