@@ -166,5 +166,41 @@ Item {
             verify(w.box.shown.b)
             compare([area.selectionStart, area.selectionEnd], [from, to])
         }
+
+        function test_formatting_does_not_scroll() {
+            open(60)
+            goTo(30)
+            view.contentY += 60
+            const before = view.contentY
+            area.select(startOf(35), startOf(35) + 4)
+            settle()
+            compare(view.contentY, before)
+            keyClick(Qt.Key_B, Qt.ControlModifier)
+            settle()
+            verify(w.box.shown.b)
+            compare(view.contentY, before)
+            // Text typed with a style chosen beforehand is restyled too.
+            area.cursorPosition = startOf(36) + 4
+            settle()
+            keyClick(Qt.Key_I, Qt.ControlModifier)
+            type("x")
+            verify(w.box.shown.i)
+            compare(view.contentY, before)
+        }
+        function test_paste_does_not_scroll() {
+            open(60)
+            goTo(30)
+            view.contentY += 60
+            const before = view.contentY
+            area.select(startOf(35), startOf(35) + 4)
+            area.copy()
+            area.cursorPosition = startOf(36)
+            settle()
+            compare(view.contentY, before)
+            keyClick(Qt.Key_V, Qt.ControlModifier)
+            settle()
+            compare(line(36), "lineline 36")
+            compare(view.contentY, before)
+        }
     }
 }
