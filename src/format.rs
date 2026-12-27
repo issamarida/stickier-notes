@@ -1,23 +1,24 @@
 //! Formatting: how text looks (bold, italic, size, colour, highlight) and how a note keeps it
 //! in its Markdown file, so the file stays readable in any editor.
 //!
-//! - `**bold**`, `*italic*` and `==highlight==` (the standard highlight colour).
+//! - `**bold**`, `*italic*`, `~~crossed out~~` and `==highlight==` (the standard highlight
+//!   colour), and `<u>underlined</u>`, which Markdown has no marker for.
 //! - Text colour, size and other highlight colours: `<span style="color: #c62828">…</span>`.
 //! - The note's own colour: a `color:` line in front matter at the top of the file.
 //!
 //! The guarantee is that whatever the note shows is what it shows after a save and a reload:
-//! the same text, and the same formatting except that a space at the edge of a bold or italic
-//! stretch is written outside it (`**milk** `, not `**milk **`, which Markdown can't read as
-//! bold). Each line is written in the plainest form that reads back right: as typed, then
-//! with markers, then with a `*`, `=` or `<` that would otherwise read as formatting written
+//! the same text, and the same formatting except that a space at the edge of a bold, italic or
+//! crossed-out stretch is written outside it (`**milk** `, not `**milk **`, which Markdown can't
+//! read as bold). Each line is written in the plainest form that reads back right: as typed, then
+//! with markers, then with a `*`, `=`, `~` or `<` that would otherwise read as formatting written
 //! as an HTML character reference, and last with one `<span style>` per piece, which can't be
 //! misread. So a plain line, such as `* a list item`, is written exactly as typed.
 //!
 //! Character references, not backslashes, because a note written before formatting existed
 //! holds its text exactly as typed: a backslash in it (`C:\Users\*.txt`, `regex \<word`) must
-//! stay text. Only `&#42;` (`*`), `&#61;` (`=`) and `&#60;` (`<`) are read, which Markdown
-//! readers show the same way and nobody types by accident, and `&amp;` only in front of one
-//! of those, so `a=1&amp;b=2` stays as it is.
+//! stay text. Only `&#42;` (`*`), `&#61;` (`=`), `&#126;` (`~`) and `&#60;` (`<`) are read, which
+//! Markdown readers show the same way and nobody types by accident, and `&amp;` only in front of
+//! one of those, so `a=1&amp;b=2` stays as it is.
 
 /// A colour as 0xRRGGBB.
 pub type Rgb = u32;
@@ -33,6 +34,9 @@ pub const DEFAULT_HIGHLIGHT: Rgb = 0xffd54f;
 pub struct Style {
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
+    /// Crossed out: a line through the text.
+    pub strike: bool,
     /// Text size in logical pixels; `None` is the note's normal size.
     pub size: Option<u8>,
     pub color: Option<Rgb>,
@@ -43,6 +47,8 @@ impl Style {
     pub const PLAIN: Style = Style {
         bold: false,
         italic: false,
+        underline: false,
+        strike: false,
         size: None,
         color: None,
         highlight: None,
@@ -223,7 +229,9 @@ fn parse_hex(text: &str) -> Option<Rgb> {
 enum Kind {
     Italic,
     Bold,
+    Strike,
     Mark,
+    Underline,
     Span,
 }
 
@@ -240,7 +248,7 @@ enum Token<'a> {
 }
 
 /// The character references this app writes for text that would read as formatting.
-const REFERENCES: [(&str, char); 3] = [("#42;", '*'), ("#61;", '='), ("#60;", '<')];
+const REFERENCES: [(&str, char); 4] = [("#42;", '*'), ("#61;", '='), ("#126;", '~'), ("#60;", '<')];
 
 fn reference_for(c: char) -> Option<&'static str> {
     REFERENCES.iter().find(|r| r.1 == c).map(|r| r.0)
@@ -265,6 +273,7 @@ fn reference_at(text: &str) -> Option<(usize, &'static str)> {
             let s = match c {
                 '*' => "*",
                 '=' => "=",
+                '~' => "~",
                 _ => "<",
             };
             return Some((1 + name.len(), s));
@@ -300,7 +309,7 @@ fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
                 }
                 None => i += 1,
             },
-            c @ (b'*' | b'=') => {
+            c @ (b'*' | b'=' | b'~') => {
                 let run = bytes[i..].iter().take_while(|&&b| b == c).count();
                 let can_open = next_char(i + run).is_some_and(|c| !c.is_whitespace());
                 let can_close = prev_char(i).is_some_and(|c| !c.is_whitespace());
@@ -328,10 +337,20 @@ fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
                         let Token::Marker { kind, .. } = tokens[top] else {
                             break;
                         };
+                        // A lone `~~` or `<u>` inside bold or highlighted text is just text: it
+                        // doesn't keep the marker around it from closing.
+                        if matches!(kind, Kind::Strike | Kind::Underline)
+                            && !(kind == Kind::Strike && c == b'~')
+                            && closes_further_out(&tokens, &stack, c, rem)
+                        {
+                            stack.pop();
+                            continue;
+                        }
                         let len = match kind {
                             Kind::Italic if c == b'*' => 1,
                             Kind::Bold if c == b'*' => 2,
                             Kind::Mark if c == b'=' => 2,
+                            Kind::Strike if c == b'~' => 2,
                             _ => break,
                         };
                         if rem < len {
@@ -346,6 +365,7 @@ fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
                 if rem > 0 && can_open {
                     let opens: &[(Kind, usize)] = match (c, rem) {
                         (b'=', _) => &[(Kind::Mark, 2)],
+                        (b'~', _) => &[(Kind::Strike, 2)],
                         (_, 1) => &[(Kind::Italic, 1)],
                         (_, 2) => &[(Kind::Bold, 2)],
                         _ => &[(Kind::Bold, 2), (Kind::Italic, 1)],
@@ -363,11 +383,11 @@ fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
                 text_from = i;
             }
             b'<' => {
-                if let Some((len, span)) = span_open(&line[i..]) {
+                if let Some((len, kind, span)) = tag_open(&line[i..]) {
                     flush(&mut tokens, text_from, i);
                     stack.push(tokens.len());
                     tokens.push(Token::Marker {
-                        kind: Kind::Span,
+                        kind,
                         src: &line[i..i + len],
                         open: true,
                         pair: false,
@@ -375,26 +395,26 @@ fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
                     });
                     i += len;
                     text_from = i;
-                } else if line[i..].starts_with("</span>") {
-                    let found = stack.iter().rposition(|&t| {
-                        matches!(
-                            tokens[t],
-                            Token::Marker {
-                                kind: Kind::Span,
-                                ..
-                            }
-                        )
-                    });
+                } else if let Some((len, closes)) = tag_close(&line[i..]) {
+                    let found = stack.iter().rposition(
+                        |&t| matches!(tokens[t], Token::Marker { kind, .. } if kind == closes),
+                    );
                     flush(&mut tokens, text_from, i);
-                    let src = &line[i..i + 7];
+                    let src = &line[i..i + len];
                     match found {
+                        // With nothing between them, both tags are text: there is nothing to
+                        // format, and dropping them would lose what someone wrote.
+                        Some(pos) if stack[pos] + 1 == tokens.len() => {
+                            stack.truncate(pos);
+                            tokens.push(Token::Text(src));
+                        }
                         Some(pos) => {
-                            // Markers opened inside the span and never closed stay text.
+                            // Markers opened inside the tag and never closed stay text.
                             let opener = stack[pos];
                             stack.truncate(pos);
                             set_paired(&mut tokens[opener]);
                             tokens.push(Token::Marker {
-                                kind: Kind::Span,
+                                kind: closes,
                                 src,
                                 open: false,
                                 pair: true,
@@ -403,7 +423,7 @@ fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
                         }
                         None => tokens.push(Token::Text(src)),
                     }
-                    i += 7;
+                    i += len;
                     text_from = i;
                 } else {
                     i += 1;
@@ -435,6 +455,21 @@ fn parse_line<'a>(line: &'a str, doc: &mut Doc) {
     }
 }
 
+/// Whether a run of `rem` `c`s closes a marker that only unmatched `~~` and `<u>` openers sit
+/// inside of.
+fn closes_further_out(tokens: &[Token], stack: &[usize], c: u8, rem: usize) -> bool {
+    let kind = stack.iter().rev().find_map(|&t| match tokens[t] {
+        Token::Marker { kind, .. } if !matches!(kind, Kind::Strike | Kind::Underline) => Some(kind),
+        _ => None,
+    });
+    match kind {
+        Some(Kind::Italic) => c == b'*' && rem >= 1,
+        Some(Kind::Bold) => c == b'*' && rem >= 2,
+        Some(Kind::Mark) => c == b'=' && rem >= 2,
+        _ => false,
+    }
+}
+
 fn set_paired(token: &mut Token) {
     if let Token::Marker { pair, .. } = token {
         *pair = true;
@@ -447,10 +482,14 @@ fn style_of(active: &[(Kind, Style)]) -> Style {
         match kind {
             Kind::Italic => style.italic = true,
             Kind::Bold => style.bold = true,
+            Kind::Strike => style.strike = true,
+            Kind::Underline => style.underline = true,
             Kind::Mark => style.highlight = Some(DEFAULT_HIGHLIGHT),
             Kind::Span => {
                 style.bold |= span.bold;
                 style.italic |= span.italic;
+                style.underline |= span.underline;
+                style.strike |= span.strike;
                 style.size = span.size.or(style.size);
                 style.color = span.color.or(style.color);
                 style.highlight = span.highlight.or(style.highlight);
@@ -458,6 +497,21 @@ fn style_of(active: &[(Kind, Style)]) -> Style {
         }
     }
     style
+}
+
+/// `<u>` or a `<span style="…">` this app writes, at the start of `text`.
+fn tag_open(text: &str) -> Option<(usize, Kind, Style)> {
+    if text.starts_with("<u>") {
+        return Some((3, Kind::Underline, Style::PLAIN));
+    }
+    span_open(text).map(|(len, style)| (len, Kind::Span, style))
+}
+
+fn tag_close(text: &str) -> Option<(usize, Kind)> {
+    [("</u>", Kind::Underline), ("</span>", Kind::Span)]
+        .into_iter()
+        .find(|(tag, _)| text.starts_with(tag))
+        .map(|(tag, kind)| (tag.len(), kind))
 }
 
 /// `<span style="…">` with only properties this app writes. Returns its length and style.
@@ -479,6 +533,15 @@ fn span_open(text: &str) -> Option<(usize, Style)> {
         match prop.trim() {
             "font-weight" if value == "bold" || value == "700" => style.bold = true,
             "font-style" if value == "italic" => style.italic = true,
+            "text-decoration" => {
+                for line in value.split_whitespace() {
+                    match line {
+                        "underline" => style.underline = true,
+                        "line-through" => style.strike = true,
+                        _ => return None,
+                    }
+                }
+            }
             "color" => style.color = Some(parse_hex(value)?),
             "background-color" => style.highlight = Some(parse_hex(value)?),
             "font-size" => {
@@ -547,7 +610,7 @@ fn write_line(pieces: &[(Style, &str)], out: &mut String) {
     if pieces.iter().all(|(s, _)| s.is_plain()) {
         let text: String = pieces.iter().map(|(_, t)| *t).collect();
         // Most lines: nothing in them could read as formatting.
-        if !text.contains(['&', '*', '=', '<']) || reads_as(&text, &line_doc(pieces)) {
+        if !text.contains(['&', '*', '=', '~', '<']) || reads_as(&text, &line_doc(pieces)) {
             out.push_str(&text);
             return;
         }
@@ -582,13 +645,16 @@ fn reads_as(line: &str, want: &Doc) -> bool {
     doc == *want
 }
 
-/// The line with bold and italic taken off spaces at the edge of a bold or italic stretch,
-/// where Markdown can't put them and nobody can see them. A run of spaces stays bold only
-/// when the text on both sides of it, and all of it, is bold (the same for italic).
+/// The line with bold, italic and crossing out taken off spaces at the edge of such a stretch,
+/// where Markdown can't put them and nobody misses them. A run of spaces stays bold only when
+/// the text on both sides of it, and all of it, is bold (the same for the other two).
 fn loosen(pieces: &[(Style, &str)]) -> Doc {
-    // Most lines: no bold or italic piece starts or ends with a space.
+    // Most lines: no such piece starts or ends with a space.
     let edge = |t: &str| t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace);
-    if !pieces.iter().any(|(s, t)| (s.bold || s.italic) && edge(t)) {
+    if !pieces
+        .iter()
+        .any(|(s, t)| (s.bold || s.italic || s.strike) && edge(t))
+    {
         return line_doc(pieces);
     }
     let chars: Vec<(char, Style)> = pieces
@@ -611,9 +677,11 @@ fn loosen(pieces: &[(Style, &str)]) -> Doc {
         let inside = start > 0 && i < chars.len();
         let bold = inside && around.iter().all(|c| c.1.bold);
         let italic = inside && around.iter().all(|c| c.1.italic);
+        let strike = inside && around.iter().all(|c| c.1.strike);
         for style in &mut styles[start..i] {
             style.bold &= bold;
             style.italic &= italic;
+            style.strike &= strike;
         }
     }
     let mut doc = Doc::default();
@@ -634,6 +702,8 @@ fn loosen(pieces: &[(Style, &str)]) -> Doc {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Marker {
     Span(Style),
+    Underline,
+    Strike,
     Mark,
     Bold,
     Italic,
@@ -643,14 +713,19 @@ enum Marker {
 fn markers(style: Style) -> Vec<Marker> {
     let mut out = Vec::new();
     let span = Style {
-        bold: false,
-        italic: false,
         size: style.size,
         color: style.color,
         highlight: style.highlight.filter(|&h| h != DEFAULT_HIGHLIGHT),
+        ..Style::PLAIN
     };
     if !span.is_plain() {
         out.push(Marker::Span(span));
+    }
+    if style.underline {
+        out.push(Marker::Underline);
+    }
+    if style.strike {
+        out.push(Marker::Strike);
     }
     if style.highlight == Some(DEFAULT_HIGHLIGHT) {
         out.push(Marker::Mark);
@@ -667,6 +742,8 @@ fn markers(style: Style) -> Vec<Marker> {
 fn open_marker(marker: Marker, out: &mut String) {
     match marker {
         Marker::Span(style) => span_tag(style, out),
+        Marker::Underline => out.push_str("<u>"),
+        Marker::Strike => out.push_str("~~"),
         Marker::Mark => out.push_str("=="),
         Marker::Bold => out.push_str("**"),
         Marker::Italic => out.push('*'),
@@ -676,6 +753,8 @@ fn open_marker(marker: Marker, out: &mut String) {
 fn close_marker(marker: Marker, out: &mut String) {
     match marker {
         Marker::Span(_) => out.push_str("</span>"),
+        Marker::Underline => out.push_str("</u>"),
+        Marker::Strike => out.push_str("~~"),
         Marker::Mark => out.push_str("=="),
         Marker::Bold => out.push_str("**"),
         Marker::Italic => out.push('*'),
@@ -689,6 +768,15 @@ fn span_tag(style: Style, out: &mut String) {
     }
     if style.italic {
         decls.push("font-style: italic".to_string());
+    }
+    let lines = match (style.underline, style.strike) {
+        (true, true) => "underline line-through",
+        (true, false) => "underline",
+        (false, true) => "line-through",
+        (false, false) => "",
+    };
+    if !lines.is_empty() {
+        decls.push(format!("text-decoration: {lines}"));
     }
     if let Some(c) = style.color {
         decls.push(format!("color: #{c:06x}"));
@@ -709,9 +797,9 @@ fn span_tag(style: Style, out: &mut String) {
 enum Escape {
     /// Nothing: the text as typed.
     Needed,
-    /// `*`, `=` and `<` where they could start or end formatting.
+    /// `*`, `=`, `~` and `<` where they could start or end formatting.
     Careful,
-    /// Every `*`, `=` and `<`.
+    /// Every `*`, `=`, `~` and `<`.
     All,
 }
 
@@ -741,7 +829,7 @@ fn readable_line(pieces: &[(Style, &str)], escape: Escape) -> String {
     out
 }
 
-/// Writes a piece's text, with a character reference for each `*`, `=` or `<` that `escape`
+/// Writes a piece's text, with a character reference for each `*`, `=`, `~` or `<` that `escape`
 /// says could read as formatting, and `&amp;` for a `&` that would read as a reference.
 fn escape_text(text: &str, escape: Escape, out: &mut String) {
     let mut iter = text.char_indices().peekable();
@@ -749,20 +837,20 @@ fn escape_text(text: &str, escape: Escape, out: &mut String) {
     while let Some((i, c)) = iter.next() {
         match c {
             '&' if reads_as_reference(&text[i + 1..]) => out.push_str("&amp;"),
-            '*' | '=' => {
+            '*' | '=' | '~' => {
                 let mut run = 1;
                 while iter.next_if(|&(_, x)| x == c).is_some() {
                     run += 1;
                 }
                 let after = iter.peek().map(|&(_, x)| x);
                 // Safe as typed only inside the piece, with spaces on both sides ("2 * 3"), or
-                // a single "=" ("a=b").
+                // a single "=" or "~" ("a=b").
                 let spaced = before.is_some_and(char::is_whitespace)
                     && after.is_some_and(char::is_whitespace);
-                let lone_eq = c == '=' && run == 1 && before.is_some() && after.is_some();
+                let lone = c != '*' && run == 1 && before.is_some() && after.is_some();
                 let literal = match escape {
                     Escape::Needed => true,
-                    Escape::Careful => spaced || lone_eq,
+                    Escape::Careful => spaced || lone,
                     Escape::All => false,
                 };
                 for _ in 0..run {
@@ -776,7 +864,7 @@ fn escape_text(text: &str, escape: Escape, out: &mut String) {
                 }
             }
             '<' if escape == Escape::All
-                || (escape == Escape::Careful && span_open(&text[i..]).is_some()) =>
+                || (escape == Escape::Careful && tag_open(&text[i..]).is_some()) =>
             {
                 out.push_str("&#60;")
             }
@@ -804,8 +892,9 @@ fn safe_line(pieces: &[(Style, &str)], out: &mut String) {
 //
 // The KDE widget edits rich text in Qt and sends the note to `stickier-notes widget write` as
 // pieces: the note colour, then for each piece U+001E, its style, U+001F and its text. A style
-// is a comma-separated list of `b`, `i`, `s<px>`, `c#rrggbb` and `h#rrggbb`. Those two control
-// characters, and the others in `never_sent`, are dropped from note text.
+// is a comma-separated list of `b`, `i`, `u` (underlined), `x` (crossed out), `s<px>`,
+// `c#rrggbb` and `h#rrggbb`. Those two control characters, and the others in `never_sent`, are
+// dropped from note text.
 
 const PIECE: char = '\u{1e}';
 const STYLE_END: char = '\u{1f}';
@@ -834,6 +923,12 @@ pub fn to_wire(doc: &Doc) -> String {
         }
         if style.italic {
             tokens.push("i".to_string());
+        }
+        if style.underline {
+            tokens.push("u".to_string());
+        }
+        if style.strike {
+            tokens.push("x".to_string());
         }
         if let Some(px) = style.size {
             tokens.push(format!("s{px}"));
@@ -870,6 +965,8 @@ pub fn from_wire(wire: &str) -> Result<Doc, String> {
             match key {
                 "b" if value.is_empty() => style.bold = true,
                 "i" if value.is_empty() => style.italic = true,
+                "u" if value.is_empty() => style.underline = true,
+                "x" if value.is_empty() => style.strike = true,
                 "s" => style.size = Some(value.parse().map_err(|_| "bad size")?),
                 "c" => style.color = Some(parse_hex(value).ok_or("bad colour")?),
                 "h" => style.highlight = Some(parse_hex(value).ok_or("bad highlight")?),
@@ -965,6 +1062,84 @@ mod tests {
             ("marked", mark),
         ]);
         assert_eq!(round_trip(&d), "plain **bold** and *italic* and ==marked==");
+    }
+
+    fn strike() -> Style {
+        Style {
+            strike: true,
+            ..Style::PLAIN
+        }
+    }
+    fn underline() -> Style {
+        Style {
+            underline: true,
+            ..Style::PLAIN
+        }
+    }
+
+    #[test]
+    fn crossed_out_and_underlined_text() {
+        let both = Style {
+            underline: true,
+            ..strike()
+        };
+        let d = doc(&[
+            ("buy ", Style::PLAIN),
+            ("milk", strike()),
+            (" and ", Style::PLAIN),
+            ("bread", underline()),
+            (" ", Style::PLAIN),
+            ("today", both),
+        ]);
+        assert_eq!(
+            round_trip(&d),
+            "buy ~~milk~~ and <u>bread</u> <u>~~today~~</u>"
+        );
+        // Markdown can't cross out an edge space; an underlined one is written as it looks.
+        assert_eq!(
+            round_trip(&doc(&[("a ", strike()), ("b", Style::PLAIN)])),
+            "~~a~~ b"
+        );
+        assert_eq!(round_trip(&doc(&[(" a ", underline())])), "<u> a </u>");
+        // In the middle of a word, and around bold.
+        let md = round_trip(&doc(&[
+            ("a ", strike()),
+            (
+                "b",
+                Style {
+                    bold: true,
+                    ..strike()
+                },
+            ),
+            ("c", strike()),
+        ]));
+        assert_eq!(md, "~~a **b**c~~");
+    }
+
+    #[test]
+    fn typed_tildes_and_tags_stay_text() {
+        for md in [
+            "~/.config and ~5 min",
+            "a ~~ b",
+            "~~~",
+            "~one~",
+            "~~not closed",
+            "<u>not closed",
+            "</u>",
+            "<ul> <u >",
+        ] {
+            assert_eq!(parse(md).text, md);
+            assert!(parse(md).runs.is_empty(), "{md:?}");
+            kept(md);
+        }
+        assert_eq!(
+            round_trip(&doc(&[("~~x~~", Style::PLAIN)])),
+            "&#126;&#126;x&#126;&#126;"
+        );
+        assert_eq!(
+            round_trip(&doc(&[("<u>x</u>", Style::PLAIN)])),
+            "&#60;u>x</u>"
+        );
     }
 
     #[test]
@@ -1125,6 +1300,34 @@ mod tests {
     }
 
     #[test]
+    fn tags_around_nothing_stay_text() {
+        for (md, text) in [
+            ("write <u></u> here", "write <u></u> here"),
+            ("**<u></u>**", "<u></u>"),
+            ("<u><u></u></u>", "<u></u>"),
+        ] {
+            let doc = parse(md);
+            assert_eq!(doc.text, text);
+            assert_eq!(parse(&to_markdown(&doc)), doc);
+        }
+    }
+
+    #[test]
+    fn a_lone_marker_inside_bold_or_highlighted_text_is_text() {
+        for (md, text) in [
+            ("k **use <u> here**", "k use <u> here"),
+            ("k **cd ~~/x**", "k cd ~~/x"),
+            ("k ==a ~~b==", "k a ~~b"),
+            ("k *a ~~b <u>c*", "k a ~~b <u>c"),
+        ] {
+            let doc = parse(md);
+            assert_eq!(doc.text, text);
+            assert_eq!(doc.runs.len(), 1, "{md}");
+            assert_eq!(parse(&to_markdown(&doc)), doc);
+        }
+    }
+
+    #[test]
     fn text_that_looks_like_formatting_is_escaped_and_survives() {
         for text in [
             "**not bold**",
@@ -1229,6 +1432,7 @@ mod tests {
                         size: Some(26),
                         color: Some(0x1565c0),
                         highlight: Some(0xb9f6ca),
+                        ..Style::PLAIN
                     },
                 ),
             ])
@@ -1252,6 +1456,8 @@ mod tests {
                     "x",
                     Style {
                         italic: true,
+                        underline: true,
+                        strike: true,
                         size: Some(20),
                         color: Some(0xc62828),
                         highlight: Some(DEFAULT_HIGHLIGHT),
@@ -1262,7 +1468,7 @@ mod tests {
         };
         assert_eq!(
             to_wire(&d),
-            "#d3ecff\u{1e}\u{1f}plain \u{1e}b\u{1f}bold\u{1e}\u{1f}\n\u{1e}i,s20,c#c62828,h#ffd54f\u{1f}x"
+            "#d3ecff\u{1e}\u{1f}plain \u{1e}b\u{1f}bold\u{1e}\u{1f}\n\u{1e}i,u,x,s20,c#c62828,h#ffd54f\u{1f}x"
         );
     }
 
@@ -1287,7 +1493,7 @@ mod tests {
         let chars = [
             "a", "b", " ", "*", "**", "=", "==", "\\", "<", "<span", "</span>", ">", "\n", "\r\n",
             "é", "🙂", "_", "#", "-", "---\n", "\"", "\\\\", "\\*", "\t", "&", "&#42;", "&amp;",
-            "#42;", "amp;", "&#60;",
+            "#42;", "amp;", "&#60;", "~", "~~", "<u>", "</u>", "&#126;",
         ];
         let styles = [
             Style::PLAIN,
@@ -1315,6 +1521,14 @@ mod tests {
                 size: Some(26),
                 italic: true,
                 ..Style::PLAIN
+            },
+            strike(),
+            underline(),
+            Style {
+                bold: true,
+                underline: true,
+                color: Some(0x1565c0),
+                ..strike()
             },
         ];
         for _ in 0..20_000 {
