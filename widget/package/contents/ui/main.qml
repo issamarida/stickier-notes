@@ -471,13 +471,15 @@ PlasmoidItem {
                 // the note's text.
                 function show(pieces, from, to) {
                     const cursor = cursorPosition
-                    settingText = true
-                    text = RT.toHtml(pieces)
-                    settingText = false
-                    if (from !== to)
-                        select(from, to)
-                    else
-                        cursorPosition = Math.min(cursor, length)
+                    keepView(() => {
+                        settingText = true
+                        text = RT.toHtml(pieces)
+                        settingText = false
+                        if (from !== to)
+                            select(from, to)
+                        else
+                            cursorPosition = Math.min(cursor, length)
+                    })
                     sync()
                 }
 
