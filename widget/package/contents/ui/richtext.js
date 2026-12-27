@@ -6,8 +6,8 @@
 // widget in the same pieces (the "wire" format, see src/format.rs) and keeps the file as
 // Markdown, so the HTML never reaches the disk.
 //
-// A style is {b, i, s, c, h}: bold, italic, size in pixels (0 = normal), text colour and
-// highlight colour as "#rrggbb" ("" = none). A piece is {text, style}. Pieces are kept in the
+// A style is {b, i, u, x, s, c, h}: bold, italic, underlined, crossed out, size in pixels
+// (0 = normal), text colour and highlight colour as "#rrggbb" ("" = none). A piece is {text, style}. Pieces are kept in the
 // same canonical form as the Rust side: line breaks are plain, neighbours with equal styles are
 // merged, so equal notes give equal wire strings.
 //
@@ -22,11 +22,12 @@ var PIECE = "\u001e"
 var STYLE_END = "\u001f"
 
 function plain() {
-    return { b: false, i: false, s: 0, c: "", h: "" }
+    return { b: false, i: false, u: false, x: false, s: 0, c: "", h: "" }
 }
 
 function sameStyle(x, y) {
-    return x.b === y.b && x.i === y.i && x.s === y.s && x.c === y.c && x.h === y.h
+    return x.b === y.b && x.i === y.i && x.u === y.u && x.x === y.x
+        && x.s === y.s && x.c === y.c && x.h === y.h
 }
 
 function isPlain(s) {
@@ -34,7 +35,7 @@ function isPlain(s) {
 }
 
 function copyStyle(s) {
-    return { b: s.b, i: s.i, s: s.s, c: s.c, h: s.h }
+    return { b: s.b, i: s.i, u: s.u, x: s.x, s: s.s, c: s.c, h: s.h }
 }
 
 function normalizeStyle(s) {
@@ -99,6 +100,8 @@ function styleTokens(s) {
     var t = []
     if (s.b) t.push("b")
     if (s.i) t.push("i")
+    if (s.u) t.push("u")
+    if (s.x) t.push("x")
     if (s.s) t.push("s" + s.s)
     if (s.c) t.push("c" + s.c)
     if (s.h) t.push("h" + s.h)
@@ -127,6 +130,8 @@ function fromWire(wire) {
             var tok = tokens[t]
             if (tok === "b") style.b = true
             else if (tok === "i") style.i = true
+            else if (tok === "u") style.u = true
+            else if (tok === "x") style.x = true
             else if (tok[0] === "s") style.s = parseInt(tok.slice(1), 10) || 0
             else if (tok[0] === "c") style.c = tok.slice(1)
             else if (tok[0] === "h") style.h = tok.slice(1)
@@ -183,6 +188,10 @@ function styleFor(tag, attrs, parent) {
         s.b = true
     if (tag === "i" || tag === "em")
         s.i = true
+    if (tag === "u" || tag === "ins")
+        s.u = true
+    if (tag === "s" || tag === "del" || tag === "strike")
+        s.x = true
     var m = /style\s*=\s*"([^"]*)"/i.exec(attrs) || /style\s*=\s*'([^']*)'/i.exec(attrs)
     if (!m)
         return s
@@ -197,7 +206,10 @@ function styleFor(tag, attrs, parent) {
             s.b = value === "bold" || value === "bolder" || parseInt(value, 10) >= 600
         else if (prop === "font-style")
             s.i = value === "italic" || value === "oblique"
-        else if (prop === "color")
+        else if (prop === "text-decoration") {
+            s.u = /\bunderline\b/.test(value)
+            s.x = /\bline-through\b/.test(value)
+        } else if (prop === "color")
             s.c = parseColor(value)
         else if (prop === "background-color")
             s.h = parseColor(value)
@@ -294,6 +306,7 @@ function css(s) {
     var d = []
     if (s.b) d.push("font-weight:700")
     if (s.i) d.push("font-style:italic")
+    if (s.u || s.x) d.push("text-decoration:" + (s.u ? "underline" : "") + (s.u && s.x ? " " : "") + (s.x ? "line-through" : ""))
     if (s.s) d.push("font-size:" + s.s + "px")
     if (s.c) d.push("color:" + s.c)
     if (s.h) d.push("background-color:" + s.h)
@@ -383,7 +396,8 @@ function styleAt(pieces, at) {
     return s.length ? copyStyle(s[0]) : plain()
 }
 
-// What the toolbar shows for a selection: bold and italic only when all of it is.
+// What the toolbar shows for a selection: bold, italic, underlined and crossed out only when all
+// of it is.
 function shownStyle(pieces, from, to) {
     if (from >= to)
         return styleAt(pieces, from)
@@ -393,15 +407,19 @@ function shownStyle(pieces, from, to) {
     var s = copyStyle(styles[0])
     s.b = styles.every(function (x) { return x.b })
     s.i = styles.every(function (x) { return x.i })
+    s.u = styles.every(function (x) { return x.u })
+    s.x = styles.every(function (x) { return x.x })
     return s
 }
 
-// A toolbar action as a change to a style. `shown` is what the toolbar showed, so bold and
-// italic turn off when all of the selection had them.
+// A toolbar action as a change to a style. `shown` is what the toolbar showed, so bold, italic
+// and the two lines turn off when all of the selection had them.
 function changeFor(kind, value, shown) {
     return function (s) {
         if (kind === "bold") s.b = !shown.b
         else if (kind === "italic") s.i = !shown.i
+        else if (kind === "underline") s.u = !shown.u
+        else if (kind === "strike") s.x = !shown.x
         else if (kind === "size") s.s = value || 0
         else if (kind === "color") s.c = value || ""
         else if (kind === "highlight") s.h = value || ""
