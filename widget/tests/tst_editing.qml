@@ -97,5 +97,74 @@ Item {
             redo()
             compare(line(1), "lineabc 1")
         }
+
+        // Undo used to put the cursor where it was after the edit before, often the end of the
+        // note, and scroll there.
+        function test_undo_stays_at_the_undone_text() {
+            open(60)
+            goTo(59)
+            type("end")
+            pause()
+            goTo(5)
+            const before = view.contentY
+            type("abc")
+            undo()
+            compare(line(5), "line 5")
+            compare(cursorLine(), 5)
+            compare(view.contentY, before)
+            redo()
+            compare(line(5), "lineabc 5")
+            compare(area.cursorPosition, startOf(5) + 7)
+            compare(view.contentY, before)
+        }
+        function test_undo_goes_to_the_change_when_it_is_off_screen() {
+            open(60)
+            goTo(5)
+            type("abc")
+            pause()
+            goTo(59)
+            undo()
+            compare(line(5), "line 5")
+            compare(cursorLine(), 5)
+            verifyCursorShown()
+            goTo(59)
+            redo()
+            compare(cursorLine(), 5)
+            verifyCursorShown()
+        }
+        function test_undo_of_a_deletion_ends_after_the_text_it_brings_back() {
+            open(60)
+            goTo(59)
+            type("end")
+            pause()
+            area.select(startOf(20), startOf(23))
+            keyClick(Qt.Key_Delete)
+            settle()
+            compare(line(20), "line 23")
+            undo()
+            compare(line(20), "line 20")
+            compare(area.cursorPosition, startOf(23))
+            verifyCursorShown()
+        }
+        function test_undo_of_bold_selects_the_text_it_changed() {
+            open(60)
+            goTo(59)
+            type("end")
+            pause()
+            goTo(30)
+            const [from, to] = [startOf(30), startOf(30) + 4]
+            area.select(from, to)
+            settle()
+            keyClick(Qt.Key_B, Qt.ControlModifier)
+            settle()
+            verify(w.box.shown.b)
+            undo()
+            verify(!w.box.shown.b)
+            compare([area.selectionStart, area.selectionEnd], [from, to])
+            verifyCursorShown()
+            redo()
+            verify(w.box.shown.b)
+            compare([area.selectionStart, area.selectionEnd], [from, to])
+        }
     }
 }

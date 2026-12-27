@@ -319,7 +319,7 @@ PlasmoidItem {
             }
             const pieces = RT.fromHtml(area.text, root.textColor)
             const change = RT.changeFor(kind, value, RT.shownStyle(pieces, from, to))
-            area.history.beginOwnChange()
+            area.history.beginOwnChange({ from: from, to: to })
             area.show(RT.restyle(pieces, from, to, change), from, to)
             area.history.endOwnChange()
             refreshShown()
@@ -481,6 +481,26 @@ PlasmoidItem {
                     sync()
                 }
 
+                // Runs `change`, which may set the box's text, without moving what is on screen.
+                // Setting the text puts the cursor at the start, and the view with it.
+                function keepView(change) {
+                    const view = scroller.contentItem
+                    const y = view.contentY
+                    change()
+                    view.contentY = Math.max(0, Math.min(y, view.contentHeight - view.height))
+                }
+
+                // Scrolls just enough to show the cursor; not at all when it is on screen.
+                function showCursor() {
+                    const view = scroller.contentItem
+                    const top = cursorRectangle.y - topPadding
+                    const bottom = cursorRectangle.y + cursorRectangle.height + bottomPadding
+                    if (top < view.contentY)
+                        view.contentY = Math.max(0, top)
+                    else if (bottom > view.contentY + view.height)
+                        view.contentY = bottom - view.height
+                }
+
                 // The note's text from what the box shows.
                 // Returns false when it has to wait: a paste during a word being composed left
                 // characters in the box that are only removed once the word is committed
@@ -555,6 +575,7 @@ PlasmoidItem {
                     if (inputMethodComposing)
                         return
                     show(RT.fromHtml(text, root.textColor), cursorPosition, cursorPosition)
+                    history.moved()
                 }
 
                 // Removes characters Qt can't write out as HTML (a U+FFFC with no object makes
@@ -692,7 +713,9 @@ PlasmoidItem {
                 }
 
                 // Undo and redo of typing and formatting alike. Formatting replaces the box's
-                // text, which clears Qt's own history, so the history is kept here as snapshots.
+                // text, which clears Qt's own history, so the history is kept here: each step is
+                // the box on the other side of a change, and where in the text the change was, so
+                // undo and redo go to the change and not to wherever the cursor was last.
                 QtObject {
                     id: history
                     property var undoStack: []
@@ -701,7 +724,7 @@ PlasmoidItem {
                     property bool typing: false // inside a run of typing that undoes at once
 
                     function snapshot() {
-                        return { html: area.text, from: area.selectionStart, to: area.selectionEnd, cursor: area.cursorPosition }
+                        return { html: area.text, length: area.length }
                     }
                     function reset() {
                         undoStack = []
@@ -709,16 +732,18 @@ PlasmoidItem {
                         typing = false
                         stable = snapshot()
                     }
-                    function remember(state) {
+                    // `where` is {end}: the cursor right after an edit, or {from, to}: the text
+                    // that was formatted.
+                    function remember(state, where) {
                         if (!state)
                             return
-                        undoStack.push(state)
+                        undoStack.push({ state: state, where: where })
                         // At most 200 steps, and at most about 16 MB of them in a long note.
                         let size = 0
                         for (const s of undoStack)
-                            size += s.html.length
+                            size += s.state.html.length
                         while (undoStack.length > 1 && (undoStack.length > 200 || size > 8000000))
-                            size -= undoStack.shift().html.length
+                            size -= undoStack.shift().state.html.length
                         redoStack = []
                     }
                     function endTyping() {
@@ -737,27 +762,37 @@ PlasmoidItem {
                     // Typing (or a paste) changed the box.
                     function edited() {
                         if (!typing) {
-                            remember(stable)
+                            remember(stable, null)
                             typing = true
                         }
+                        moved()
                         pause.restart()
                     }
-                    function beginOwnChange() {
+                    // The run of typing now ends at the cursor.
+                    function moved() {
+                        if (typing && undoStack.length)
+                            undoStack[undoStack.length - 1].where = { end: area.cursorPosition }
+                    }
+                    function beginOwnChange(where) {
                         endTyping()
-                        remember(stable)
+                        remember(stable, where)
                     }
                     function endOwnChange() {
                         stable = snapshot()
                     }
-                    function restore(state) {
+                    // Shows `state` with the cursor at `end`, or the text `where` selected.
+                    function restore(state, where, end) {
                         note.typing = null
-                        area.settingText = true
-                        area.text = state.html
-                        area.settingText = false
-                        if (state.from !== state.to)
-                            area.select(state.from, state.to)
-                        else
-                            area.cursorPosition = Math.min(state.cursor, area.length)
+                        area.keepView(() => {
+                            area.settingText = true
+                            area.text = state.html
+                            area.settingText = false
+                            if (where && where.to !== undefined)
+                                area.select(where.from, where.to)
+                            else
+                                area.cursorPosition = Math.max(0, Math.min(end, area.length))
+                        })
+                        area.showCursor()
                         stable = state
                         area.sync()
                         note.refreshShown()
@@ -772,16 +807,20 @@ PlasmoidItem {
                         endTyping()
                         if (!undoStack.length)
                             return
-                        redoStack.push(stable)
-                        restore(undoStack.pop())
+                        const step = undoStack.pop()
+                        redoStack.push({ state: stable, where: step.where })
+                        // What follows the change is the same on both sides of it.
+                        const end = step.where ? step.state.length - (stable.length - step.where.end) : 0
+                        restore(step.state, step.where, end)
                     }
                     function redo() {
                         commitWord()
                         endTyping()
                         if (!redoStack.length)
                             return
-                        undoStack.push(stable)
-                        restore(redoStack.pop())
+                        const step = redoStack.pop()
+                        undoStack.push({ state: stable, where: step.where })
+                        restore(step.state, step.where, step.where ? step.where.end : 0)
                     }
                 }
                 Timer {
