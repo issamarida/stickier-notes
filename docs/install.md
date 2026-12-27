@@ -1,6 +1,6 @@
 # Installing Stickier Notes
 
-The one-line installs are in the [README](../README.md#install). This page covers the rest.
+The steps for each system are in the [README](../README.md#install). This page covers the rest.
 
 Every [release](https://github.com/issamarida/stickier-notes/releases) has a download for each
 system. Before a release goes out, CI installs each download on clean Debian, Ubuntu, Fedora,
@@ -26,28 +26,43 @@ The installer installs for your user, with no administrator prompt. A portable
 `stickier-notes-windows-x64.zip` is on the release page too.
 
 The installer isn't code-signed, so if you download it in a browser, SmartScreen says "Windows
-protected your PC": click **More info**, then **Run anyway**. The README's line doesn't trigger
-that.
+protected your PC": click **More info**, then **Run anyway**. This line in PowerShell downloads and
+opens the installer without that warning:
+
+```powershell
+irm https://github.com/issamarida/stickier-notes/releases/latest/download/stickier-notes-setup.exe -OutFile $env:TEMP\stickier-notes-setup.exe; & $env:TEMP\stickier-notes-setup.exe
+```
 
 ## macOS
 
-Tested on macOS 15. The app is signed ad hoc but not notarized by Apple. Installed with the
-README's line it opens normally. If you downloaded the `.dmg` in a browser, macOS blocks the first
-open: on macOS 15 or later, open **System Settings → Privacy & Security** and click **Open
-Anyway**; on older versions, right-click the app and choose **Open**. Or run
-`xattr -dr com.apple.quarantine "/Applications/Stickier Notes.app"`.
+Tested on macOS 15. The app is signed ad hoc but not notarized by Apple, so macOS blocks the first
+open of a `.dmg` downloaded in a browser. The README shows how to allow it. This line in Terminal
+installs the app, or updates it, without that step:
+
+```sh
+curl -fLo /tmp/stickier-notes.dmg https://github.com/issamarida/stickier-notes/releases/latest/download/stickier-notes-macos.dmg && hdiutil attach -nobrowse -quiet -mountpoint /tmp/stickier-notes-dmg /tmp/stickier-notes.dmg && rm -rf "/Applications/Stickier Notes.app" && cp -R "/tmp/stickier-notes-dmg/Stickier Notes.app" /Applications/ && hdiutil detach -quiet /tmp/stickier-notes-dmg
+```
+
+If you already copied the app by hand, `xattr -dr com.apple.quarantine "/Applications/Stickier Notes.app"`
+allows it too.
 
 ## KDE Plasma widget
 
 The widget needs KDE Plasma 6. The Debian, Fedora and Arch packages and the `~/.local` install
-include it. Right-click the desktop, choose **Add Widgets** and search for "Stickier Notes".
+include it. [Add it in three steps](../README.md#put-it-on-your-desktop-as-a-widget).
 
-The widget is also on each release page as `stickier-notes-plasma-widget.plasmoid`, for **Add
-Widgets → Get New → Install Widget From Local File**. It needs the program from a Linux package
+The widget is also on each release page as `stickier-notes-plasma-widget.plasmoid`: right-click
+the desktop, then **Enter Edit Mode → Add or Manage Widgets… → Get New… → Install Widget From Local
+File…**. It needs the program from a Linux package
 or the `~/.local` install (it looks in `~/.local/bin`, not inside an AppImage).
 
 From a clone, `./widget/install.sh` builds the program into `~/.local/bin/stickier-notes` and
 installs the widget for your user, no sudo needed. Run it again after pulling to update.
+
+## Update
+
+Install the new version the same way you installed the first one. Your notes stay where they are.
+A widget that is already on the desktop loads the new version once you log out and back in.
 
 ## Start at login
 
