@@ -871,6 +871,12 @@ impl App {
                 Some('i') => {
                     nw.note.format(note::Format::Italic);
                 }
+                Some('u') => {
+                    nw.note.format(note::Format::Underline);
+                }
+                Some('x') if shift => {
+                    nw.note.format(note::Format::Strike);
+                }
                 Some('z') if shift => nw.note.redo(),
                 Some('z') => nw.note.undo(),
                 Some('y') if !mac => nw.note.redo(),
@@ -1512,6 +1518,7 @@ fn shortcut_letter(event: &KeyEvent) -> Option<char> {
         KeyCode::KeyI => 'i',
         KeyCode::KeyN => 'n',
         KeyCode::KeyQ => 'q',
+        KeyCode::KeyU => 'u',
         KeyCode::KeyV => 'v',
         KeyCode::KeyW => 'w',
         KeyCode::KeyX => 'x',

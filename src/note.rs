@@ -9,7 +9,7 @@
 use crate::format::{self, Doc, Rgb, Style};
 use cosmic_text::{
     Action, Attrs, AttrsList, Buffer, BufferLine, Change, Color, Cursor, Edit, Editor, Family,
-    FontSystem, Metrics, Motion, Selection, Shaping, Weight, Wrap,
+    FontSystem, Metrics, Motion, Selection, Shaping, UnderlineStyle, Weight, Wrap,
 };
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -71,17 +71,21 @@ enum Place {
 pub enum Format {
     Bold,
     Italic,
+    Underline,
+    Strike,
     Size(Option<u8>),
     Color(Option<Rgb>),
     Highlight(Option<Rgb>),
 }
 
 impl Format {
-    /// `on` says whether a toggle (bold, italic) turns on or off.
+    /// `on` says whether a toggle (bold, italic, underline, strike) turns on or off.
     fn apply(self, mut style: Style, on: bool) -> Style {
         match self {
             Format::Bold => style.bold = on,
             Format::Italic => style.italic = on,
+            Format::Underline => style.underline = on,
+            Format::Strike => style.strike = on,
             Format::Size(size) => style.size = size,
             Format::Color(color) => style.color = color,
             Format::Highlight(color) => style.highlight = color,
@@ -207,6 +211,12 @@ impl Note {
         }
         if style.italic {
             attrs = attrs.style(cosmic_text::Style::Italic);
+        }
+        if style.underline {
+            attrs = attrs.underline(UnderlineStyle::Single);
+        }
+        if style.strike {
+            attrs = attrs.strikethrough();
         }
         if let Some(c) = style.color {
             attrs = attrs.color(Color::rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
@@ -628,7 +638,7 @@ impl Note {
         })
     }
 
-    /// What the toolbar shows: bold and italic count as on only when all of the selection is,
+    /// What the toolbar shows: the toggles count as on only when they are for all of the selection,
     /// the rest comes from the start of the selection, or the cursor when nothing is selected.
     pub fn shown_style(&self) -> Style {
         let Some((start, end)) = self.selected() else {
@@ -638,6 +648,8 @@ impl Note {
         let mut style = styles.first().copied().unwrap_or_default();
         style.bold = !styles.is_empty() && styles.iter().all(|s| s.bold);
         style.italic = !styles.is_empty() && styles.iter().all(|s| s.italic);
+        style.underline = !styles.is_empty() && styles.iter().all(|s| s.underline);
+        style.strike = !styles.is_empty() && styles.iter().all(|s| s.strike);
         style
     }
 
@@ -648,6 +660,8 @@ impl Note {
         let on = match format {
             Format::Bold => !shown.bold,
             Format::Italic => !shown.italic,
+            Format::Underline => !shown.underline,
+            Format::Strike => !shown.strike,
             _ => true,
         };
         let Some((start, end)) = self.selected() else {
@@ -1003,6 +1017,62 @@ pub(crate) mod tests {
         // Again on the same selection turns it off.
         assert!(n.format(Format::Bold));
         assert_eq!(n.markdown(), "make this bold");
+    }
+
+    #[test]
+    fn crossing_out_and_underlining_a_selection() {
+        let fs = &mut font_system();
+        let mut n = note(fs, "buy milk");
+        select(&mut n, fs, 0, 4);
+        assert!(n.format(Format::Strike));
+        assert_eq!(n.markdown(), "buy ~~milk~~");
+        assert!(n.shown_style().strike && !n.shown_style().underline);
+        assert!(n.format(Format::Underline));
+        assert_eq!(n.markdown(), "buy <u>~~milk~~</u>");
+        assert!(n.format(Format::Strike));
+        assert_eq!(n.markdown(), "buy <u>milk</u>");
+        n.undo();
+        assert_eq!(n.markdown(), "buy <u>~~milk~~</u>");
+        n.undo();
+        n.undo();
+        assert_eq!(n.markdown(), "buy milk");
+        assert_eq!(n.copy().as_deref(), Some("milk"));
+        // With nothing selected it is for what is typed next, like bold.
+        n.move_cursor(fs, Motion::BufferEnd, false);
+        n.format(Format::Strike);
+        type_str(&mut n, fs, "!");
+        assert_eq!(n.markdown(), "buy milk~~!~~");
+    }
+
+    #[test]
+    fn the_lines_are_drawn_through_and_under_the_text() {
+        let fs = &mut font_system();
+        let drawn = |fs: &mut FontSystem, text: &str| {
+            let mut n = note(fs, text);
+            n.editor().shape_as_needed(fs, true);
+            // A line is the one thing drawn wide and flat.
+            let mut lines = Vec::new();
+            let c = Color::rgb(0, 0, 0);
+            n.editor().draw(
+                fs,
+                &mut cosmic_text::SwashCache::new(),
+                c,
+                c,
+                c,
+                c,
+                |_, y, w, h, _| {
+                    if w > 10 && h <= 2 {
+                        lines.push(y);
+                    }
+                },
+            );
+            lines
+        };
+        assert!(drawn(fs, "milk").is_empty());
+        let (under, through) = (drawn(fs, "<u>milk</u>"), drawn(fs, "~~milk~~"));
+        assert_eq!((under.len(), through.len()), (1, 1));
+        assert!(through[0] < under[0]);
+        assert_eq!(drawn(fs, "<u>~~milk~~</u>").len(), 2);
     }
 
     #[test]
