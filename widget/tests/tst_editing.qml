@@ -218,5 +218,20 @@ Item {
             compare(area.cursorPosition, cursor)
             compare(view.contentY, before)
         }
+
+        function test_typing_is_undone_word_by_word() {
+            open(3)
+            goTo(1)
+            type("one two three")
+            undo()
+            compare(line(1), "lineone two  1")
+            undo()
+            compare(line(1), "lineone  1")
+            redo()
+            compare(line(1), "lineone two  1")
+            undo()
+            undo()
+            compare(line(1), "line 1")
+        }
     }
 }

@@ -623,6 +623,11 @@ PlasmoidItem {
                     }
                     if (note.typing && cursorPosition - (length - note.typingLength) === note.typingAt)
                         Qt.callLater(applyTyping)
+                    // A word is done: the next one undoes separately, like in the app. In a very long
+                    // note a step for each word would slow typing down, so there a pause ends it.
+                    if (keyChange && grew === 1 && length <= history.wordStepsUpTo
+                            && /\s/.test(getText(cursorPosition - 1, cursorPosition)))
+                        Qt.callLater(history.endTyping)
                     Qt.callLater(note.refreshShown)
                 }
                 // This box's own copy function, so a box closing never unsets a newer box's.
@@ -725,6 +730,7 @@ PlasmoidItem {
                     property var redoStack: []
                     property var stable: null   // the box after the last finished change
                     property bool typing: false // inside a run of typing that undoes at once
+                    readonly property int wordStepsUpTo: 20000
 
                     function snapshot() {
                         return { html: area.text, length: area.length }
