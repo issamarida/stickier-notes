@@ -43,29 +43,37 @@ for next time too.
 
 ## Formatting
 
-The bar across the top of a note sets the text size, bold, italic, the text colour, a highlight
-and the colour of the whole note. With text selected it changes that text; with nothing selected
-it applies to what you type next. The note stays a readable Markdown file:
+The bar across the top of a note sets bold, italic, lines (underline and cross out), the text
+size, the text colour, a highlight and the colour of the whole note. With text selected it changes
+that text; with nothing selected it applies to what you type next. The note stays a readable
+Markdown file:
 
 ```markdown
 ---
 color: "#ffd6e7"
 ---
 Shopping list for **Saturday**
-- eggs, *free range*
+- ~~eggs~~, *free range*
 - ==milk== and <span style="color: #c62828">bread</span>
+- <u>before noon</u>
 ```
 
-Bold is `**bold**`, italic `*italic*` and the yellow highlight `==highlight==`. Text colour, size
-and the other highlights are written as `<span style="…">`, and the note's colour as a `color:`
-line at the top. Markdown written by hand opens with the same formatting.
+Bold is `**bold**`, italic `*italic*`, crossed out `~~crossed out~~` and the yellow highlight
+`==highlight==`. Underlined text is `<u>underlined</u>`; text colour, size and the other highlights
+are written as `<span style="…">`, and the note's colour as a `color:` line at the top. Markdown
+written by hand opens with the same formatting.
+
+## Undo
+
+Ctrl+Z takes back typing word by word, and formatting, pastes and the note's colour one at a time.
+The note only scrolls if the change is off screen.
 
 ## Keys
 
-Ctrl (⌘ on macOS) plus: N new note, W close the note, B bold, I italic, Z undo, Shift+Z or Y
-redo, A select all, C/X/V copy, cut, paste, Q quit. Escape closes an open row of choices.
-Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the note and the
-bottom-right corner to resize it.
+Ctrl (⌘ on macOS) plus: N new note, W close the note, B bold, I italic, U underline, Shift+X cross
+out, Z undo, Shift+Z or Y redo, A select all, C/X/V copy, cut, paste, Q quit. Escape closes an open
+row of choices. Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the
+note and the bottom-right corner to resize it.
 
 ## Where notes are kept
 
