@@ -111,18 +111,26 @@ Then open **Stickier Notes** from your applications menu.
 These lines are for Intel and AMD computers. For ARM computers, the AppImage, starting at login,
 updating and uninstalling: [more ways to install](docs/install.md).
 
-## Install as a KDE Plasma widget
+## Put it on your desktop as a widget
 
-Every Linux install above already includes the widget; it needs KDE Plasma 6. Right-click the
-desktop, choose **Add Widgets**, search for "Stickier Notes" and drag it onto the desktop or a
-panel.
+For Linux with KDE Plasma 6. The Linux install above already includes the widget.
 
-The widget saves through the app, so it is just as safe, and its notes are Markdown files too.
-Removing the widget doesn't delete its note. To install the widget on its own:
-[docs/install.md](docs/install.md#kde-plasma-widget).
+| 1 | 2 | 3 |
+|---|---|---|
+| ![The desktop's right-click menu with Enter Edit Mode marked](docs/widget/step-1.png) | ![Add or Manage Widgets marked at the top left of the screen](docs/widget/step-2.png) | ![The widget list with stickier typed in the search box, and an arrow from Stickier Notes to the desktop](docs/widget/step-3.png) |
+| Right-click an empty spot on the desktop and choose **Enter Edit Mode**. | Click **Add or Manage Widgets…** at the top left. | Type **stickier**, then drag **Stickier Notes** onto the desktop. |
 
-Windows and macOS have no desktop widgets you can type into, so there the app's own window is
-the note.
+Click **Exit Edit Mode** at the top right and start typing. If your right-click menu already has
+**Add or Manage Widgets…**, choose it and go straight to step 3. If the widget isn't in the list,
+log out and back in once.
+
+![The Stickier Notes widget on the left and the app's own window on the right, on a KDE Plasma desktop](docs/plasma-desktop.png)
+
+The widget (left) and the app (right) save the same careful way, as Markdown files. Removing the
+widget from the desktop keeps its note.
+
+Windows and macOS have no desktop widgets you can type into, so there the app's own window is the
+note.
 
 ## More
 

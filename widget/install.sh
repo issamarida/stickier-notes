@@ -24,5 +24,5 @@ if kpackagetool6 --type Plasma/Applet --show "$id" >/dev/null 2>&1; then
     echo "Widget updated. Restart Plasma to load the new version: systemctl --user restart plasma-plasmashell"
 else
     kpackagetool6 --type Plasma/Applet --install "$stage/package"
-    echo "Widget installed. Right-click the desktop, choose Add Widgets, and search for Stickier Notes."
+    echo "Widget installed. Right-click the desktop, choose Enter Edit Mode, then Add or Manage Widgets, and search for Stickier Notes."
 fi
