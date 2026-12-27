@@ -28,7 +28,7 @@ test("reads Qt's HTML", () => {
 
 test("the wire format matches the Rust side", () => {
     // The same note as src/format.rs's `wire_matches_the_widget` test.
-    const wire = "#d3ecff\u001e\u001fplain \u001eb\u001fbold\u001e\u001f\n\u001ei,s20,c#c62828,h#ffd54f\u001fx"
+    const wire = "#d3ecff\u001e\u001fplain \u001eb\u001fbold\u001e\u001f\n\u001ei,u,x,s20,c#c62828,h#ffd54f\u001fx"
     const { color, pieces } = rt.fromWire(wire)
     assert.equal(color, "#d3ecff")
     assert.equal(rt.toWire(color, pieces), wire)
@@ -50,6 +50,9 @@ test("toHtml then fromHtml gives the same pieces", () => {
         { text: "B", style: style({ b: true, i: true }) },
         { text: "\n\n<&>", style: style({}) },
         { text: "big", style: style({ s: 26, h: "#b9f6ca" }) },
+        { text: "under", style: style({ u: true }) },
+        { text: "out", style: style({ x: true, c: "#c62828" }) },
+        { text: "both", style: style({ u: true, x: true }) },
         { text: "\n", style: style({}) },
     ])
     assert.deepEqual(rt.fromHtml(rt.toHtml(pieces), ""), pieces)
@@ -64,6 +67,23 @@ test("bold on a selection, and off again when all of it is bold", () => {
     assert.equal(shown.b, true)
     pieces = rt.restyle(pieces, 10, 14, rt.changeFor("bold", null, shown))
     assert.equal(rt.toWire("", pieces), "\u001e\u001fmake this bold")
+})
+
+test("crossing out and underlining switch on and off separately", () => {
+    let pieces = rt.fromWire("\u001e\u001fbuy milk").pieces
+    const press = (kind) => {
+        pieces = rt.restyle(pieces, 4, 8, rt.changeFor(kind, null, rt.shownStyle(pieces, 4, 8)))
+        return rt.toWire("", pieces)
+    }
+    assert.equal(press("strike"), "\u001e\u001fbuy \u001ex\u001fmilk")
+    assert.equal(press("underline"), "\u001e\u001fbuy \u001eu,x\u001fmilk")
+    assert.equal(press("strike"), "\u001e\u001fbuy \u001eu\u001fmilk")
+    assert.equal(press("underline"), "\u001e\u001fbuy milk")
+})
+
+test("pasted underlined and crossed-out text keeps its lines", () => {
+    const pieces = rt.fromHtml("<html><body><p><u>a</u><s>b</s><del>c</del><a style='text-decoration:underline'>d</a></p></body></html>", "")
+    assert.equal(rt.toWire("", pieces), "\u001eu\u001fa\u001ex\u001fbc\u001eu\u001fd")
 })
 
 test("a partly bold selection becomes all bold", () => {

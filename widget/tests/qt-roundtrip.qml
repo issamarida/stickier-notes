@@ -25,6 +25,7 @@ ApplicationWindow {
         "\u001e\u001f<b>not bold</b> & \"quotes\" 'single'",
         "\u001eh#ffd54f\u001f  highlighted spaces  \u001e\u001f\n\u001es13\u001fsmall\u001e\u001f \u001es26\u001fhuge",
         "\u001e\u001fمرحبا 🙂 ünïcödé",
+        "\u001eu\u001funder\u001ex\u001fout\u001eb,u,x\u001fboth\u001e\u001f plain",
         "\u001ec#1565c0\u001fblue\u001e\u001f\n\u001ec#1565c0\u001fstill blue",
         "",
         "\u001e\u001f\n",
