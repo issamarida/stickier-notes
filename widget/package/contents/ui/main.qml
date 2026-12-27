@@ -385,7 +385,7 @@ PlasmoidItem {
                     }
                 }
                 ToolbarButton {
-                    tip: "Underline or cross out"
+                    tip: "Underline (Ctrl+U) or cross out (Ctrl+Shift+X)"
                     checked: note.openTool === "lines" || note.shown.u || note.shown.x
                     onClicked: note.openTool = note.openTool === "lines" ? "" : "lines"
                     QQC2.Label {
@@ -738,11 +738,20 @@ PlasmoidItem {
                     } else if (event.matches(StandardKey.Redo)) {
                         history.redo()
                         event.accepted = true
+                    } else if (ctrl && event.isAutoRepeat && [Qt.Key_B, Qt.Key_I, Qt.Key_U, Qt.Key_X].includes(event.key)) {
+                        // Held down, these would switch the style on and off again and again.
+                        event.accepted = true
                     } else if (ctrl && event.key === Qt.Key_B) {
                         note.format("bold")
                         event.accepted = true
                     } else if (ctrl && event.key === Qt.Key_I) {
                         note.format("italic")
+                        event.accepted = true
+                    } else if (ctrl && event.key === Qt.Key_U) {
+                        note.format("underline")
+                        event.accepted = true
+                    } else if (ctrl && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_X) {
+                        note.format("strike")
                         event.accepted = true
                     } else if (event.matches(StandardKey.Paste)) {
                         // A paste is checked whole, like one from the menu.
