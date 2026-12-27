@@ -25,6 +25,7 @@ PlasmoidItem {
     readonly property color textColor: "#202020"
     readonly property string noteColorHex: RT.wireColor(text)
     readonly property color noteColor: noteColorHex !== "" ? noteColorHex : defaultNoteColor
+    readonly property var lines: ["underline", "strike"]
     readonly property var sizes: [13, 0, 20, 26]
     readonly property var textColors: ["", "#c62828", "#e65100", "#2e7d32", "#1565c0", "#6a1b9a", "#757575"]
     readonly property var highlights: ["", "#ffd54f", "#b9f6ca", "#ffb3d9", "#b3e5fc", "#e1bee7"]
@@ -268,7 +269,7 @@ PlasmoidItem {
         color: root.noteColor
         radius: Kirigami.Units.cornerRadius
 
-        // The tool whose row of choices is open: "size", "color", "highlight", "note" or "".
+        // The tool whose row of choices is open: "lines", "size", "color", "highlight", "note" or "".
         property string openTool: ""
         // What the toolbar shows: the style at the cursor, or of the selection.
         property var shown: RT.plain()
@@ -333,6 +334,8 @@ PlasmoidItem {
                 area.history.beginOwnChange(null)
                 root.setNoteColor(value)
                 area.history.endOwnChange()
+            } else if (tool === "lines") {
+                format(value)
             } else {
                 format(tool, value)
             }
@@ -378,6 +381,20 @@ PlasmoidItem {
                         font.family: inter.font.family
                         font.bold: true
                         font.italic: true
+                        font.pixelSize: 15
+                    }
+                }
+                ToolbarButton {
+                    tip: "Underline or cross out"
+                    checked: note.openTool === "lines" || note.shown.u || note.shown.x
+                    onClicked: note.openTool = note.openTool === "lines" ? "" : "lines"
+                    QQC2.Label {
+                        anchors.centerIn: parent
+                        text: "S"
+                        color: root.textColor
+                        font.family: inter.font.family
+                        font.underline: true
+                        font.strikeout: true
                         font.pixelSize: 15
                     }
                 }
@@ -886,7 +903,8 @@ PlasmoidItem {
         Rectangle {
             id: choices
             visible: note.openTool !== ""
-            readonly property var values: note.openTool === "size" ? root.sizes
+            readonly property var values: note.openTool === "lines" ? root.lines
+                : note.openTool === "size" ? root.sizes
                 : note.openTool === "color" ? root.textColors
                 : note.openTool === "highlight" ? root.highlights
                 : root.noteColors
@@ -894,7 +912,7 @@ PlasmoidItem {
                 : note.openTool === "color" ? note.shown.c
                 : note.openTool === "highlight" ? note.shown.h
                 : root.noteColorHex
-            readonly property int toolIndex: ["size", "color", "highlight", "note"].indexOf(note.openTool) + 2
+            readonly property int toolIndex: ["lines", "size", "color", "highlight", "note"].indexOf(note.openTool) + 2
             x: Math.max(0, Math.min(4 + 28 * toolIndex, note.width - width - 4))
             y: toolbar.height - 2
             width: 12 + 28 * values.length - 4
@@ -913,7 +931,11 @@ PlasmoidItem {
                         required property var modelData
                         width: 24
                         height: 24
-                        readonly property bool isCurrent: modelData === choices.current
+                        // Underline and cross out can both be on.
+                        readonly property bool isCurrent: note.openTool === "lines"
+                            ? (modelData === "underline" ? note.shown.u : note.shown.x)
+                            : modelData === choices.current
+                        readonly property bool isLetter: note.openTool === "lines" || note.openTool === "size"
 
                         Rectangle {
                             anchors.fill: parent
@@ -921,11 +943,13 @@ PlasmoidItem {
                             radius: 6
                             color: Qt.rgba(0, 0, 0, swatchMouse.containsMouse ? 0.08 : 0)
                         }
-                        // Sizes: an "A" at that size.
+                        // A letter that shows the choice: underlined, crossed out or that size.
                         QQC2.Label {
-                            visible: note.openTool === "size"
+                            visible: parent.isLetter
                             anchors.centerIn: parent
-                            text: "A"
+                            text: note.openTool === "size" ? "A" : modelData === "underline" ? "U" : "S"
+                            font.underline: modelData === "underline"
+                            font.strikeout: modelData === "strike"
                             color: root.textColor
                             font.family: inter.font.family
                             font.pixelSize: typeof modelData === "number" ? modelData : 16
@@ -941,7 +965,7 @@ PlasmoidItem {
                         }
                         // Colours: a dot, ringed when it's the current one.
                         Rectangle {
-                            visible: note.openTool !== "size"
+                            visible: !parent.isLetter
                             anchors.centerIn: parent
                             width: 18
                             height: 18
