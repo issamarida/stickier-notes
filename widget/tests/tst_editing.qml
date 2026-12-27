@@ -258,5 +258,78 @@ Item {
             undo()
             compare(line(1), "lineabc 1")
         }
+
+        function test_undo_takes_back_the_note_colour() {
+            open(60)
+            goTo(5)
+            type("abc")
+            pause()
+            const before = view.contentY
+            w.box.chooseFor("note", "#ffd6e7")
+            compare(w.noteColorHex, "#ffd6e7")
+            undo()
+            compare(w.noteColorHex, "")
+            compare(line(5), "lineabc 5")
+            compare(view.contentY, before)
+            redo()
+            compare(w.noteColorHex, "#ffd6e7")
+            tryVerify(() => w.disk.startsWith("#ffd6e7"))
+            undo()
+            undo()
+            compare(line(5), "line 5")
+            compare(w.noteColorHex, "")
+        }
+
+        function test_typing_after_a_paste_is_a_step_of_its_own() {
+            open(3)
+            area.select(startOf(0), startOf(0) + 4)
+            area.copy()
+            goTo(1)
+            keyClick(Qt.Key_V, Qt.ControlModifier)
+            settle()
+            type("ab")
+            compare(line(1), "linelineab 1")
+            undo()
+            compare(line(1), "lineline 1")
+            compare(area.cursorPosition, startOf(1) + 8)
+            undo()
+            compare(line(1), "line 1")
+        }
+
+        function test_undo_of_formatting_taller_than_the_note_does_not_scroll_data() {
+            return [{ tag: "lines 2 to 55", from: 2, to: 55 }, { tag: "everything", from: 0, to: 59 }]
+        }
+        function test_undo_of_formatting_taller_than_the_note_does_not_scroll(data) {
+            open(60)
+            goTo(2)
+            area.select(startOf(data.from), startOf(data.to) + 6)
+            settle()
+            view.contentY = 100
+            settle()
+            keyClick(Qt.Key_B, Qt.ControlModifier)
+            settle()
+            undo()
+            compare(view.contentY, 100)
+            keyClick(Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
+            settle()
+            compare(view.contentY, 100)
+        }
+
+        function test_undo_reaches_back_hundreds_of_words() {
+            open(1)
+            goTo(0)
+            for (let i = 0; i < 230; i++) {
+                keyClick(Qt.Key_A)
+                keyClick(Qt.Key_Space)
+                wait(0)
+            }
+            settle()
+            for (let i = 0; i < 240; i++) {
+                keyClick(Qt.Key_Z, Qt.ControlModifier)
+                wait(0)
+            }
+            compare(text(), "line 0")
+        }
+
     }
 }

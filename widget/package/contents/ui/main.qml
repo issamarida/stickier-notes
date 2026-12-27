@@ -328,7 +328,11 @@ PlasmoidItem {
         function chooseFor(tool, value) {
             if (tool === "note") {
                 openTool = ""
+                if (!root.loaded || value === root.noteColorHex)
+                    return
+                area.history.beginOwnChange(null)
                 root.setNoteColor(value)
+                area.history.endOwnChange()
             } else {
                 format(tool, value)
             }
@@ -503,6 +507,14 @@ PlasmoidItem {
                         view.contentY = bottom - view.height
                 }
 
+                // Scrolls to the text between `from` and `to`, unless some of it is on screen.
+                function showRange(from, to) {
+                    const view = scroller.contentItem
+                    const last = positionToRectangle(to)
+                    if (positionToRectangle(from).y >= view.contentY + view.height || last.y + last.height <= view.contentY)
+                        showCursor()
+                }
+
                 // The note's text from what the box shows.
                 // Returns false when it has to wait: a paste during a word being composed left
                 // characters in the box that are only removed once the word is committed
@@ -578,6 +590,7 @@ PlasmoidItem {
                         return
                     show(RT.fromHtml(text, root.textColor), cursorPosition, cursorPosition)
                     history.moved()
+                    history.endTyping()
                 }
 
                 // Removes characters Qt can't write out as HTML (a U+FFFC with no object makes
@@ -736,7 +749,7 @@ PlasmoidItem {
                     readonly property int wordStepsUpTo: 20000
 
                     function snapshot() {
-                        return { html: area.text, length: area.length }
+                        return { html: area.text, length: area.length, color: root.noteColorHex }
                     }
                     function reset() {
                         undoStack = []
@@ -744,17 +757,17 @@ PlasmoidItem {
                         typing = false
                         stable = snapshot()
                     }
-                    // `where` is {end}: the cursor right after an edit, or {from, to}: the text
-                    // that was formatted.
+                    // `where` is {end}: the cursor right after an edit, {from, to}: the text that
+                    // was formatted, or null: the note's colour, which is nowhere in the text.
                     function remember(state, where) {
                         if (!state)
                             return
                         undoStack.push({ state: state, where: where })
-                        // At most 200 steps, and at most about 16 MB of them in a long note.
+                        // At most 1000 steps, and at most about 16 MB of them in a long note.
                         let size = 0
                         for (const s of undoStack)
                             size += s.state.html.length
-                        while (undoStack.length > 1 && (undoStack.length > 200 || size > 8000000))
+                        while (undoStack.length > 1 && (undoStack.length > 1000 || size > 8000000))
                             size -= undoStack.shift().state.html.length
                         redoStack = []
                     }
@@ -788,7 +801,7 @@ PlasmoidItem {
                             && !!last && last.where.end === area.cursorPosition)
                     }
                     function cursorMoved() {
-                        if (!continues())
+                        if (!area.inputMethodComposing && !continues())
                             endTyping()
                     }
                     // The run of typing now ends at the cursor.
@@ -806,16 +819,24 @@ PlasmoidItem {
                     // Shows `state` with the cursor at `end`, or the text `where` selected.
                     function restore(state, where, end) {
                         note.typing = null
+                        root.setNoteColor(state.color)
+                        if (!where) {
+                            stable = state
+                            return
+                        }
                         area.keepView(() => {
                             area.settingText = true
                             area.text = state.html
                             area.settingText = false
-                            if (where && where.to !== undefined)
+                            if (where.to !== undefined)
                                 area.select(where.from, where.to)
                             else
                                 area.cursorPosition = Math.max(0, Math.min(end, area.length))
                         })
-                        area.showCursor()
+                        if (where.to !== undefined)
+                            area.showRange(where.from, where.to)
+                        else
+                            area.showCursor()
                         stable = state
                         area.sync()
                         note.refreshShown()
