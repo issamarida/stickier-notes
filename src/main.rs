@@ -782,8 +782,7 @@ impl App {
     }
 
     fn handle_key(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: KeyEvent) {
-        // Held keys repeat; a held Ctrl+Q must not count as closing twice.
-        if event.state != ElementState::Pressed || event.repeat {
+        if event.state != ElementState::Pressed {
             return;
         }
         let mods = self.modifiers;
@@ -792,6 +791,9 @@ impl App {
         } else {
             mods.control_key()
         };
+        if event.repeat && !repeats(&event.logical_key, command, shortcut_letter(&event)) {
+            return;
+        }
         // The key that jumps by word: Option on macOS, Ctrl elsewhere.
         let word = if cfg!(target_os = "macos") {
             mods.alt_key()
@@ -1478,6 +1480,17 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// Whether holding a key down does it again and again: typing, deleting and moving do. Of the
+/// Ctrl/Cmd shortcuts only undo, redo and paste do; a held Ctrl+Q must not count as closing
+/// twice, nor a held Ctrl+W close every note. A held Escape only closes the open row of choices.
+fn repeats(key: &Key, command: bool, shortcut: Option<char>) -> bool {
+    match key {
+        Key::Character(_) if command => matches!(shortcut, Some('z' | 'y' | 'v')),
+        Key::Named(NamedKey::Escape) => false,
+        _ => true,
+    }
+}
+
 /// The letter of a Ctrl/Cmd shortcut. On layouts without Latin letters (Russian, Greek,
 /// Arabic…) the key's position decides, so Ctrl+C still copies.
 fn shortcut_letter(event: &KeyEvent) -> Option<char> {
@@ -1574,5 +1587,26 @@ fn main() {
     }
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("stopped with an error: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holding_a_key_repeats_edits_but_never_closes_or_toggles() {
+        let letter = |c: &str| Key::Character(c.into());
+        for named in [NamedKey::Backspace, NamedKey::Delete, NamedKey::ArrowLeft] {
+            assert!(repeats(&Key::Named(named), false, None));
+            assert!(repeats(&Key::Named(named), true, None));
+        }
+        assert!(repeats(&letter("q"), false, Some('q')));
+        for c in ["z", "y", "v"] {
+            assert!(repeats(&letter(c), true, c.chars().next()));
+        }
+        for c in ["q", "w", "n", "b", "i", "x"] {
+            assert!(!repeats(&letter(c), true, c.chars().next()));
+        }
     }
 }
