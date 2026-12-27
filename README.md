@@ -1,13 +1,17 @@
 # Stickier Notes
 
-Fast, safe sticky notes for macOS, Windows and Linux, written in Rust. Your notes are plain
-Markdown files, saved as you type and never overwritten by accident.
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/stickier-still.webp">
+  <img src="docs/stickier.webp" width="960" alt="A ten-second comic. The old sticky note, a villain with a top hat and a curly moustache, hangs on a classroom chalkboard and laughs: I'll lose all your notes! His glue starts to peel. Uh-oh. He falls, screaming, head first into the bin. Clang! A pink hero note splats onto the board in his place and stays there. A far too realistic close-up of his handsome, sticky face: he does not peel. BOOM! Sticky notes just got stickier!!">
+</picture>
 
-![Typing a shopping list into a note, making words bold, italic, highlighted, red and large, then turning the note pink](docs/demo.gif)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/features-still.webp">
+  <img src="docs/features.webp" width="960" alt="Real recordings of the app, with the hero cheering it on: crossing a line out, making text big, red and highlighted, undo going back to the change in place of the bottom of the note, and the widget on a desktop.">
+</picture>
 
-![The Stickier Notes widget (left) and the app's own note window (right) on a KDE Plasma desktop](docs/plasma-desktop.png)
-
-The KDE Plasma widget (left) and the app's own window (right).
+Fast, safe sticky notes for **Windows, macOS and Linux**. They save as you type, open in a blink,
+and never fall off.
 
 ## Why Stickier Notes
 
