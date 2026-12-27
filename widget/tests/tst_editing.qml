@@ -202,5 +202,21 @@ Item {
             compare(line(36), "lineline 36")
             compare(view.contentY, before)
         }
+
+        // The note was changed by a sync tool or another program.
+        function test_a_change_on_disk_keeps_your_place() {
+            open(60)
+            goTo(30)
+            type("x")
+            tryVerify(() => w.disk.includes("linex 30") && !w.isDirty() && !w.saving)
+            const [cursor, before] = [area.cursorPosition, view.contentY]
+            w.disk += "\nadded elsewhere"
+            w.version += 1
+            w.load()
+            tryVerify(() => text().endsWith("added elsewhere"))
+            settle()
+            compare(area.cursorPosition, cursor)
+            compare(view.contentY, before)
+        }
     }
 }
