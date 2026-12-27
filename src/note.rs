@@ -42,6 +42,8 @@ struct UndoEntry {
     before: Region,
     /// How many lines the note had before it, to find the touched lines after it.
     lines_before: usize,
+    /// The text a formatting step changed; undo and redo go there and select it.
+    formatted: Option<(Cursor, Cursor)>,
 }
 
 struct RedoEntry {
@@ -49,6 +51,7 @@ struct RedoEntry {
     before: Region,
     after: Region,
     lines_before: usize,
+    formatted: Option<(Cursor, Cursor)>,
 }
 
 /// A toolbar or shortcut action on the selection, or on what is typed next.
@@ -403,6 +406,7 @@ impl Note {
             at: now,
             before,
             lines_before,
+            formatted: None,
         });
     }
 
@@ -667,6 +671,7 @@ impl Note {
             at: Instant::now(),
             before,
             lines_before,
+            formatted: Some((start, end)),
         });
         self.redo.clear();
         self.revision += 1;
@@ -687,6 +692,22 @@ impl Note {
         Some(text)
     }
 
+    /// After an undo or redo: puts the cursor at the change and makes the next redraw scroll to
+    /// it if it is off screen. The editor moves the cursor to a change it applies, but only
+    /// scrolls after a move it was told about.
+    fn go_to_change(&mut self, formatted: Option<(Cursor, Cursor)>) {
+        let cursor = match formatted {
+            Some((start, end)) => {
+                self.editor.set_selection(Selection::Normal(start));
+                end
+            }
+            None => self.editor.cursor(),
+        };
+        self.editor
+            .set_cursor(Cursor::new(cursor.line, cursor.index + 1));
+        self.editor.set_cursor(cursor);
+    }
+
     pub fn undo(&mut self) {
         let Some(entry) = self.undo.pop() else { return };
         self.typing = None;
@@ -700,11 +721,13 @@ impl Note {
         self.editor.set_selection(Selection::None);
         self.editor.apply_change(&reverse);
         self.restore(&entry.before);
+        self.go_to_change(entry.formatted);
         self.redo.push(RedoEntry {
             change: entry.change,
             before: entry.before,
             after,
             lines_before: entry.lines_before,
+            formatted: entry.formatted,
         });
         self.revision += 1;
     }
@@ -717,12 +740,14 @@ impl Note {
         self.editor.set_selection(Selection::None);
         self.editor.apply_change(&entry.change);
         self.restore(&entry.after);
+        self.go_to_change(entry.formatted);
         self.undo.push(UndoEntry {
             change: entry.change,
             kind: EditKind::Other,
             at: Instant::now(),
             before: entry.before,
             lines_before: entry.lines_before,
+            formatted: entry.formatted,
         });
         self.revision += 1;
     }
@@ -1076,5 +1101,70 @@ pub(crate) mod tests {
         let mut n = note(fs, "");
         n.paste("a\u{1e}b\u{1f}c");
         assert_eq!(n.text(), "abc");
+    }
+
+    /// The first and last line on screen, after what a redraw does.
+    fn shown_lines(n: &mut Note, fs: &mut FontSystem) -> (usize, usize) {
+        n.editor().shape_as_needed(fs, true);
+        n.editor().with_buffer(|b| {
+            let lines: Vec<usize> = b.layout_runs().map(|r| r.line_i).collect();
+            (lines[0], lines[lines.len() - 1])
+        })
+    }
+
+    fn sixty_lines(fs: &mut FontSystem) -> Note {
+        let lines: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        note(fs, &lines.join("\n"))
+    }
+
+    #[test]
+    fn undo_and_redo_scroll_to_the_change() {
+        let fs = &mut font_system();
+        let mut n = sixty_lines(fs);
+        n.move_cursor(fs, Motion::BufferStart, false);
+        type_str(&mut n, fs, "abc");
+        n.move_cursor(fs, Motion::BufferEnd, false);
+        assert_eq!(shown_lines(&mut n, fs).1, 59);
+        n.undo();
+        assert_eq!(shown_lines(&mut n, fs).0, 0);
+        n.move_cursor(fs, Motion::BufferEnd, false);
+        shown_lines(&mut n, fs);
+        n.redo();
+        assert_eq!(shown_lines(&mut n, fs).0, 0);
+    }
+
+    #[test]
+    fn undo_and_redo_of_formatting_go_to_the_text_and_select_it() {
+        let fs = &mut font_system();
+        let mut n = sixty_lines(fs);
+        n.editor().set_cursor(Cursor::new(30, 0));
+        for _ in 0..4 {
+            n.move_cursor(fs, Motion::Right, true);
+        }
+        n.format(Format::Bold);
+        n.move_cursor(fs, Motion::BufferStart, false);
+        assert_eq!(shown_lines(&mut n, fs).0, 0);
+        n.undo();
+        let (first, last) = shown_lines(&mut n, fs);
+        assert!((first..=last).contains(&30), "shows {first} to {last}");
+        assert_eq!(n.copy().as_deref(), Some("line"));
+        assert!(!n.shown_style().bold);
+        n.redo();
+        assert_eq!(n.copy().as_deref(), Some("line"));
+        assert!(n.shown_style().bold);
+    }
+
+    #[test]
+    fn undo_does_not_scroll_when_the_change_is_on_screen() {
+        let fs = &mut font_system();
+        let mut n = sixty_lines(fs);
+        n.editor().set_cursor(Cursor::new(30, 0));
+        let before = shown_lines(&mut n, fs);
+        n.editor().set_cursor(Cursor::new(25, 0));
+        type_str(&mut n, fs, "abc");
+        n.editor().set_cursor(Cursor::new(28, 0));
+        assert_eq!(shown_lines(&mut n, fs), before);
+        n.undo();
+        assert_eq!(shown_lines(&mut n, fs), before);
     }
 }
