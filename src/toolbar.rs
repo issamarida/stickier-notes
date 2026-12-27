@@ -1,5 +1,6 @@
-//! The formatting toolbar across the top of a note: bold, italic, text size, text colour,
-//! highlight and the note's colour. Sizes and colours open a row of choices under the bar.
+//! The formatting toolbar across the top of a note: bold, italic, lines (underline and cross
+//! out), text size, text colour, highlight and the note's colour. Lines, sizes and colours open a
+//! row of choices under the bar.
 //!
 //! The KDE widget offers the same choices (widget/package/contents/ui/main.qml); keep the
 //! two lists in step.
@@ -7,7 +8,9 @@
 use crate::format::{DEFAULT_HIGHLIGHT, Rgb, Style};
 use crate::note::{self, Format};
 use crate::render::{Canvas, Clip};
-use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, Weight};
+use cosmic_text::{
+    Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, UnderlineStyle, Weight,
+};
 use winit::dpi::PhysicalPosition;
 
 /// The note's colour when it has none of its own.
@@ -23,6 +26,10 @@ const CHOICE: f64 = 24.0;
 const CHOICE_STEP: f64 = 28.0;
 const POPUP_PAD: f64 = 6.0;
 
+/// The choices of `Tool::Lines`: underline and cross out. Both can be on at once.
+const UNDERLINE: u32 = 0;
+const STRIKE: u32 = 1;
+pub const LINES: [Option<u32>; 2] = [Some(UNDERLINE), Some(STRIKE)];
 pub const SIZES: [Option<u32>; 4] = [Some(13), None, Some(20), Some(26)];
 pub const TEXT_COLORS: [Option<u32>; 7] = [
     None,
@@ -56,15 +63,17 @@ pub const NOTE_COLORS: [Option<u32>; 8] = [
 pub enum Tool {
     Bold,
     Italic,
+    Lines,
     Size,
     TextColor,
     Highlight,
     NoteColor,
 }
 
-pub const TOOLS: [Tool; 6] = [
+pub const TOOLS: [Tool; 7] = [
     Tool::Bold,
     Tool::Italic,
+    Tool::Lines,
     Tool::Size,
     Tool::TextColor,
     Tool::Highlight,
@@ -83,6 +92,7 @@ impl Tool {
     pub fn choices(self) -> &'static [Option<u32>] {
         match self {
             Tool::Bold | Tool::Italic => &[],
+            Tool::Lines => &LINES,
             Tool::Size => &SIZES,
             Tool::TextColor => &TEXT_COLORS,
             Tool::Highlight => &HIGHLIGHTS,
@@ -94,6 +104,8 @@ impl Tool {
         match self {
             Tool::Bold => Command::Format(Format::Bold),
             Tool::Italic => Command::Format(Format::Italic),
+            Tool::Lines if choice == Some(UNDERLINE) => Command::Format(Format::Underline),
+            Tool::Lines => Command::Format(Format::Strike),
             Tool::Size => Command::Format(Format::Size(choice.map(|s| s as u8))),
             Tool::TextColor => Command::Format(Format::Color(choice)),
             Tool::Highlight => Command::Format(Format::Highlight(choice)),
@@ -101,15 +113,18 @@ impl Tool {
         }
     }
 
-    /// The choice that matches what is shown now, to ring it in the row.
-    fn current(self, style: Style, note_color: Option<Rgb>) -> Option<u32> {
-        match self {
-            Tool::Bold | Tool::Italic => None,
-            Tool::Size => style.size.map(u32::from),
-            Tool::TextColor => style.color,
-            Tool::Highlight => style.highlight,
-            Tool::NoteColor => note_color,
-        }
+    /// Whether `choice` matches what is shown now, to mark it in the row.
+    fn is_current(self, choice: Option<u32>, style: Style, note_color: Option<Rgb>) -> bool {
+        choice
+            == match self {
+                Tool::Bold | Tool::Italic => return false,
+                Tool::Lines if choice == Some(UNDERLINE) => return style.underline,
+                Tool::Lines => return style.strike,
+                Tool::Size => style.size.map(u32::from),
+                Tool::TextColor => style.color,
+                Tool::Highlight => style.highlight,
+                Tool::NoteColor => note_color,
+            }
     }
 }
 
@@ -146,6 +161,9 @@ pub struct Toolbar {
     scale: f64,
     bold: Buffer,
     italic: Buffer,
+    lines: Buffer,
+    underline: Buffer,
+    strike: Buffer,
     size: Buffer,
     letter: Buffer,
     marker: Buffer,
@@ -205,6 +223,21 @@ impl Toolbar {
                     .weight(Weight::BOLD),
                 size,
             ),
+            lines: label(
+                fs,
+                "S",
+                &note::attrs()
+                    .underline(UnderlineStyle::Single)
+                    .strikethrough(),
+                size,
+            ),
+            underline: label(
+                fs,
+                "U",
+                &note::attrs().underline(UnderlineStyle::Single),
+                size,
+            ),
+            strike: label(fs, "S", &note::attrs().strikethrough(), size),
             size: label(fs, "Aa", &plain, size),
             letter: label(fs, "A", &bold, size),
             marker: label(fs, "ab", &plain, size),
@@ -285,6 +318,7 @@ impl Toolbar {
             let on = match tool {
                 Tool::Bold => style.bold,
                 Tool::Italic => style.italic,
+                Tool::Lines => style.underline || style.strike || open == Some(tool),
                 _ => open == Some(tool),
             };
             let shade = if on {
@@ -304,6 +338,7 @@ impl Toolbar {
             match tool {
                 Tool::Bold => draw_label(&mut self.bold, fs, swash, canvas, r, ink, clip),
                 Tool::Italic => draw_label(&mut self.italic, fs, swash, canvas, r, ink, clip),
+                Tool::Lines => draw_label(&mut self.lines, fs, swash, canvas, r, ink, clip),
                 Tool::Size => draw_label(&mut self.size, fs, swash, canvas, r, ink, clip),
                 Tool::TextColor => {
                     let up = Rect {
@@ -387,7 +422,6 @@ impl Toolbar {
         canvas.round_rect(x, y + s, w, h, radius, Color::rgba(0, 0, 0, 0x22), clip);
         canvas.round_rect(x, y, w, h, radius, Color::rgb(0xfd, 0xfd, 0xfb), clip);
         canvas.round_ring(x, y, w, h, radius, 1.0, Color::rgba(0, 0, 0, 0x30), clip);
-        let current = tool.current(style, note_color);
         let ink = rgb_color(DEFAULT_TEXT);
         for (j, &choice) in tool.choices().iter().enumerate() {
             let r = self.choice_rect(tool, width, j);
@@ -404,9 +438,10 @@ impl Toolbar {
                     clip,
                 );
             }
+            let current = tool.is_current(choice, style, note_color);
             match tool {
-                Tool::Size => {
-                    if choice == current {
+                Tool::Lines | Tool::Size => {
+                    if current {
                         canvas.round_rect(
                             cx,
                             cy,
@@ -417,7 +452,12 @@ impl Toolbar {
                             clip,
                         );
                     }
-                    draw_label(&mut self.samples[j], fs, swash, canvas, r, ink, clip);
+                    let sample = match (tool, choice) {
+                        (Tool::Size, _) => &mut self.samples[j],
+                        (_, Some(UNDERLINE)) => &mut self.underline,
+                        _ => &mut self.strike,
+                    };
+                    draw_label(sample, fs, swash, canvas, r, ink, clip);
                 }
                 _ => {
                     let d = self.px(18.0) as f32;
@@ -445,7 +485,7 @@ impl Toolbar {
                             );
                         }
                     }
-                    if choice == current {
+                    if current {
                         let g = self.px(3.0) as f32;
                         canvas.round_ring(
                             sx - g,
@@ -467,6 +507,30 @@ impl Toolbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tools_leave_room_for_the_close_button_in_the_smallest_note() {
+        let bar = Toolbar::new(&mut crate::note::tests::font_system(), 1.0);
+        let last = bar.tool_rect(TOOLS.len() - 1);
+        assert!(last.x + last.w <= (crate::MIN_SIZE.0 - crate::CLOSE_WIDTH) as i32);
+    }
+
+    #[test]
+    fn underline_and_cross_out_can_both_be_on() {
+        let style = Style {
+            underline: true,
+            strike: true,
+            ..Style::PLAIN
+        };
+        for choice in LINES {
+            assert!(Tool::Lines.is_current(choice, style, None));
+            assert!(!Tool::Lines.is_current(choice, Style::PLAIN, None));
+        }
+        assert_eq!(
+            LINES.map(|choice| Tool::Lines.command(choice)),
+            [Format::Underline, Format::Strike].map(Command::Format)
+        );
+    }
 
     #[test]
     fn every_tool_and_choice_can_be_hit_and_rows_stay_in_the_window() {
