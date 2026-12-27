@@ -665,11 +665,7 @@ PlasmoidItem {
                 // Room for the scroll bar, which is drawn over the note's right edge.
                 rightPadding: Kirigami.Units.largeSpacing + 8
                 background: null
-                // Keeps the cursor where it was when an edit made elsewhere is loaded.
-                property int lastCursor: 0
                 onCursorPositionChanged: {
-                    if (!root.replacing)
-                        lastCursor = cursorPosition
                     // Moving away drops a style chosen for typing; typing itself doesn't.
                     if (note.typing && length === note.typingLength && cursorPosition !== note.typingAt)
                         note.typing = null
@@ -679,9 +675,14 @@ PlasmoidItem {
                 onSelectionEndChanged: Qt.callLater(note.refreshShown)
                 Connections {
                     target: root
+                    // Keeps the cursor and the view where they were when an edit made elsewhere
+                    // is loaded.
                     function onReplacedFromDisk() {
-                        area.showNote()
-                        area.cursorPosition = Math.min(area.lastCursor, area.length)
+                        const cursor = area.cursorPosition
+                        area.keepView(() => {
+                            area.showNote()
+                            area.cursorPosition = Math.min(cursor, area.length)
+                        })
                     }
                 }
                 // Picks up edits made elsewhere (a text editor, a sync tool) when you click back in.
