@@ -13,6 +13,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  widget:
+    name: KDE widget
+    runs-on: ubuntu-latest
+    # Ubuntu's Qt is older than Plasma 6.8's.
+    container: archlinux:latest
+    steps:
+      - name: Install Qt and Kirigami
+        run: pacman -Syu --noconfirm --needed git nodejs qt6-declarative kirigami ttf-dejavu
+      - uses: actions/checkout@v4
+      - name: Editing, in the real widget
+        run: node widget/tests/run-editing.mjs
+      - name: Notes survive Qt's text box
+        run: qml6 widget/tests/qt-roundtrip.qml
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_FORCE_STDERR_LOGGING: 1
   check:
     name: ${{ matrix.os }}
     strategy:
