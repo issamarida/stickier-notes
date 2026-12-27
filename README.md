@@ -47,10 +47,42 @@ both take longer. Sources, and a script to measure it yourself: [docs/speed.md](
 
 ## Install
 
-Paste the line for your system into a terminal. Every download is also on the
-[releases page](https://github.com/issamarida/stickier-notes/releases).
+Pick your computer: **[Windows](#windows)** · **[macOS](#macos)** · **[Linux](#linux)** ·
+**[KDE Plasma widget](#put-it-on-your-desktop-as-a-widget)**
 
-**Debian, Ubuntu, Mint**
+### Windows
+
+For Windows 10 and 11.
+
+1. **[Download stickier-notes-setup.exe](https://github.com/issamarida/stickier-notes/releases/latest/download/stickier-notes-setup.exe)**
+   (if the browser warns about the file, choose **Keep**).
+2. Open the file you downloaded.
+3. If a blue box says **Windows protected your PC**, click **More info**, then **Run anyway**.
+   It appears because the installer isn't signed with a paid certificate.
+4. Click **Next** until you see **Install**, click it, then **Finish**. Your first note opens.
+
+Next time, open **Stickier Notes** from the Start menu.
+
+### macOS
+
+For Macs with Apple silicon or Intel.
+
+1. **[Download stickier-notes-macos.dmg](https://github.com/issamarida/stickier-notes/releases/latest/download/stickier-notes-macos.dmg)**
+2. Open the file you downloaded, then drag **Stickier Notes** onto the **Applications** folder.
+3. Open **Stickier Notes** from Applications. The first time, macOS blocks it, because the app
+   isn't registered with Apple: click **Done**.
+4. Open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. Your
+   first note opens, and macOS won't ask again.
+
+On macOS 14 or older, do this in place of steps 3 and 4: right-click the app, choose **Open**, then
+**Open** again.
+
+### Linux
+
+Open a terminal, paste the line for your system and press Enter. If it asks for a password, type
+your own: nothing shows while you type.
+
+**Ubuntu, Debian, Linux Mint, Pop!_OS**
 
 ```sh
 curl -fLO https://github.com/issamarida/stickier-notes/releases/latest/download/stickier-notes_amd64.deb && sudo apt install ./stickier-notes_amd64.deb
@@ -62,33 +94,22 @@ curl -fLO https://github.com/issamarida/stickier-notes/releases/latest/download/
 sudo dnf install https://github.com/issamarida/stickier-notes/releases/latest/download/stickier-notes.x86_64.rpm
 ```
 
-**Arch Linux**
+**Arch, CachyOS, Manjaro, EndeavourOS**
 
 ```sh
 curl -fLO https://github.com/issamarida/stickier-notes/releases/latest/download/stickier-notes-x86_64.pkg.tar.zst && sudo pacman -U stickier-notes-x86_64.pkg.tar.zst
 ```
 
-**Any other Linux** (no root needed, installs into `~/.local`)
+**Anything else**, or if you don't have the administrator password
 
 ```sh
 sh -c 'd=$(mktemp -d) && curl -fL https://github.com/issamarida/stickier-notes/releases/latest/download/stickier-notes-linux-x86_64.tar.gz | tar -xz -C "$d" && "$d"/stickier-notes-linux-x86_64/install.sh && rm -rf "$d"'
 ```
 
-**Windows 10 and 11** (PowerShell)
+Then open **Stickier Notes** from your applications menu.
 
-```powershell
-irm https://github.com/issamarida/stickier-notes/releases/latest/download/stickier-notes-setup.exe -OutFile $env:TEMP\stickier-notes-setup.exe; & $env:TEMP\stickier-notes-setup.exe
-```
-
-**macOS**, Apple silicon and Intel (Terminal)
-
-```sh
-curl -fLo /tmp/stickier-notes.dmg https://github.com/issamarida/stickier-notes/releases/latest/download/stickier-notes-macos.dmg && hdiutil attach -nobrowse -quiet -mountpoint /tmp/stickier-notes-dmg /tmp/stickier-notes.dmg && rm -rf "/Applications/Stickier Notes.app" && cp -R "/tmp/stickier-notes-dmg/Stickier Notes.app" /Applications/ && hdiutil detach -quiet /tmp/stickier-notes-dmg
-```
-
-Linux needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later). ARM Linux, the
-AppImage, start at login, uninstalling, and what to do when Windows or macOS warns about a
-download from the browser: [docs/install.md](docs/install.md).
+These lines are for Intel and AMD computers. For ARM computers, the AppImage, starting at login,
+updating and uninstalling: [more ways to install](docs/install.md).
 
 ## Install as a KDE Plasma widget
 
