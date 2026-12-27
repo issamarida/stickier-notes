@@ -350,18 +350,27 @@ impl Note {
         });
     }
 
-    /// Lays the text out again from scratch, keeping the cursor and selection. Used when the
-    /// fonts or the screen scale change.
+    /// Lays the text out again from scratch, keeping the cursor, the selection and the place on
+    /// screen. Used when the fonts or the screen scale change.
     pub fn relayout(&mut self, font_system: &mut FontSystem, metrics: Metrics) {
         let doc = self.doc();
         let cursor = self.editor.cursor();
         let selection = self.editor.selection();
+        // Setting the text scrolls to the top.
+        let cursor_shown = self.editor.cursor_position().is_some();
+        let (mut scroll, old) = self.editor.with_buffer(|b| (b.scroll(), b.metrics()));
+        scroll.vertical *= metrics.line_height / old.line_height;
         self.unit = metrics.font_size / format::BASE_SIZE as f32;
         self.line_factor = metrics.line_height / metrics.font_size;
         self.editor.with_buffer_mut(|b| b.set_metrics(metrics));
         self.load(&doc);
+        self.editor.with_buffer_mut(|b| b.set_scroll(scroll));
         self.editor.set_cursor(cursor);
         self.editor.set_selection(selection);
+        if cursor_shown {
+            // Other fonts can make the lines above it taller.
+            self.go_to_change(None);
+        }
         self.editor.shape_as_needed(font_system, false);
     }
 
@@ -1166,5 +1175,27 @@ pub(crate) mod tests {
         assert_eq!(shown_lines(&mut n, fs), before);
         n.undo();
         assert_eq!(shown_lines(&mut n, fs), before);
+    }
+
+    // The system's fonts arrive just after the note opens, and are laid out with `relayout`.
+    #[test]
+    fn new_fonts_and_a_new_scale_keep_the_place_on_screen() {
+        let fs = &mut font_system();
+        let mut n = sixty_lines(fs);
+        let opened = shown_lines(&mut n, fs);
+        assert_eq!(opened.1, 59);
+        n.relayout(fs, Metrics::new(16.0, 22.0));
+        assert_eq!(shown_lines(&mut n, fs), opened);
+
+        // Scrolled away from the cursor, the view stays too.
+        n.editor().set_cursor(Cursor::new(0, 0));
+        shown_lines(&mut n, fs);
+        n.pointer(fs, Action::Scroll { pixels: 440.0 });
+        let scrolled = shown_lines(&mut n, fs);
+        assert_eq!(scrolled.0, 20);
+        n.relayout(fs, Metrics::new(16.0, 22.0));
+        assert_eq!(shown_lines(&mut n, fs), scrolled);
+        n.relayout(fs, Metrics::new(32.0, 44.0));
+        assert_eq!(shown_lines(&mut n, fs).0, 20);
     }
 }
