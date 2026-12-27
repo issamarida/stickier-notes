@@ -331,5 +331,22 @@ Item {
             compare(text(), "line 0")
         }
 
+        function test_underline_and_cross_out_from_the_toolbar() {
+            open(3)
+            goTo(1)
+            const [from, to] = [startOf(1), startOf(1) + 4]
+            area.select(from, to)
+            settle()
+            w.box.chooseFor("lines", "strike")
+            settle()
+            verify(w.box.shown.x && !w.box.shown.u)
+            w.box.chooseFor("lines", "underline")
+            settle()
+            verify(w.box.shown.x && w.box.shown.u)
+            tryVerify(() => w.disk.includes(RT.PIECE + "u,x" + RT.STYLE_END + "line"))
+            undo()
+            verify(w.box.shown.x && !w.box.shown.u)
+            compare([area.selectionStart, area.selectionEnd], [from, to])
+        }
     }
 }
