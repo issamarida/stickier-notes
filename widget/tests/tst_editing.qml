@@ -348,5 +348,28 @@ Item {
             verify(w.box.shown.x && !w.box.shown.u)
             compare([area.selectionStart, area.selectionEnd], [from, to])
         }
+
+        function test_underline_and_cross_out_keys() {
+            open(3)
+            goTo(1)
+            area.select(startOf(1), startOf(1) + 4)
+            settle()
+            keyClick(Qt.Key_U, Qt.ControlModifier)
+            settle()
+            verify(w.box.shown.u)
+            keyClick(Qt.Key_X, Qt.ControlModifier | Qt.ShiftModifier)
+            settle()
+            verify(w.box.shown.u && w.box.shown.x)
+            compare(line(1), "line 1")
+            keyClick(Qt.Key_U, Qt.ControlModifier)
+            settle()
+            verify(!w.box.shown.u && w.box.shown.x)
+            // With nothing selected, what is typed next is crossed out.
+            area.cursorPosition = startOf(2) + 6
+            settle()
+            keyClick(Qt.Key_X, Qt.ControlModifier | Qt.ShiftModifier)
+            type("ab")
+            tryVerify(() => w.disk.endsWith(RT.PIECE + "x" + RT.STYLE_END + "ab"))
+        }
     }
 }
