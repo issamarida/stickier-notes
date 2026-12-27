@@ -671,6 +671,7 @@ PlasmoidItem {
                 rightPadding: Kirigami.Units.largeSpacing + 8
                 background: null
                 onCursorPositionChanged: {
+                    Qt.callLater(history.cursorMoved)
                     // Moving away drops a style chosen for typing; typing itself doesn't.
                     if (note.typing && length === note.typingLength && cursorPosition !== note.typingAt)
                         note.typing = null
@@ -694,6 +695,8 @@ PlasmoidItem {
                 onActiveFocusChanged: if (activeFocus && root.loaded && !root.isDirty() && !root.saving) root.load()
 
                 Keys.onPressed: event => {
+                    if (!history.continues() || event.matches(StandardKey.Paste))
+                        history.endTyping()
                     keyChange = true
                     keyTextLength = event.text.length
                     Qt.callLater(() => area.keyChange = false)
@@ -776,6 +779,17 @@ PlasmoidItem {
                         }
                         moved()
                         pause.restart()
+                    }
+                    // Whether the next key would carry on the run of typing: the cursor is still at
+                    // its end, with nothing selected.
+                    function continues() {
+                        const last = undoStack[undoStack.length - 1]
+                        return !typing || (area.selectionStart === area.selectionEnd
+                            && !!last && last.where.end === area.cursorPosition)
+                    }
+                    function cursorMoved() {
+                        if (!continues())
+                            endTyping()
                     }
                     // The run of typing now ends at the cursor.
                     function moved() {

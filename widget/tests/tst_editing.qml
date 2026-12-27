@@ -233,5 +233,30 @@ Item {
             undo()
             compare(line(1), "line 1")
         }
+
+        function test_edits_in_two_places_are_undone_one_at_a_time() {
+            open(60)
+            goTo(5)
+            type("abc")
+            goTo(8)
+            type("def")
+            undo()
+            compare([line(5), line(8)], ["lineabc 5", "line 8"])
+            compare(cursorLine(), 8)
+            undo()
+            compare(line(5), "line 5")
+            compare(cursorLine(), 5)
+        }
+        function test_typing_over_a_selection_is_a_step_of_its_own() {
+            open(3)
+            goTo(1)
+            type("abc")
+            keyClick(Qt.Key_Left, Qt.ShiftModifier)
+            keyClick(Qt.Key_X)
+            settle()
+            compare(line(1), "lineabx 1")
+            undo()
+            compare(line(1), "lineabc 1")
+        }
     }
 }
