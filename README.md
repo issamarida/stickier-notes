@@ -5,13 +5,6 @@
   <img src="docs/stickier.webp" width="960" alt="A ten-second black-and-white manga. Monday: a professor, his head out of the picture, sticks a tired old sticky note on the blackboard and says: stay up there! I'll try, says the note. It peels off and flops onto the floor. The next day the professor smacks a note with a mask and a cape onto the same spot. Stay up there! Always, says Stickier. One panel shows him drawn far too well, all jawline and dripping glue. BOOM! Sticky notes just got stickier!!">
 </picture>
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/features-still.webp">
-  <img src="docs/features.webp" width="960" alt="Real recordings of the app in black and white, with Stickier acting them out as a manga: cross things out, make it loud, undo that goes back to the change, and the widget on a desktop.">
-</picture>
-
-Fast, safe sticky notes for **Windows, macOS and Linux**. They save as you type, open in a blink,
-and never fall off.
 
 ## Why Stickier Notes is better
 
@@ -25,6 +18,12 @@ and never fall off.
 - **The same app everywhere.** Windows, macOS and Linux, plus a widget for the KDE Plasma
   desktop.
 - **Free and open source.**
+
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/features-still.webp">
+  <img src="docs/features.webp" width="960" alt="Real recordings of the app in black and white, with Stickier acting them out as a manga: cross things out, make it loud, undo that goes back to the change, and the widget on a desktop.">
+</picture>
 
 How it compares:
 
