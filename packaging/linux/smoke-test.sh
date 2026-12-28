@@ -93,13 +93,14 @@ tarball) share=$prefix/share ;;
 esac
 if [ -n "$share" ]; then
     say "desktop integration in $share"
-    for f in "applications/$id.desktop" "metainfo/$id.metainfo.xml" \
+    for f in "applications/$id.desktop" "applications/$id.board.desktop" "metainfo/$id.metainfo.xml" \
         "icons/hicolor/256x256/apps/$id.png" "icons/hicolor/scalable/apps/$id.svg" \
+        "icons/hicolor/scalable/apps/$id.board.svg" \
         "plasma/plasmoids/$widget_id/metadata.json" "plasma/plasmoids/$widget_id/contents/ui/main.qml" \
         "plasma/plasmoids/$widget_id/contents/fonts/Inter-Regular.ttf"; do
         [ -f "$share/$f" ] || fail "missing $share/$f"
     done
-    desktop-file-validate "$share/applications/$id.desktop"
+    desktop-file-validate "$share/applications/$id.desktop" "$share/applications/$id.board.desktop"
     if [ "$kind" = tarball ]; then
         # The menu entry must work without ~/.local/bin on the desktop's PATH.
         exec_path=$(sed -n 's/^Exec="\(.*\)"$/\1/p' "$share/applications/$id.desktop")
@@ -109,6 +110,8 @@ if [ -n "$share" ]; then
             grep -qxF "Exec=\"$prefix/bin/stickier-notes\" $action" "$share/applications/$id.desktop" ||
                 fail "the menu's action '$action' doesn't run the program with '$action'"
         done
+        grep -qxF "Exec=\"$prefix/bin/stickier-notes\" board" "$share/applications/$id.board.desktop" ||
+            fail "the board's menu entry doesn't open the board"
     fi
     appstreamcli validate --no-net "$share/metainfo/$id.metainfo.xml"
 fi
@@ -129,6 +132,8 @@ xvfb=$!
 for _ in $(seq 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
 DISPLAY=:99 WAYLAND_DISPLAY= stickier-notes --measure-startup 2>&1 | tee "$HOME/x11.txt"
 grep -q "first frame on screen" "$HOME/x11.txt" || fail "no window on X11"
+DISPLAY=:99 WAYLAND_DISPLAY= stickier-notes board --measure-startup 2>&1 | tee "$HOME/x11.txt"
+grep -q "first frame on screen" "$HOME/x11.txt" || fail "no board on X11"
 kill "$xvfb"
 
 say "opens a note window on Wayland (headless Weston)"
@@ -149,6 +154,8 @@ done
 [ -e "$XDG_RUNTIME_DIR/smoke-wayland" ] || { cat "$HOME/weston.log"; fail "weston didn't start"; }
 DISPLAY= WAYLAND_DISPLAY=smoke-wayland stickier-notes --measure-startup 2>&1 | tee "$HOME/wayland.txt"
 grep -q "first frame on screen" "$HOME/wayland.txt" || fail "no window on Wayland"
+DISPLAY= WAYLAND_DISPLAY=smoke-wayland stickier-notes board --measure-startup 2>&1 | tee "$HOME/wayland.txt"
+grep -q "first frame on screen" "$HOME/wayland.txt" || fail "no board on Wayland"
 kill "$weston"
 
 say "uninstall"
@@ -174,7 +181,7 @@ tarball)
     PREFIX=$odd "$tardir/install.sh" >/dev/null
     [ "$(cat "$HOME/widget-src/metadata.json")" = mine ] || fail "the install wrote through a linked widget folder"
     [ ! -L "$odd/share/plasma/plasmoids/$widget_id" ] || fail "the widget folder is still a link"
-    desktop-file-validate "$odd/share/applications/$id.desktop"
+    desktop-file-validate "$odd/share/applications/$id.desktop" "$odd/share/applications/$id.board.desktop"
     "$odd/bin/stickier-notes" autostart on
     # The next version stops shipping the 16 px icon.
     old16="share/icons/hicolor/16x16/apps/$id.png"
@@ -195,7 +202,9 @@ tarball)
     [ ! -e "$XDG_CONFIG_HOME/autostart/$id.desktop" ] || fail "the autostart entry is still there"
     [ ! -e "$prefix/lib/stickier-notes" ] || fail "the uninstaller is still there"
     [ ! -e "$prefix/bin/stickier-notes" ] || fail "$prefix/bin/stickier-notes is still there"
-    [ ! -e "$share/applications/$id.desktop" ] || fail "the menu entry is still there"
+    for f in "$id" "$id.board"; do
+        [ ! -e "$share/applications/$f.desktop" ] || fail "the menu entry $f is still there"
+    done
     echo "all checks passed"
     exit 0
     ;;

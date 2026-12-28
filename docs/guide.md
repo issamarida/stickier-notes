@@ -17,10 +17,22 @@ for next time too.
 ## The board
 
 Every note on one blackboard, the app's and the KDE widget's, pinned ones first and then the
-newest. Ctrl+O (⌘O) in a note opens it, and so does `stickier-notes board`, which you can put on a
-keyboard shortcut of your desktop. The same key closes it again.
+newest. Three ways to open it, and each one also closes it:
 
-![The board, with a pinned note in front](board.png)
+- **Ctrl+O** (⌘O) in a note.
+- **Meta+N** on KDE Plasma, from anywhere. (Meta is the Windows key.) To change it, search for
+  "Stickier Notes Board" in System Settings, Shortcuts.
+- **A button in the panel**: find "Stickier Notes Board" in the application menu, right-click it
+  and choose "Add to Panel".
+
+On other desktops, put the command `stickier-notes board` on a keyboard shortcut.
+
+![The board, slid down under the panel](board.png)
+
+On KDE Plasma, and on other Wayland desktops that let programs do it (Hyprland, Sway, COSMIC), the
+board slides down from the top of the screen, and a click outside it, or going to another window,
+closes it too. GNOME and X11 don't, so there it opens as a normal window, as it does on Windows
+and macOS.
 
 - **Type to search.** Every word has to be in the note, in any order; capitals and accents don't
   matter. The notes found stay lit, with the words ringed in chalk, even far down in a long note.
@@ -61,9 +73,9 @@ less of it.
   pressing Ctrl+Q again quits without saving.
 - Cut only removes text once it is on the clipboard.
 - One copy runs at a time. Opening the app again (from the menu, or after it started at login)
-  brings the open notes forward instead of opening the same files twice. (On Wayland, where no
-  program may take the focus, the desktop highlights the one you used last in the taskbar
-  instead.)
+  brings the open notes forward instead of opening the same files twice. (On Wayland a program
+  may only take the focus when the desktop passes on your click. If it doesn't, the note you used
+  last is highlighted in the taskbar instead.)
 
 ## Formatting
 

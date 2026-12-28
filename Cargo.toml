@@ -14,6 +14,16 @@ softbuffer = "0.4"
 sys-locale = "0.3"
 winit = "0.30"
 
+# The board that drops down from the top of the screen. winit can't do that, but it brings all of
+# these along already.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+memmap2 = "0.9"
+rustix = { version = "1", features = ["event", "fs"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+xkbcommon-dl = "0.4"
+
 [profile.release]
 opt-level = 3
 lto = "fat"

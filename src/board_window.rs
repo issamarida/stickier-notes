@@ -1,25 +1,22 @@
-//! The board in a window of its own, on every system: `stickier-notes board`.
+//! `stickier-notes board`: the board, in a window of its own where it can't drop down from the
+//! top of the screen (see `drop_down`).
 //!
 //! It is a separate, short-lived process, so nothing of it stays in memory while it is closed.
 //! Notes open in the app: the board asks the running copy, or starts one.
 
-use crate::board::{Ask, Board, Next, Press, Spot, pins_path};
-use crate::instance::{self, Instance, Request};
+use crate::board::{Ask, Board, Next, Press, Spot, pins_path, with_command};
+use crate::errands::{Errands, Messenger, News, Then};
+use crate::instance::{self, Instance, Lock, Request};
 use crate::render::Canvas;
-use crate::trash::{self, Fallen};
-use crate::{cli, fonts, ink, motion, storage};
-use cosmic_text::FontSystem;
-use std::io;
+use crate::{cli, fonts, ink, storage};
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
@@ -34,28 +31,12 @@ const TOP: f32 = if cfg!(target_os = "macos") {
     ink::FRAME
 };
 
-enum Event {
-    SystemFonts(Box<FontSystem>),
-    LessMotion,
-    /// The board was asked for again.
-    Show(Sender<bool>),
-    /// A note was moved to the deleted ones, or put back.
-    Deleted(String, io::Result<Fallen>),
-    Restored(PathBuf, io::Result<PathBuf>),
-}
-
 struct App {
     started: Instant,
     dir: PathBuf,
-    proxy: EventLoopProxy<Event>,
     shown: Option<Shown>,
     modifiers: ModifiersState,
-    clipboard: Option<arboard::Clipboard>,
-    /// Deletes and restores that may still be running: the board waits for them when it closes.
-    moves: Vec<JoinHandle<()>>,
-    /// What was copied last, to keep it available after the board closes.
-    copied: Option<String>,
-    fonts_asked: bool,
+    errands: Errands,
     composing: bool,
     timing: bool,
     measure: bool,
@@ -75,6 +56,7 @@ struct Shown {
 /// Shows the board until it is closed, and returns the exit code. When a board is open already,
 /// it comes forward, or closes if it was in front: the same key opens and closes it.
 pub fn run(started: Instant, measure: bool) -> i32 {
+    ink::warm_up();
     let dir = storage::notes_dir();
     let state = instance::state_dir(&dir).join("board");
     let lock = match instance::claim(&state, &Request::Show) {
@@ -89,40 +71,31 @@ pub fn run(started: Instant, measure: bool) -> i32 {
             None
         }
     };
-    let event_loop = match EventLoop::<Event>::with_user_event().build() {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let lock = match crate::drop_down::run(started, measure, &dir, lock) {
+        Ok(code) => return code,
+        // Not on this desktop.
+        Err(lock) => lock,
+    };
+    window(started, measure, dir, lock)
+}
+
+fn window(started: Instant, measure: bool, dir: PathBuf, lock: Option<Lock>) -> i32 {
+    let event_loop = match EventLoop::<News>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(err) => {
             eprintln!("could not open a window: {err}");
             return 1;
         }
     };
-    if let Some(lock) = &lock {
-        let show = event_loop.create_proxy();
-        let listening = lock.listen(move |_, answer| show.send_event(Event::Show(answer)).is_ok());
-        if let Err(err) = listening {
-            eprintln!("opening the board again won't find this one: {err}");
-        }
-    }
-    let calm = event_loop.create_proxy();
-    let old = dir.clone();
-    let _ = std::thread::Builder::new()
-        .name("motion".into())
-        .spawn(move || {
-            if motion::wants_less() {
-                let _ = calm.send_event(Event::LessMotion);
-            }
-            trash::clear_old(&old, SystemTime::now());
-        });
+    let messenger = Messenger::Window(event_loop.create_proxy());
+    listen(lock.as_ref(), &messenger);
     let mut app = App {
         started,
+        errands: Errands::new(dir.clone(), messenger),
         dir,
-        proxy: event_loop.create_proxy(),
         shown: None,
         modifiers: ModifiersState::empty(),
-        clipboard: None,
-        moves: Vec::new(),
-        copied: None,
-        fonts_asked: false,
         composing: false,
         timing: std::env::var_os("STICKIER_NOTES_TIMING").is_some(),
         measure,
@@ -130,14 +103,7 @@ pub fn run(started: Instant, measure: bool) -> i32 {
     };
     let result = event_loop.run_app(&mut app);
     app.shown = None;
-    for busy in app.moves.drain(..) {
-        let _ = busy.join();
-    }
-    // The next board may open from here on.
-    drop(lock);
-    if let Some(text) = app.copied.take() {
-        keep_copied(app.clipboard.take(), text);
-    }
+    app.errands.finish(lock);
     match result {
         Ok(()) => 0,
         Err(err) => {
@@ -147,88 +113,16 @@ pub fn run(started: Instant, measure: bool) -> i32 {
     }
 }
 
-/// On Linux, what a program copied is gone when the program ends, unless the desktop keeps it.
-/// KDE does; elsewhere this process stays, without a window, until something else is copied.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn keep_copied(clipboard: Option<arboard::Clipboard>, text: String) {
-    use arboard::SetExtLinux;
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    let Some(mut clipboard) = clipboard else {
-        return;
-    };
-    if desktop.contains("KDE") || clipboard.get_text().ok().as_ref() != Some(&text) {
-        return;
-    }
-    let _ = clipboard.set().wait().text(text);
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-fn keep_copied(_clipboard: Option<arboard::Clipboard>, _text: String) {}
-
-/// Has the app open the note at `path`, or a new one: the running copy, or else a new one.
-fn open_in_app(dir: &Path, path: Option<&Path>) {
-    let request = match path {
-        None => Request::New,
-        Some(path) => {
-            let name = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
-            Request::Open(name.replace('\\', "/"))
-        }
-    };
-    if instance::ask(&instance::state_dir(dir), &request).is_ok() {
-        return;
-    }
-    let args: &[&str] = match &request {
-        Request::Open(name) => &["open", name],
-        _ => &["new"],
-    };
-    if let Err(err) = cli::start(args) {
-        eprintln!("could not start Stickier Notes: {err}");
-    }
-}
-
-/// Moves the note `name` to the deleted ones. If the app runs, it does that, because it may have
-/// the note open with changes that aren't saved yet. Otherwise it is kept from starting
-/// meanwhile.
-fn delete(dir: &Path, name: &str) -> io::Result<Fallen> {
-    let state = instance::state_dir(dir);
-    let started = Instant::now();
-    loop {
-        if let Some(_alone) = instance::alone(&state)? {
-            return trash::delete(dir, name);
-        }
-        let asked = instance::ask(&state, &Request::Delete(name.to_string()));
-        // The app may quit right after, with its last window, before its answer gets here. So
-        // the file tells how it went.
-        if storage::note_named(dir, name).is_none() {
-            let gone = || io::Error::new(io::ErrorKind::NotFound, "that note is gone");
-            return trash::last_named(dir, name).ok_or_else(gone);
-        }
-        if started.elapsed() > Duration::from_secs(2) {
-            return Err(asked
-                .err()
-                .unwrap_or_else(|| io::Error::other("the app kept the note")));
-        }
-        thread::sleep(Duration::from_millis(40));
+/// Lets the next launch of the board find this one.
+pub fn listen(lock: Option<&Lock>, messenger: &Messenger) {
+    let Some(lock) = lock else { return };
+    let show = messenger.clone();
+    if let Err(err) = lock.listen(move |_, answer| show.tell(News::Show(answer))) {
+        eprintln!("opening the board again won't find this one: {err}");
     }
 }
 
 impl App {
-    /// Runs `job` beside the window, which goes on drawing.
-    fn beside(&mut self, job: impl FnOnce() -> Event + Send + 'static) {
-        let proxy = self.proxy.clone();
-        self.moves.retain(|busy| !busy.is_finished());
-        self.moves.push(thread::spawn(move || {
-            let _ = proxy.send_event(job());
-        }));
-    }
-
-    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
-        }
-        self.clipboard.as_mut()
-    }
-
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Option<Shown> {
         let monitor = event_loop
             .primary_monitor()
@@ -289,43 +183,9 @@ impl App {
 
     /// Does what the board asked for.
     fn act(&mut self, event_loop: &ActiveEventLoop, ask: Option<Ask>) {
-        let Some(ask) = ask else { return };
-        let now = Instant::now();
-        match ask {
-            Ask::Close => event_loop.exit(),
-            Ask::Open(path) => open_in_app(&self.dir, Some(&path)),
-            Ask::New => open_in_app(&self.dir, None),
-            Ask::Delete(name) => {
-                let dir = self.dir.clone();
-                self.beside(move || {
-                    let result = delete(&dir, &name);
-                    Event::Deleted(name, result)
-                });
-            }
-            Ask::Restore(path) => {
-                let dir = self.dir.clone();
-                self.beside(move || {
-                    let result = trash::restore(&dir, &path);
-                    Event::Restored(path, result)
-                });
-            }
-            Ask::Copy(text) => {
-                let worked = self
-                    .clipboard()
-                    .is_some_and(|cb| cb.set_text(text.clone()).is_ok());
-                if worked {
-                    self.copied = Some(text);
-                }
-                if let Some(shown) = &mut self.shown {
-                    shown.board.copied(worked, now);
-                }
-            }
-            Ask::Paste => {
-                let text = self.clipboard().and_then(|cb| cb.get_text().ok());
-                if let Some(shown) = &mut self.shown {
-                    shown.board.stick(text, now);
-                }
-            }
+        let Some(shown) = &mut self.shown else { return };
+        if let Then::Close = self.errands.run(&mut shown.board, ask, None) {
+            event_loop.exit();
         }
     }
 
@@ -382,12 +242,7 @@ impl App {
                 eprintln!("memory in use: {rss} KB");
             }
         }
-        if shown.board.wants_system_fonts() && !std::mem::replace(&mut self.fonts_asked, true) {
-            let proxy = self.proxy.clone();
-            fonts::load_system_in_background(move |fonts| {
-                let _ = proxy.send_event(Event::SystemFonts(Box::new(fonts)));
-            });
-        }
+        self.errands.fetch_fonts(&shown.board);
     }
 
     fn key(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) {
@@ -403,14 +258,9 @@ impl App {
         let Some(shown) = &mut self.shown else { return };
         let now = Instant::now();
         let ask = if command && let Key::Character(_) = &event.logical_key {
-            match crate::shortcut_letter(&event) {
-                // The key that opened the board also closes it.
-                Some('w' | 'q' | 'o') if !event.repeat => Some(Ask::Close),
-                Some('c') if !event.repeat => shown.board.press(Press::Copy, now),
-                Some('v') if !event.repeat => shown.board.press(Press::Paste, now),
-                Some('n') if !event.repeat => shown.board.press(Press::New, now),
-                Some('p') if !event.repeat => shown.board.press(Press::Pin, now),
-                Some('z') if !event.repeat => shown.board.press(Press::Undo, now),
+            // Of these, only typing repeats while it is held down.
+            match crate::shortcut_letter(&event).and_then(with_command) {
+                Some(press) if !event.repeat => shown.board.press(press, now),
                 _ => return,
             }
         } else {
@@ -524,7 +374,7 @@ fn press_for(event: &KeyEvent, command: bool, word: bool, shift: bool) -> Option
     })
 }
 
-impl ApplicationHandler<Event> for App {
+impl ApplicationHandler<News> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.shown.is_none() {
             self.shown = self.open_window(event_loop);
@@ -613,20 +463,12 @@ impl ApplicationHandler<Event> for App {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, news: News) {
         let Some(shown) = &mut self.shown else { return };
-        match event {
-            Event::SystemFonts(fonts) => shown.board.set_fonts(*fonts),
-            Event::LessMotion => shown.board.calm = true,
-            Event::Deleted(name, result) => {
-                let ask = shown.board.fell(&name, result, Instant::now());
-                shown.window.request_redraw();
-                return self.act(event_loop, ask);
-            }
-            Event::Restored(from, result) => {
-                shown.board.stuck_back(&from, result, Instant::now());
-            }
-            Event::Show(answer) => {
+        match self.errands.hear(&mut shown.board, news) {
+            Then::Nothing => {}
+            Then::Close => event_loop.exit(),
+            Then::Show(answer) => {
                 if answer.send(true).is_err() {
                     return;
                 }

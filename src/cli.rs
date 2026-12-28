@@ -81,14 +81,20 @@ pub fn run(args: &[String]) -> Option<i32> {
     })
 }
 
-/// Starts this program again, on its own: it keeps running when this one ends.
-pub fn start(args: &[&str]) -> io::Result<()> {
+/// Starts this program again, on its own: it keeps running when this one ends. Its window comes
+/// forward with `activation` (see there).
+pub fn start(args: &[&str], activation: Option<&str>) -> io::Result<()> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(autostart::program()?);
     command
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null());
+        .stdout(Stdio::null())
+        // Ours, if any, is used up.
+        .env_remove(crate::activation::VARIABLE);
+    if let Some(token) = activation {
+        command.env(crate::activation::VARIABLE, token);
+    }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn()?;

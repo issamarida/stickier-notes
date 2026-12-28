@@ -6,32 +6,12 @@
 pub fn wants_less() -> bool {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     if desktop.contains("KDE") {
-        // System Settings, "Animation speed": 0 is instant.
-        let globals = dirs::config_dir().map(|dir| dir.join("kdeglobals"));
-        let text = globals.and_then(|path| std::fs::read_to_string(path).ok());
-        return text.is_some_and(|text| kde_animations_off(&text));
+        return crate::kde::animations_off();
     }
     let answer = std::process::Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "enable-animations"])
         .output();
     answer.is_ok_and(|out| out.stdout.trim_ascii() == b"false")
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn kde_animations_off(kdeglobals: &str) -> bool {
-    let mut in_kde = false;
-    let mut off = false;
-    for line in kdeglobals.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_kde = line == "[KDE]";
-        } else if in_kde
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim() == "AnimationDurationFactor"
-        {
-            off = value.trim().parse() == Ok(0.0);
-        }
-    }
-    off
 }
 
 #[cfg(target_os = "macos")]
@@ -53,19 +33,4 @@ pub fn wants_less() -> bool {
     // SAFETY: this action writes one BOOL to the address given.
     let known = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on, 0) };
     known != 0 && on == 0
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::kde_animations_off;
-
-    #[test]
-    fn reads_the_animation_speed_from_kdes_settings() {
-        assert!(kde_animations_off(
-            "[General]\nx=1\n\n[KDE]\nAnimationDurationFactor=0\n"
-        ));
-        assert!(!kde_animations_off("[KDE]\nAnimationDurationFactor=0.5\n"));
-        assert!(!kde_animations_off("[Other]\nAnimationDurationFactor=0\n"));
-        assert!(!kde_animations_off(""));
-    }
 }

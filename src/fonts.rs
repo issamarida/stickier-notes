@@ -5,7 +5,7 @@
 //! font only; the system fonts, needed for emoji and other scripts, load on a background
 //! thread and are swapped in when ready.
 
-use cosmic_text::{FontSystem, fontdb};
+use cosmic_text::{Buffer, FontSystem, Metrics, Shaping, fontdb};
 use std::thread;
 
 static INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
@@ -39,9 +39,12 @@ pub fn load_system_in_background(done: impl FnOnce(FontSystem) + Send + 'static)
         .spawn(move || {
             let mut db = fontdb::Database::new();
             db.load_system_fonts();
-            done(FontSystem::new_with_locale_and_db(
-                locale(),
-                with_bundled(db),
-            ));
+            let mut fonts = FontSystem::new_with_locale_and_db(locale(), with_bundled(db));
+            // The first line of text with an emoji takes 15 ms, while fonts to fall back on are
+            // looked up. Better here than on the way to the screen.
+            let mut line = Buffer::new(&mut fonts, Metrics::new(16.0, 20.0));
+            line.set_text("a 🎉", &crate::note::attrs(), Shaping::Advanced, None);
+            line.shape_until_scroll(&mut fonts, false);
+            done(fonts);
         });
 }

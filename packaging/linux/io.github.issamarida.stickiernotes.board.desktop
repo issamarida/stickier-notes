@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Stickier Notes Board
+GenericName=All Sticky Notes
+Comment=Every note on one blackboard, with search
+Exec=stickier-notes board
+Icon=io.github.issamarida.stickiernotes.board
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+Keywords=note;notes;sticky;memo;search;blackboard;
+X-KDE-Shortcuts=Meta+N

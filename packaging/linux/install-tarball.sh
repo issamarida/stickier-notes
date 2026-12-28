@@ -41,7 +41,8 @@ manifest=$lib/files
 ours() {
     case $1 in
     "" | /* | */ | *..* | . | ./* | */. | */./*) return 1 ;;
-    bin/stickier-notes | "share/applications/$id.desktop" | "share/metainfo/$id.metainfo.xml") ;;
+    bin/stickier-notes | "share/metainfo/$id.metainfo.xml") ;;
+    "share/applications/$id.desktop" | "share/applications/$id.board.desktop") ;;
     "share/icons/hicolor/"*"/apps/$id."* | "share/plasma/plasmoids/$widget_id/"* | share/doc/stickier-notes/*) ;;
     *) return 1 ;;
     esac
@@ -142,17 +143,18 @@ fi
 cp "$here/files" "$manifest.new"
 mv -f "$manifest.new" "$manifest"
 
-# Point the menu entry at the program.
-desktop="$prefix/share/applications/$id.desktop"
+# Point the menu entries at the program.
 exec_path=$(exec_escape "$prefix/bin/stickier-notes")
-while IFS= read -r line; do
-    case $line in
-    # With what follows the program's name: the actions of the menu entry have arguments.
-    Exec=stickier-notes*) printf 'Exec="%s"%s\n' "$exec_path" "${line#Exec=stickier-notes}" ;;
-    *) printf '%s\n' "$line" ;;
-    esac
-done < "$desktop" > "$desktop.new"
-mv -f "$desktop.new" "$desktop"
+for desktop in "$prefix/share/applications/$id.desktop" "$prefix/share/applications/$id.board.desktop"; do
+    while IFS= read -r line; do
+        case $line in
+        # With what follows the program's name: the board and the menu's actions have arguments.
+        Exec=stickier-notes*) printf 'Exec="%s"%s\n' "$exec_path" "${line#Exec=stickier-notes}" ;;
+        *) printf '%s\n' "$line" ;;
+        esac
+    done < "$desktop" > "$desktop.new"
+    mv -f "$desktop.new" "$desktop"
+done
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$prefix/share/applications" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$prefix/share/icons/hicolor" || true
 

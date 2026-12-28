@@ -14,12 +14,16 @@ widget_id=io.github.issamarida.stickynote
 
 install -Dm755 "$bin" "$prefix/bin/stickier-notes"
 install -Dm644 "$repo/packaging/linux/$id.desktop" "$prefix/share/applications/$id.desktop"
+# The board has an entry of its own, to put on a panel or a key.
+install -Dm644 "$repo/packaging/linux/$id.board.desktop" "$prefix/share/applications/$id.board.desktop"
 install -Dm644 "$repo/packaging/linux/$id.metainfo.xml" "$prefix/share/metainfo/$id.metainfo.xml"
 for size in 16 24 32 48 64 128 256 512; do
     install -Dm644 "$repo/packaging/icons/png/$size.png" \
         "$prefix/share/icons/hicolor/${size}x${size}/apps/$id.png"
 done
 install -Dm644 "$repo/packaging/icons/stickier-notes.svg" "$prefix/share/icons/hicolor/scalable/apps/$id.svg"
+install -Dm644 "$repo/packaging/icons/stickier-notes-board.svg" \
+    "$prefix/share/icons/hicolor/scalable/apps/$id.board.svg"
 
 # The KDE Plasma widget, with the fonts it shows notes in (as widget/install.sh does).
 widget="$prefix/share/plasma/plasmoids/$widget_id"
