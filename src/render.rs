@@ -115,7 +115,7 @@ impl Canvas<'_> {
 }
 
 #[inline]
-fn blend(dst: u32, src: u32, alpha: u32) -> u32 {
+pub fn blend(dst: u32, src: u32, alpha: u32) -> u32 {
     let inv = 255 - alpha;
     let channel = |shift: u32| {
         let d = (dst >> shift) & 0xff;

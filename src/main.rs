@@ -2,20 +2,26 @@
 
 //! Stickier Notes: sticky note windows that save as you type.
 
+mod board;
+mod board_window;
 mod cli;
 mod closing;
 mod fonts;
 mod format;
+mod ink;
 mod instance;
 mod layout;
+mod motion;
 mod note;
 mod render;
+mod shelf;
 mod storage;
 mod toolbar;
 mod widget;
 
 use closing::{CloseStep, Closing, QuitStep};
 use cosmic_text::{Action, Buffer, Color, Edit, FontSystem, Metrics, Motion, Shaping, SwashCache};
+use instance::Request;
 use note::Note;
 use render::{Canvas, Clip, rgb};
 use std::collections::HashSet;
@@ -71,8 +77,8 @@ enum UserEvent {
     /// This copy, started beside one that didn't answer, is now the running copy.
     TookOver,
     Saved(SaveResult),
-    /// Another launch asked for the note; answer whether it came forward.
-    Show(std::sync::mpsc::Sender<bool>),
+    /// Another launch, or the board, asks for something; answer whether it will be done.
+    Ask(Request, std::sync::mpsc::Sender<bool>),
 }
 
 struct NoteWindow {
@@ -153,11 +159,20 @@ struct App {
     /// Open a new, empty note instead of the notes from last time: another copy has those
     /// open, and owns the layout.
     only_new_note: bool,
+    /// What this launch was asked to open, instead of the notes from last time.
+    asked: Request,
+    /// The notes from last time weren't opened, because one note was asked for. They open once
+    /// the notes are asked for.
+    others_wait: bool,
 }
 
 /// A note's file name, the key of its line in the state file. `None` for a name that isn't
-/// UTF-8, which the state file can't hold (see `layout`).
-fn note_name(path: &Path) -> Option<String> {
+/// UTF-8, which the state file can't hold (see `layout`), and for the KDE widget's notes: their
+/// place is on the desktop, not in the state file.
+fn note_name(dir: &Path, path: &Path) -> Option<String> {
+    if path.parent() != Some(dir) {
+        return None;
+    }
     path.file_name()?.to_str().map(str::to_string)
 }
 
@@ -350,6 +365,8 @@ impl App {
             timing: std::env::var_os("STICKIER_NOTES_TIMING").is_some(),
             first_frame_done: false,
             only_new_note: false,
+            asked: Request::Show,
+            others_wait: false,
         }
     }
 
@@ -371,27 +388,135 @@ impl App {
 
     /// Opens the notes that were open last time (see `layout::notes_to_open`).
     fn open_at_launch(&mut self, event_loop: &ActiveEventLoop) {
-        if self.only_new_note {
+        let asked = std::mem::replace(&mut self.asked, Request::Show);
+        if self.only_new_note || asked == Request::New {
             let path = self.new_note_path();
             self.open_note(event_loop, path, None, None);
+            self.others_wait = !self.only_new_note;
+        } else if let Request::Open(name) = asked
+            && let Some(path) = storage::note_named(&self.dir, &name)
+        {
+            self.open_known(event_loop, path);
+            self.others_wait = true;
         } else {
-            let notes = storage::list_notes(&self.dir);
-            match layout::notes_to_open(&notes, &self.layout) {
-                Some(paths) => {
-                    for path in paths {
-                        let entry = note_name(&path).and_then(|n| self.layout.get(&n).copied());
-                        self.open_note(event_loop, path, entry, None);
-                    }
-                }
-                None => {
-                    let path = self.new_note_path();
-                    self.open_note(event_loop, path, None, None);
-                }
-            }
+            self.open_last_time(event_loop);
         }
         if self.notes.is_empty() {
             event_loop.exit();
         }
+    }
+
+    fn open_last_time(&mut self, event_loop: &ActiveEventLoop) {
+        self.others_wait = false;
+        let notes = storage::list_notes(&self.dir);
+        match layout::notes_to_open(&notes, &self.layout) {
+            Some(paths) => {
+                for path in paths {
+                    if self.notes.iter().all(|nw| nw.path != path) {
+                        self.open_known(event_loop, path);
+                    }
+                }
+            }
+            None => {
+                let path = self.new_note_path();
+                self.open_note(event_loop, path, None, None);
+            }
+        }
+    }
+
+    /// Opens the note at `path` where its window last was.
+    fn open_known(&mut self, event_loop: &ActiveEventLoop, path: PathBuf) -> Option<WindowId> {
+        let entry = note_name(&self.dir, &path).and_then(|n| self.layout.get(&n).copied());
+        self.open_note(event_loop, path, entry, None)
+    }
+
+    /// Does what another launch or the board asked for, if they still wait for the answer.
+    fn answer(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        request: Request,
+        answer: &std::sync::mpsc::Sender<bool>,
+    ) {
+        let path = match &request {
+            Request::Open(name) => storage::note_named(&self.dir, name),
+            _ => None,
+        };
+        // Quitting, or the note is gone.
+        if self.notes.is_empty() || (matches!(request, Request::Open(_)) && path.is_none()) {
+            let _ = answer.send(false);
+            return;
+        }
+        // Nobody waits for the answer once the launch that asked has given up (and may have
+        // opened a new note): then stay where we are.
+        if answer.send(true).is_err() {
+            return;
+        }
+        let opened = match (request, path) {
+            (Request::Open(_), Some(path)) => {
+                match self.notes.iter_mut().find(|nw| nw.path == path) {
+                    Some(nw) => {
+                        nw.bring_forward(true, true);
+                        None
+                    }
+                    None => self.open_known(event_loop, path),
+                }
+            }
+            (Request::New, _) => {
+                let path = self.new_note_path();
+                self.open_note(event_loop, path, None, None)
+            }
+            _ => {
+                self.show_all(event_loop);
+                None
+            }
+        };
+        if let Some(nw) = opened.and_then(|id| find(&mut self.notes, id)) {
+            nw.window.focus_window();
+        }
+    }
+
+    /// Brings every note forward, the one used last on top.
+    fn show_all(&mut self, event_loop: &ActiveEventLoop) {
+        if self.others_wait {
+            self.open_last_time(event_loop);
+        }
+        let rank = |nw: &NoteWindow| {
+            let id = nw.window.id();
+            self.focus_order.iter().position(|w| *w == id)
+        };
+        let mut order: Vec<usize> = (0..self.notes.len()).collect();
+        order.sort_by_key(|&i| rank(&self.notes[i]));
+        let last = order.last().copied();
+        for i in order {
+            // On Wayland, only the note that ends in front asks for attention.
+            self.notes[i].bring_forward(Some(i) == last, Some(i) == last);
+        }
+    }
+
+    /// Shows what the note's file holds now, if something else changed it (the KDE widget, an
+    /// editor, a sync) and nothing in this window waits to be saved.
+    fn reread(&mut self, id: WindowId) {
+        let Some(nw) = find(&mut self.notes, id) else {
+            return;
+        };
+        if nw.save_due.is_some()
+            || nw.save_error.is_some()
+            || nw.note.revision() != nw.saved_revision
+            || !nw.path.is_file()
+        {
+            return;
+        }
+        let Ok((text, expect)) = storage::load(&nw.path) else {
+            return;
+        };
+        if format::parse(&text) == nw.note.doc() {
+            return;
+        }
+        self.saver.track(nw.path.clone(), expect);
+        nw.note = Note::new(&mut self.font_system, metrics(nw.scale), &text);
+        nw.saved_revision = nw.note.revision();
+        nw.resize_text_area();
+        nw.window.request_redraw();
     }
 
     /// Where a window restored at `position` (physical pixels, if any) with `size` (logical)
@@ -576,9 +701,13 @@ impl App {
     fn current_layout(&self) -> layout::Layout {
         let files: HashSet<String> = storage::list_notes(&self.dir)
             .iter()
-            .filter_map(|(path, _)| note_name(path))
+            .filter_map(|(path, _)| note_name(&self.dir, path))
             .collect();
-        let names: Vec<Option<String>> = self.notes.iter().map(|nw| note_name(&nw.path)).collect();
+        let names: Vec<Option<String>> = self
+            .notes
+            .iter()
+            .map(|nw| note_name(&self.dir, &nw.path))
+            .collect();
         let open: Vec<layout::Open> = self
             .notes
             .iter()
@@ -614,7 +743,7 @@ impl App {
         if nw.path == copy {
             return;
         }
-        let old = note_name(&nw.path);
+        let old = note_name(&self.dir, &nw.path);
         nw.moved_to(copy);
         layout::moved(&mut self.layout, old.as_deref());
         self.layout_changed();
@@ -678,7 +807,7 @@ impl App {
         }
         let nw = self.notes.remove(i);
         self.focus_order.retain(|w| *w != id);
-        let name = note_name(&nw.path);
+        let name = note_name(&self.dir, &nw.path);
         let has_file = nw.path.is_file();
         layout::closed(&mut self.layout, name.as_deref(), has_file, nw.entry(true));
         // A close by the user ends any run of closes by the system (`session_closed` finds
@@ -887,6 +1016,13 @@ impl App {
                 Some('q') => quit = true,
                 Some('w') => close = true,
                 Some('n') => new_note = true,
+                Some('o') => {
+                    moved = false;
+                    if let Err(err) = cli::start(&["board"]) {
+                        nw.notice = Some((format!("Couldn't open the board: {err}"), true));
+                        nw.window.request_redraw();
+                    }
+                }
                 _ => moved = false,
             },
             _ => {
@@ -1323,6 +1459,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.focus_order.retain(|w| *w != id);
                 self.focus_order.push(id);
+                self.reread(id);
             }
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
             WindowEvent::KeyboardInput { event, .. } => self.handle_key(event_loop, id, event),
@@ -1367,7 +1504,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::SystemFonts(font_system) => {
                 self.font_system = *font_system;
@@ -1392,29 +1529,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.layout_changed();
                 }
             }
-            UserEvent::Show(answer) => {
-                if self.notes.is_empty() {
-                    let _ = answer.send(false);
-                    return;
-                }
-                // Nobody waits for the answer once the launch that asked has given up (and may
-                // have opened a new note): then stay where we are.
-                if answer.send(true).is_err() {
-                    return;
-                }
-                // Every open note comes forward, the one used last on top.
-                let rank = |nw: &NoteWindow| {
-                    let id = nw.window.id();
-                    self.focus_order.iter().position(|w| *w == id)
-                };
-                let mut order: Vec<usize> = (0..self.notes.len()).collect();
-                order.sort_by_key(|&i| rank(&self.notes[i]));
-                let last = order.last().copied();
-                for i in order {
-                    // On Wayland, only the note that ends in front asks for attention.
-                    self.notes[i].bring_forward(Some(i) == last, Some(i) == last);
-                }
-            }
+            UserEvent::Ask(request, answer) => self.answer(event_loop, request, &answer),
             UserEvent::Saved(result) => {
                 let Some(i) = self.notes.iter().position(|nw| {
                     nw.path == result.path || result.conflict_copy.as_ref() == Some(&nw.path)
@@ -1426,7 +1541,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 let nw = &mut self.notes[i];
                 // A new note's first save gives it a file, and so a line in the layout.
-                let first_save = note_name(&nw.path)
+                let first_save = note_name(&self.dir, &nw.path)
                     .is_some_and(|name| !self.layout_written.contains_key(&name));
                 match result.result {
                     Ok(()) => {
@@ -1517,6 +1632,8 @@ fn shortcut_letter(event: &KeyEvent) -> Option<char> {
         KeyCode::KeyC => 'c',
         KeyCode::KeyI => 'i',
         KeyCode::KeyN => 'n',
+        KeyCode::KeyO => 'o',
+        KeyCode::KeyP => 'p',
         KeyCode::KeyQ => 'q',
         KeyCode::KeyU => 'u',
         KeyCode::KeyV => 'v',
@@ -1537,15 +1654,22 @@ fn main() {
     if args.first().is_some_and(|a| a == "widget") {
         std::process::exit(widget::run(&args[1..]));
     }
+    let measure = args.iter().any(|a| a == "--measure-startup");
+    let asked = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["board", ..] => std::process::exit(board_window::run(started, measure)),
+        ["open", name] => Request::Open(name.to_string()),
+        ["new"] => Request::New,
+        _ => Request::Show,
+    };
     let dir = storage::notes_dir();
     // One running copy per notes folder; a later launch shows that copy's notes and quits.
     // `--measure-startup` opens a window every time, to be measured.
     let mut new_note = false;
     let mut waiting = None;
-    let instance = if args.iter().any(|a| a == "--measure-startup") {
+    let instance = if measure {
         None
     } else {
-        match instance::claim(&instance::state_dir(&dir)) {
+        match instance::claim(&instance::state_dir(&dir), &asked) {
             Ok(instance::Instance::Shown) => return,
             Ok(instance::Instance::First(lock)) => Some(lock),
             Ok(instance::Instance::Unreachable(wait, err)) => {
@@ -1570,7 +1694,7 @@ fn main() {
     };
     let proxy = event_loop.create_proxy();
     let took_over = event_loop.create_proxy();
-    let deliver = move |answer| proxy.send_event(UserEvent::Show(answer)).is_ok();
+    let deliver = move |request, answer| proxy.send_event(UserEvent::Ask(request, answer)).is_ok();
     let listening = match (&instance, waiting) {
         (Some(lock), _) => lock.listen(deliver),
         (None, Some(waiting)) => waiting.take_over(
@@ -1584,9 +1708,9 @@ fn main() {
     if let Err(err) = listening {
         eprintln!("could not listen for later launches: {err}");
     }
-    let measure = args.iter().any(|a| a == "--measure-startup");
     let mut app = App::new(event_loop.create_proxy(), started, dir);
     app.only_new_note = new_note;
+    app.asked = asked;
     // A measuring run, or a copy beside one that didn't answer (until it takes over), leaves
     // the windows' places to the copy that owns them.
     if new_note || measure {

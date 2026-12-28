@@ -45,12 +45,17 @@ pub type Layout = BTreeMap<String, Entry>;
 /// named after the notes folder, so another notes folder (`STICKIER_NOTES_DATA_DIR`) keeps its
 /// own windows.
 pub fn path(notes: &Path) -> PathBuf {
+    state_file(notes, "windows")
+}
+
+/// The file on this machine that keeps `what` about the notes folder `notes`.
+pub fn state_file(notes: &Path, what: &str) -> PathBuf {
     let id = crate::storage::folder_id(notes);
     dirs::state_dir()
         .or_else(dirs::data_local_dir)
         .unwrap_or_else(std::env::temp_dir)
         .join("stickier-notes")
-        .join(format!("windows-{id:08x}.txt"))
+        .join(format!("{what}-{id:08x}.txt"))
 }
 
 /// Reads the state file. Missing or unreadable means no windows are known yet.

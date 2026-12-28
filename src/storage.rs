@@ -14,6 +14,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The folder inside the notes folder that holds the KDE widget's notes.
+pub const WIDGETS: &str = "widgets";
+
 /// Folder that holds the notes, after moving the folder from before the rename over (see
 /// `move_old_folder`). `STICKIER_NOTES_DATA_DIR` overrides it (tests, measurements).
 pub fn notes_dir() -> PathBuf {
@@ -83,6 +86,26 @@ pub fn list_notes(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
             meta.is_file().then_some((e.path(), meta.modified().ok()?))
         })
         .collect()
+}
+
+/// The note that `name` stands for: `<file>.md` in the notes folder `dir`, or
+/// `widgets/<file>.md`. `None` if there is no such note. The name may come from another
+/// program, so it can never lead out of the folder.
+pub fn note_named(dir: &Path, name: &str) -> Option<PathBuf> {
+    let (folder, file) = match name.split_once('/') {
+        Some((WIDGETS, file)) => (dir.join(WIDGETS), file),
+        Some(_) => return None,
+        None => (dir.to_path_buf(), name),
+    };
+    // On Windows these would name another folder or a stream inside a file.
+    if !file.ends_with(".md")
+        || file.contains(['/', '\\', ':']) && cfg!(windows)
+        || file.contains('/')
+    {
+        return None;
+    }
+    let path = folder.join(file);
+    path.is_file().then_some(path)
 }
 
 /// A file name for a new note, from the current time. Nothing is written until it has text.
@@ -514,6 +537,43 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_name_never_leads_out_of_the_notes_folder() {
+        let root = std::env::temp_dir().join(format!("note-named-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("notes");
+        for folder in ["widgets", "other"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for file in [
+            "a b.md",
+            "widgets/w.md",
+            "other/o.md",
+            "secret.txt",
+            "../out.md",
+        ] {
+            fs::write(dir.join(file), "x").unwrap();
+        }
+        assert_eq!(note_named(&dir, "a b.md"), Some(dir.join("a b.md")));
+        let widget = dir.join("widgets").join("w.md");
+        assert_eq!(note_named(&dir, "widgets/w.md"), Some(widget));
+        let absolute = dir.join("a b.md");
+        for name in [
+            "",
+            "gone.md",
+            "secret.txt",
+            "../out.md",
+            "widgets/../../out.md",
+            "widgets/../a b.md",
+            "other/o.md",
+            "widgets",
+            absolute.to_str().unwrap(),
+        ] {
+            assert_eq!(note_named(&dir, name), None, "{name:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

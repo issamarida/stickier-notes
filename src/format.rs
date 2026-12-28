@@ -126,6 +126,29 @@ impl Doc {
         self.runs.push(Run { start, end, style });
     }
 
+    /// The part of the document from byte `from` on, at most `length` bytes long.
+    pub fn part(&self, from: usize, length: usize) -> Doc {
+        let mut end = self.text.len().min(from + length);
+        while !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let runs = self
+            .runs
+            .iter()
+            .filter(|r| r.end > from && r.start < end)
+            .map(|r| Run {
+                start: r.start.max(from) - from,
+                end: r.end.min(end) - from,
+                style: r.style,
+            })
+            .collect();
+        Doc {
+            color: self.color,
+            text: self.text[from..end].to_string(),
+            runs,
+        }
+    }
+
     /// The text split into pieces of one style each, line breaks included as plain pieces.
     pub fn pieces(&self) -> Vec<(Style, &str)> {
         let mut out = Vec::new();
@@ -1045,6 +1068,21 @@ mod tests {
     /// Opening and saving a file leaves it as it was.
     fn kept(md: &str) {
         assert_eq!(to_markdown(&parse(md)), md, "{md:?} was rewritten");
+    }
+
+    #[test]
+    fn a_part_of_a_note_keeps_its_formatting() {
+        let doc = parse("---\ncolor: \"#ffd6e7\"\n---\none **two** thréé\n*four*\n");
+        assert_eq!(doc.text, "one two thréé\nfour\n");
+        assert_eq!(doc.part(0, 1000), doc);
+        let part = doc.part(5, 7);
+        // Seven bytes would end inside an é.
+        assert_eq!(part.text, "wo thr");
+        assert_eq!(part.color, doc.color);
+        assert_eq!(part.runs.len(), 1);
+        assert_eq!((part.runs[0].start, part.runs[0].end), (0, 2));
+        assert!(part.runs[0].style.bold);
+        assert_eq!(doc.part(doc.text.len(), 5).text, "");
     }
 
     #[test]
