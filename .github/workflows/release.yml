@@ -211,6 +211,7 @@ jobs:
           Copy-Item target\release\stickier-notes.exe $zip
           Copy-Item LICENSE "$zip\LICENSE.txt"
           Copy-Item assets\fonts\Inter-LICENSE.txt $zip
+          Copy-Item assets\fonts\Kalam-LICENSE.txt $zip
           Compress-Archive -Path "$zip\*" -DestinationPath dist\stickier-notes-windows-x64.zip
           Get-ChildItem dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -9,7 +9,7 @@
 //! The lock is a file held for as long as the copy runs; the system drops it when the process
 //! ends, even after a crash. The running copy listens on a loopback port and writes the port, a
 //! random token and its process id to a second file (Windows won't let another process read a
-//! locked one). A later launch sends `show <token>`; the running copy's window answers `ok`
+//! locked one). A later launch sends its `Request` with that token; the running copy's window answers `ok`
 //! when it agrees to come forward (it moves right after), or `busy` when it can't (it is
 //! quitting). Both files live in a folder of this machine named after the notes folder (the
 //! per-login runtime folder on Linux, the local app data folder elsewhere), so a notes folder
@@ -34,6 +34,50 @@ use std::time::{Duration, Instant};
 const REACH_FOR: Duration = Duration::from_secs(3);
 /// How long the running copy's window has to answer a `show`.
 const SHOW_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// What a launch asks of the running copy. On the wire: `show <token>`, `new <token>` or
+/// `open <token> <name>`, where the name may hold spaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Bring the open notes forward.
+    Show,
+    /// Open a new, empty note.
+    New,
+    /// Open this note: `<file>.md` or `widgets/<file>.md`.
+    Open(String),
+}
+
+/// The longest request read. A file name is at most 255 bytes.
+const LONGEST_REQUEST: u64 = 1024;
+
+impl Request {
+    fn write(&self, token: &str) -> io::Result<String> {
+        let line = match self {
+            Self::Show => format!("show {token}\n"),
+            Self::New => format!("new {token}\n"),
+            Self::Open(name) if name.contains(['\n', '\r']) => {
+                return Err(io::Error::other("the note's name has a line break in it"));
+            }
+            Self::Open(name) => format!("open {token} {name}\n"),
+        };
+        if line.len() as u64 > LONGEST_REQUEST {
+            return Err(io::Error::other("the note's name is too long"));
+        }
+        Ok(line)
+    }
+
+    /// Reads a request, or `None` if it isn't one or has the wrong token.
+    fn read(line: &str, token: &str) -> Option<Self> {
+        let (what, rest) = line.split_once(' ')?;
+        let rest = rest.strip_prefix(token)?;
+        match (what, rest.strip_prefix(' ')) {
+            ("show", None) if rest.is_empty() => Some(Self::Show),
+            ("new", None) if rest.is_empty() => Some(Self::New),
+            ("open", Some(name)) => Some(Self::Open(name.to_string())),
+            _ => None,
+        }
+    }
+}
 
 /// What this launch should do.
 pub enum Instance {
@@ -72,9 +116,9 @@ pub fn state_dir(notes: &Path) -> PathBuf {
         .join(format!("instance-{id:08x}"))
 }
 
-/// Becomes the running copy, or asks the running one to show its note. `dir` comes from
+/// Becomes the running copy, or asks the running one for `request`. `dir` comes from
 /// `state_dir`.
-pub fn claim(dir: &Path) -> io::Result<Instance> {
+pub fn claim(dir: &Path, request: &Request) -> io::Result<Instance> {
     private_dir(dir)?;
     let file = open_lock(dir)?;
     let started = Instant::now();
@@ -84,7 +128,7 @@ pub fn claim(dir: &Path) -> io::Result<Instance> {
             Err(fs::TryLockError::WouldBlock) => {}
             Err(fs::TryLockError::Error(err)) => return Err(err),
         }
-        match ask_to_show(dir) {
+        match ask(dir, request) {
             Ok(()) => return Ok(Instance::Shown),
             Err(err) if started.elapsed() >= REACH_FOR => {
                 let waiting = Waiting {
@@ -148,7 +192,7 @@ impl Lock {
     /// quitting), and the window then sees its answer fail and stays where it is.
     pub fn listen(
         &self,
-        deliver: impl Fn(Sender<bool>) -> bool + Send + 'static,
+        deliver: impl Fn(Request, Sender<bool>) -> bool + Send + 'static,
     ) -> io::Result<()> {
         let Some((listener, token)) = &self.listener else {
             return Ok(());
@@ -169,7 +213,7 @@ impl Waiting {
     pub fn take_over(
         self,
         became_first: impl FnOnce() + Send + 'static,
-        deliver: impl Fn(Sender<bool>) -> bool + Send + 'static,
+        deliver: impl Fn(Request, Sender<bool>) -> bool + Send + 'static,
     ) -> io::Result<()> {
         thread::Builder::new()
             .name("instance".into())
@@ -192,7 +236,11 @@ impl Waiting {
     }
 }
 
-fn serve(listener: &TcpListener, token: &str, deliver: &impl Fn(Sender<bool>) -> bool) -> ! {
+fn serve(
+    listener: &TcpListener,
+    token: &str,
+    deliver: &impl Fn(Request, Sender<bool>) -> bool,
+) -> ! {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -207,28 +255,29 @@ fn serve(listener: &TcpListener, token: &str, deliver: &impl Fn(Sender<bool>) ->
 fn answer(
     stream: TcpStream,
     token: &str,
-    deliver: &impl Fn(Sender<bool>) -> bool,
+    deliver: &impl Fn(Request, Sender<bool>) -> bool,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     let line = read_line(&stream)?;
-    if line != format!("show {token}") {
+    let Some(request) = Request::read(&line, token) else {
         return Ok(());
-    }
+    };
     let (tx, rx) = mpsc::channel();
-    let shown = deliver(tx) && rx.recv_timeout(SHOW_TIMEOUT).unwrap_or(false);
+    let shown = deliver(request, tx) && rx.recv_timeout(SHOW_TIMEOUT).unwrap_or(false);
     // From here a late answer fails, so the window never moves after we said busy.
     drop(rx);
     let reply: &[u8] = if shown { b"ok\n" } else { b"busy\n" };
     (&stream).write_all(reply)
 }
 
-fn ask_to_show(dir: &Path) -> io::Result<()> {
+/// Asks the running copy for `request`, if one runs.
+pub fn ask(dir: &Path, request: &Request) -> io::Result<()> {
     let (port, token, pid) = read_port(&dir.join("port"))?;
     allow_focus(pid);
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300))?;
     stream.set_read_timeout(Some(SHOW_TIMEOUT + Duration::from_millis(500)))?;
-    (&stream).write_all(format!("show {token}\n").as_bytes())?;
+    (&stream).write_all(request.write(&token)?.as_bytes())?;
     match read_line(&stream)?.as_str() {
         "ok" => Ok(()),
         "busy" => Err(io::Error::other("the running copy is quitting")),
@@ -249,10 +298,10 @@ fn read_port(path: &Path) -> io::Result<(u16, String, u32)> {
     }
 }
 
-/// Reads one line of at most 256 bytes, without its line ending.
+/// Reads one line, cut at `LONGEST_REQUEST`, without its line ending.
 fn read_line(stream: &TcpStream) -> io::Result<String> {
     let mut line = String::new();
-    BufReader::new(stream.take(256)).read_line(&mut line)?;
+    BufReader::new(stream.take(LONGEST_REQUEST)).read_line(&mut line)?;
     Ok(line.trim_end().to_string())
 }
 
@@ -331,7 +380,7 @@ mod tests {
     }
 
     fn first(dir: &Path) -> Lock {
-        match claim(dir).unwrap() {
+        match claim(dir, &Request::Show).unwrap() {
             Instance::First(lock) => lock,
             _ => panic!("the first launch must run"),
         }
@@ -346,12 +395,15 @@ mod tests {
         let lock = first(&dir);
         let shown = Arc::new(AtomicUsize::new(0));
         let count = shown.clone();
-        lock.listen(move |answer| {
+        lock.listen(move |_, answer| {
             count.fetch_add(1, Ordering::SeqCst);
             answer.send(true).is_ok()
         })
         .unwrap();
-        assert!(matches!(claim(&dir).unwrap(), Instance::Shown));
+        assert!(matches!(
+            claim(&dir, &Request::Show).unwrap(),
+            Instance::Shown
+        ));
         assert_eq!(shown.load(Ordering::SeqCst), 1);
         #[cfg(target_os = "linux")]
         for name in ["lock", "port"] {
@@ -360,21 +412,76 @@ mod tests {
             assert_eq!(mode & 0o7777, 0o1600, "{name}");
         }
         drop(lock);
-        assert!(matches!(claim(&dir).unwrap(), Instance::First(_)));
+        assert!(matches!(
+            claim(&dir, &Request::Show).unwrap(),
+            Instance::First(_)
+        ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_launch_can_ask_for_one_note() {
+        let dir = temp_dir("ask");
+        let lock = first(&dir);
+        let (tx, rx) = mpsc::channel();
+        lock.listen(move |request, answer| {
+            tx.send(request).unwrap();
+            answer.send(true).is_ok()
+        })
+        .unwrap();
+        let open = |name: &str| Request::Open(name.into());
+        for request in [
+            Request::Show,
+            Request::New,
+            open("my list.md"),
+            open("widgets/café.md"),
+        ] {
+            assert!(matches!(claim(&dir, &request).unwrap(), Instance::Shown));
+            assert_eq!(rx.recv().unwrap(), request);
+        }
+        // Names that would break the line apart never leave this copy.
+        assert!(ask(&dir, &open("a\nshow.md")).is_err());
+        assert!(ask(&dir, &open(&"a".repeat(2000))).is_err());
+        assert!(rx.try_recv().is_err());
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_whole_requests_with_the_token_count() {
+        let read = |line: &str| Request::read(line, "abc");
+        assert_eq!(read("show abc"), Some(Request::Show));
+        assert_eq!(
+            read("open abc a b.md"),
+            Some(Request::Open("a b.md".into()))
+        );
+        for line in [
+            "show",
+            "show abd",
+            "show abcd",
+            "show abc x",
+            "open abc",
+            "open x a.md",
+            "",
+        ] {
+            assert_eq!(read(line), None, "{line:?}");
+        }
     }
 
     #[test]
     fn a_quitting_copy_hands_over_the_lock() {
         let dir = temp_dir("quitting");
         let lock = first(&dir);
-        lock.listen(|_| false).unwrap();
+        lock.listen(|_, _| false).unwrap();
         // The copy is quitting: it answers busy, then lets go of the lock a moment later.
         let releaser = thread::spawn(move || {
             thread::sleep(Duration::from_millis(400));
             drop(lock);
         });
-        assert!(matches!(claim(&dir).unwrap(), Instance::First(_)));
+        assert!(matches!(
+            claim(&dir, &Request::Show).unwrap(),
+            Instance::First(_)
+        ));
         releaser.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -386,7 +493,10 @@ mod tests {
         // The port file points nowhere useful, as if a cleaner deleted it.
         fs::remove_file(dir.join("port")).unwrap();
         let started = Instant::now();
-        assert!(matches!(claim(&dir).unwrap(), Instance::Unreachable(..)));
+        assert!(matches!(
+            claim(&dir, &Request::Show).unwrap(),
+            Instance::Unreachable(..)
+        ));
         assert!(started.elapsed() >= REACH_FOR);
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
@@ -397,7 +507,7 @@ mod tests {
         let dir = temp_dir("take-over");
         let silent = first(&dir);
         fs::remove_file(dir.join("port")).unwrap();
-        let Instance::Unreachable(waiting, _) = claim(&dir).unwrap() else {
+        let Instance::Unreachable(waiting, _) = claim(&dir, &Request::Show).unwrap() else {
             panic!("the silent copy holds the lock");
         };
         let shown = Arc::new(AtomicBool::new(false));
@@ -407,7 +517,7 @@ mod tests {
         waiting
             .take_over(
                 move || became.store(true, Ordering::SeqCst),
-                move |answer| {
+                move |_, answer| {
                     flag.store(true, Ordering::SeqCst);
                     answer.send(true).is_ok()
                 },
@@ -430,7 +540,10 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(matches!(claim(&dir).unwrap(), Instance::Shown));
+        assert!(matches!(
+            claim(&dir, &Request::Show).unwrap(),
+            Instance::Shown
+        ));
         assert!(shown.load(Ordering::SeqCst));
         assert!(first.load(Ordering::SeqCst), "told the app it runs now");
         let _ = fs::remove_dir_all(&dir);
@@ -442,7 +555,7 @@ mod tests {
         let lock = first(&dir);
         let late = Arc::new(std::sync::Mutex::new(None));
         let result = late.clone();
-        lock.listen(move |answer| {
+        lock.listen(move |_, answer| {
             let result = result.clone();
             thread::spawn(move || {
                 thread::sleep(SHOW_TIMEOUT + Duration::from_millis(200));
@@ -451,7 +564,10 @@ mod tests {
             true
         })
         .unwrap();
-        assert!(ask_to_show(&dir).is_err(), "no answer in time means busy");
+        assert!(
+            ask(&dir, &Request::Show).is_err(),
+            "no answer in time means busy"
+        );
         thread::sleep(Duration::from_millis(500));
         assert_eq!(
             *late.lock().unwrap(),
@@ -484,18 +600,18 @@ mod tests {
         let lock = first(&dir);
         let shown = Arc::new(AtomicBool::new(false));
         let flag = shown.clone();
-        lock.listen(move |answer| {
+        lock.listen(move |_, answer| {
             flag.store(true, Ordering::SeqCst);
             answer.send(true).is_ok()
         })
         .unwrap();
         let (port, token, pid) = read_port(&dir.join("port")).unwrap();
         fs::write(dir.join("port"), format!("{port} 0000 {pid}\n")).unwrap();
-        assert!(ask_to_show(&dir).is_err());
+        assert!(ask(&dir, &Request::Show).is_err());
         assert!(!shown.load(Ordering::SeqCst));
         // The listener is still there for the right token.
         fs::write(dir.join("port"), format!("{port} {token} {pid}\n")).unwrap();
-        ask_to_show(&dir).unwrap();
+        ask(&dir, &Request::Show).unwrap();
         assert!(shown.load(Ordering::SeqCst));
         let _ = fs::remove_dir_all(&dir);
     }

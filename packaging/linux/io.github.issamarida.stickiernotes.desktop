@@ -8,3 +8,12 @@ Terminal=false
 Categories=Utility;
 Keywords=note;notes;sticky;memo;post-it;
 StartupWMClass=io.github.issamarida.stickiernotes
+Actions=board;new;
+
+[Desktop Action board]
+Name=Open the board
+Exec=stickier-notes board
+
+[Desktop Action new]
+Name=New note
+Exec=stickier-notes new

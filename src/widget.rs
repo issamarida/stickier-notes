@@ -83,7 +83,7 @@ pub fn run(args: &[String]) -> i32 {
 /// Creates an empty note under `<notes>/widgets/` and returns its path. The file exists from the
 /// start so the widget's saved setting always points at a real note.
 fn new_note(notes: &Path) -> io::Result<PathBuf> {
-    let dir = notes.join("widgets");
+    let dir = notes.join(storage::WIDGETS);
     fs::create_dir_all(&dir)?;
     let base = storage::new_note_path(&dir);
     let stem = base.file_stem().unwrap_or_default().to_string_lossy();

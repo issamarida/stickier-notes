@@ -52,6 +52,7 @@ Name: "autostart"; Description: "Start Stickier Notes when I sign in"; Flags: un
 Source: "{#Binary}"; DestDir: "{app}"; DestName: "stickier-notes.exe"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\..\assets\fonts\Inter-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\assets\fonts\Kalam-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Stickier Notes"; Filename: "{app}\stickier-notes.exe"

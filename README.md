@@ -134,5 +134,5 @@ note.
 - Status: early. The plan is in the
   [issues](https://github.com/issamarida/stickier-notes/issues).
 
-[MIT licence](LICENSE). The bundled Inter font is under the
-[SIL Open Font License](assets/fonts/Inter-LICENSE.txt).
+[MIT licence](LICENSE). The bundled Inter and Kalam fonts are under the SIL Open
+Font License ([Inter](assets/fonts/Inter-LICENSE.txt), [Kalam](assets/fonts/Kalam-LICENSE.txt)).

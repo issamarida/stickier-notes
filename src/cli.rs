@@ -21,6 +21,9 @@ Stickier Notes
 
 Usage:
   stickier-notes                     open your notes
+  stickier-notes board               open or close the board: every note, with search
+  stickier-notes new                 open a new, empty note
+  stickier-notes open <note>.md      open one note from the notes folder
   stickier-notes autostart on|off    start (or stop starting) at login
   stickier-notes autostart status    say whether it starts at login
   stickier-notes --self-test         check fonts, saving and formatting without a window
@@ -76,6 +79,24 @@ pub fn run(args: &[String]) -> Option<i32> {
             1
         }
     })
+}
+
+/// Starts this program again, on its own: it keeps running when this one ends.
+pub fn start(args: &[&str]) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(autostart::program()?);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn()?;
+    // A child that ended stays in the process list until someone asks how it went.
+    std::thread::Builder::new()
+        .name("started".into())
+        .spawn(move || child.wait())?;
+    Ok(())
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -234,7 +255,7 @@ mod autostart {
 
     /// The program to start: the AppImage itself when running from one, not its temporary
     /// mount.
-    fn program() -> io::Result<std::path::PathBuf> {
+    pub fn program() -> io::Result<std::path::PathBuf> {
         if let Some(appimage) = std::env::var_os("APPIMAGE") {
             return Ok(appimage.into());
         }

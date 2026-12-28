@@ -128,7 +128,14 @@ fn intern(styles: &mut Vec<Style>, style: Style) -> usize {
 impl Note {
     /// Opens a note from the Markdown in its file.
     pub fn new(font_system: &mut FontSystem, metrics: Metrics, markdown: &str) -> Self {
-        let doc = format::parse(markdown);
+        let mut note = Self::show(font_system, metrics, &format::parse(markdown));
+        note.editor
+            .action(font_system, Action::Motion(Motion::BufferEnd));
+        note
+    }
+
+    /// A note to look at, from its top.
+    pub fn show(font_system: &mut FontSystem, metrics: Metrics, doc: &Doc) -> Self {
         let mut buffer = Buffer::new(font_system, metrics);
         buffer.set_wrap(Wrap::WordOrGlyph);
         let mut note = Self {
@@ -142,9 +149,7 @@ impl Note {
             unit: metrics.font_size / format::BASE_SIZE as f32,
             line_factor: metrics.line_height / metrics.font_size,
         };
-        note.load(&doc);
-        note.editor
-            .action(font_system, Action::Motion(Motion::BufferEnd));
+        note.load(doc);
         note
     }
 

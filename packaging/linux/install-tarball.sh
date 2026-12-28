@@ -147,7 +147,8 @@ desktop="$prefix/share/applications/$id.desktop"
 exec_path=$(exec_escape "$prefix/bin/stickier-notes")
 while IFS= read -r line; do
     case $line in
-    Exec=*) printf 'Exec="%s"\n' "$exec_path" ;;
+    # With what follows the program's name: the actions of the menu entry have arguments.
+    Exec=stickier-notes*) printf 'Exec="%s"%s\n' "$exec_path" "${line#Exec=stickier-notes}" ;;
     *) printf '%s\n' "$line" ;;
     esac
 done < "$desktop" > "$desktop.new"

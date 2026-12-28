@@ -1822,6 +1822,7 @@ dependencies = [
  "arboard",
  "cosmic-text",
  "dirs",
+ "png",
  "softbuffer",
  "sys-locale",
  "winit",

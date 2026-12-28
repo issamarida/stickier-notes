@@ -22,7 +22,7 @@ lipo "$app/Contents/MacOS/stickier-notes" -verify_arch x86_64 arm64
 sed "s/@VERSION@/${version%%-*}/g" "$repo/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
-cp "$repo/LICENSE" "$repo/assets/fonts/Inter-LICENSE.txt" "$app/Contents/Resources/"
+cp "$repo/LICENSE" "$repo/assets/fonts/Inter-LICENSE.txt" "$repo/assets/fonts/Kalam-LICENSE.txt" "$app/Contents/Resources/"
 
 iconset="$work/stickier-notes.iconset"
 mkdir -p "$iconset"

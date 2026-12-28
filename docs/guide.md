@@ -7,14 +7,31 @@ hidden, and its file stays in the notes folder. Closing the last note quits. Ctr
 and keeps every open note open, so they all come back at the next launch, each where it was and
 with its size and colour.
 
-There is no way yet to reopen a closed note from the app: it is still in the notes folder, and a
-list of every note is coming ([#7](https://github.com/issamarida/stickier-notes/issues/7)).
-Notes that arrive from sync or another program stay hidden until then too; they are safe in the
-notes folder. If no note would open at launch, the newest one opens.
+Notes that arrive from sync or another program stay hidden too, until you open them from the
+board. If no note would open at launch, the newest one opens.
 
 On Linux, notes the desktop closes one right after another (as Plasma does when you log out)
 reopen next time, so closing your last notes quickly with Alt+F4 or "close all" keeps them open
 for next time too.
+
+## The board
+
+Every note on one blackboard, the app's and the KDE widget's, pinned ones first and then the
+newest. Ctrl+O (⌘O) in a note opens it, and so does `stickier-notes board`, which you can put on a
+keyboard shortcut of your desktop. The same key closes it again.
+
+![The board, with a pinned note in front](board.png)
+
+- **Type to search.** Every word has to be in the note, in any order; capitals and accents don't
+  matter. The notes found stay lit, with the words ringed in chalk, even far down in a long note.
+- **Click a note, or press Enter**, to open it in its own window.
+- **Pin and copy** with the two buttons that show on a note, or Ctrl+P and Ctrl+C. Pins are kept
+  on this computer only, so they never change a synced note.
+- **Ctrl+V** sticks up what you copied as a new note. Ctrl+N opens a new, empty one.
+- The arrow keys go from note to note. Escape clears the search, then closes the board.
+
+The board only runs while it is open. It leaves out all movement if your system is set to show
+less of it.
 
 ## How saving works
 
@@ -71,7 +88,7 @@ The note only scrolls if the change is off screen.
 ## Keys
 
 Ctrl (⌘ on macOS) plus: N new note, W close the note, B bold, I italic, U underline, Shift+X cross
-out, Z undo, Shift+Z or Y redo, A select all, C/X/V copy, cut, paste, Q quit. Escape closes an open
+out, Z undo, Shift+Z or Y redo, A select all, C/X/V copy, cut, paste, O the board, Q quit. Escape closes an open
 row of choices. Ctrl+Backspace/Delete (⌥ on macOS) deletes a word. Drag the top bar to move the
 note and the bottom-right corner to resize it.
 
