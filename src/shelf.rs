@@ -4,6 +4,7 @@
 
 use crate::format::{self, Doc};
 use crate::storage;
+use crate::trash;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -28,6 +29,8 @@ pub struct Card {
     pub modified: SystemTime,
     pub doc: Doc,
     pub pinned: bool,
+    /// For a deleted note: how many days it is still kept.
+    pub days_left: Option<u64>,
     /// The text to search in: see `fold`.
     folded: String,
 }
@@ -45,6 +48,7 @@ impl Card {
             name,
             modified,
             pinned: false,
+            days_left: None,
             folded: fold(&doc.text),
             doc,
         }
@@ -63,15 +67,36 @@ impl Shelf {
     pub fn load(dir: &Path, pins: &BTreeSet<String>) -> Self {
         let mut files = storage::list_notes(dir);
         files.extend(storage::list_notes(&dir.join(storage::WIDGETS)));
+        let mut shelf = Self::read(dir, &files);
+        for card in &mut shelf.cards {
+            card.pinned = pins.contains(&card.name);
+        }
+        shelf.sort();
+        shelf
+    }
+
+    /// The deleted notes, the last one first.
+    pub fn fallen(dir: &Path, now: SystemTime) -> Self {
+        let notes = trash::list(dir);
+        let files: Vec<_> = notes.iter().map(|n| (n.path.clone(), n.at)).collect();
+        let mut shelf = Self::read(dir, &files);
+        for card in &mut shelf.cards {
+            let note = notes.iter().find(|n| n.path == card.path);
+            card.days_left = note.map(|n| n.days_left(now));
+        }
+        shelf.sort();
+        shelf
+    }
+
+    fn read(dir: &Path, files: &[(PathBuf, SystemTime)]) -> Self {
         let read = |files: &[(PathBuf, SystemTime)]| -> (Vec<Card>, usize) {
             let mut cards = Vec::with_capacity(files.len());
             let mut unreadable = 0;
             for (path, modified) in files {
                 match read_note(path) {
                     Ok(text) => {
-                        let mut card = Card::new(dir, path.clone(), *modified, &text);
+                        let card = Card::new(dir, path.clone(), *modified, &text);
                         if !card.doc.text.trim().is_empty() {
-                            card.pinned = pins.contains(&card.name);
                             cards.push(card);
                         }
                     }
@@ -85,7 +110,7 @@ impl Shelf {
         };
         let workers = thread::available_parallelism().map_or(1, |n| n.get().min(8));
         let parts = if files.len() < PARALLEL_FROM || workers == 1 {
-            vec![read(&files)]
+            vec![read(files)]
         } else {
             let chunk = files.len().div_ceil(workers);
             thread::scope(|scope| {
@@ -107,7 +132,6 @@ impl Shelf {
             shelf.cards.extend(cards);
             shelf.unreadable += unreadable;
         }
-        shelf.sort();
         shelf
     }
 
@@ -134,7 +158,7 @@ pub fn by_place(a: &Card, b: &Card) -> Ordering {
         .then_with(|| b.name.cmp(&a.name))
 }
 
-fn read_note(path: &Path) -> io::Result<String> {
+pub fn read_note(path: &Path) -> io::Result<String> {
     let mut bytes = Vec::new();
     File::open(path)?.take(READ_LIMIT).read_to_end(&mut bytes)?;
     Ok(match String::from_utf8(bytes) {

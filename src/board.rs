@@ -14,15 +14,18 @@ use crate::render::{Canvas, Clip};
 use crate::shelf::{self, Card, Shelf};
 use crate::storage::{self, Expect, Saver, Written};
 use crate::toolbar;
+use crate::trash::{self, Fallen};
 use cosmic_text::{Attrs, Buffer, Color, Edit, Family, FontSystem, Metrics, Shaping, SwashCache};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const CHALK_FONT: &str = "Kalam";
+const STICK_BACK: &str = "Stick it back";
+const TRAY_TEXT: f32 = 17.0;
 /// Sizes in logical pixels.
 const HEADER: f32 = 62.0;
 const SIDE: f32 = 26.0;
@@ -42,6 +45,13 @@ const LIT: f32 = 256.0;
 const FADE: Duration = Duration::from_millis(110);
 const STICK: Duration = Duration::from_millis(260);
 const MESSAGE: Duration = Duration::from_millis(1800);
+/// How long a deleted note falls, and how long notes take to close the gap.
+const FALL: Duration = Duration::from_millis(560);
+const SLIDE: Duration = Duration::from_millis(200);
+/// How long the tray offers to stick a deleted note back.
+const OFFER: Duration = Duration::from_secs(9);
+/// The most crumpled notes drawn on the tray.
+const CRUMPLED: usize = 3;
 /// The most threads that draw notes at the same time.
 const ARTISTS: usize = 6;
 /// The most of a note's text that is laid out for its card, in bytes. Far more than fits.
@@ -59,6 +69,10 @@ pub enum Ask {
     Copy(String),
     /// Read the clipboard and hand its text to `stick`.
     Paste,
+    /// Move the note of this name to the deleted ones, and tell `fell` how it went.
+    Delete(String),
+    /// Put this deleted note back, and tell `stuck_back` how it went.
+    Restore(PathBuf),
     Close,
 }
 
@@ -81,6 +95,8 @@ pub enum Press {
     Copy,
     Paste,
     Pin,
+    Delete,
+    Undo,
     New,
 }
 
@@ -94,6 +110,11 @@ pub enum Spot {
     Note(usize),
     PinButton(usize),
     CopyButton(usize),
+    DeleteButton(usize),
+    /// "Stick it back", on the tray.
+    StickBack,
+    /// The number of deleted notes on the tray: shows them, or the board again.
+    Fallen,
     Wall,
 }
 
@@ -318,6 +339,25 @@ impl Artist {
             let at = (margin + square / 2.0, margin + 2.0 * s);
             ink::pin(&mut self.pen, &mut canvas, full, at, s);
         }
+        if let Some(days) = card.days_left {
+            // A label on the strip.
+            let text = match days {
+                1 => "1 day left".to_string(),
+                days => format!("{days} days left"),
+            };
+            let mut line = Writing::new(&mut self.fonts, &text, CHALK_FONT, 14.0 * s);
+            let (x, y) = (margin + 9.0 * s, margin + 3.0 * s);
+            let (w, h) = (line.width + 12.0 * s, (ink::STRIP - 5.0) * s);
+            let ink = toolbar::rgb_color(INK);
+            canvas.round_rect(x, y, w, h, 4.0 * s, toolbar::rgb_color(0xff_ffff), full);
+            canvas.round_ring(x, y, w, h, 4.0 * s, 1.2 * s, ink, full);
+            let left = (x + 6.0 * s) as i32;
+            let top = (y + (h - line.height()) / 2.0).round() as i32;
+            let (fonts, swash) = (&mut self.fonts, &mut self.swash);
+            line.buffer.draw(fonts, swash, ink, |x, y, w, h, c| {
+                canvas.blend_rect(left + x, top + y, w, h, c, full);
+            });
+        }
         Sheet {
             pixels,
             serial: 0,
@@ -339,6 +379,30 @@ struct View {
     from: f32,
     /// When it was stuck up, if that was just now.
     stuck: Option<Instant>,
+    /// How far from its place it was when it began to move there, and when.
+    slide: Option<(i32, i32, Instant)>,
+}
+
+/// A note on its way down.
+struct Falling {
+    pixels: Vec<u32>,
+    side: i32,
+    /// Its middle when it came loose.
+    from: (f32, f32),
+    color: u32,
+    /// Which way it turns.
+    turn: f32,
+    at: Instant,
+}
+
+/// Where the things on the tray are.
+#[derive(Default)]
+struct TrayPlaces {
+    /// What fell, with "Stick it back" in it.
+    offer: Option<(Clip4, Clip4)>,
+    fallen: Option<Clip4>,
+    /// Crumpled notes: where, and their colour.
+    crumpled: Vec<(i32, i32, u32)>,
 }
 
 /// Where everything goes, in pixels.
@@ -384,6 +448,14 @@ enum Thing {
     Bar,
     Empty,
     Tray,
+    Crumpled {
+        x: i32,
+        y: i32,
+        color: u32,
+    },
+    Fallen,
+    Offer,
+    Falling(usize),
 }
 
 /// One thing on screen: where it is, and a number that changes when it would look different.
@@ -438,6 +510,22 @@ pub struct Board {
     hover: Option<Spot>,
     pointer: Option<(f32, f32)>,
     message: Option<(String, Instant)>,
+    /// Shows the deleted notes instead of the board.
+    fallen_view: bool,
+    /// The deleted notes, the last one first, and the colours of the first few.
+    fallen: Vec<Fallen>,
+    colors: Vec<u32>,
+    falling: Vec<Falling>,
+    /// Notes whose files are being moved to the deleted ones right now.
+    leaving: BTreeSet<String>,
+    /// What was deleted since the board opened, for undo, and whether undo waits for a file
+    /// that is still being moved.
+    undo: Vec<Fallen>,
+    undo_waits: bool,
+    /// The last note that fell, and when, while the tray offers to stick it back.
+    offer: Option<(String, Instant)>,
+    crumpled: Picture,
+    tray: TrayPlaces,
     fade: Option<Instant>,
     scroll: f32,
     scroll_to: f32,
@@ -464,6 +552,7 @@ pub struct Board {
 }
 
 static STICKIER: &[u8] = include_bytes!("../assets/board/stickier.png");
+static CRUMPLED_NOTE: &[u8] = include_bytes!("../assets/board/crumpled.png");
 
 impl Board {
     pub fn new(
@@ -492,6 +581,16 @@ impl Board {
             hover: None,
             pointer: None,
             message: None,
+            fallen_view: false,
+            fallen: Vec::new(),
+            colors: Vec::new(),
+            falling: Vec::new(),
+            leaving: BTreeSet::new(),
+            undo: Vec::new(),
+            undo_waits: false,
+            offer: None,
+            crumpled: Picture::load(CRUMPLED_NOTE).sized(37.0 * scale),
+            tray: TrayPlaces::default(),
             fade: None,
             scroll: 0.0,
             scroll_to: 0.0,
@@ -512,6 +611,7 @@ impl Board {
             drawn: [None, None],
         };
         board.replace_shelf(shelf);
+        board.read_fallen();
         board.resize(size, scale);
         board
     }
@@ -526,6 +626,7 @@ impl Board {
             self.frame = Frame::new(scale);
             self.stickier = Picture::load(STICKIER).sized(132.0 * scale);
             self.stickier_large = None;
+            self.crumpled = Picture::load(CRUMPLED_NOTE).sized(37.0 * scale);
             self.writings.clear();
             self.forget_sheets();
         }
@@ -595,9 +696,16 @@ impl Board {
     /// Reads the notes again, keeping the drawings of those that didn't change.
     pub fn reload(&mut self, now: Instant) {
         let current = self.current_name();
-        let shelf = Shelf::load(&self.dir, &self.pins);
+        let mut shelf = if self.fallen_view {
+            Shelf::fallen(&self.dir, SystemTime::now())
+        } else {
+            Shelf::load(&self.dir, &self.pins)
+        };
+        shelf.cards.retain(|c| !self.leaving.contains(&c.name));
         self.replace_shelf(shelf);
+        self.read_fallen();
         self.find(now);
+        self.scroll_by(0.0, true);
         self.current = current.and_then(|name| self.place_of(&name));
     }
 
@@ -629,6 +737,178 @@ impl Board {
             .collect();
         self.order = (0..self.shelf.cards.len()).collect();
         self.hover = None;
+    }
+
+    /// Finds out which deleted notes there are, for the tray.
+    fn read_fallen(&mut self) {
+        self.fallen = trash::list(&self.dir);
+        self.colors = self
+            .fallen
+            .iter()
+            .take(CRUMPLED)
+            .map(|note| {
+                let text = shelf::read_note(&note.path).unwrap_or_default();
+                let color = crate::format::parse(&text).color;
+                color.unwrap_or(toolbar::DEFAULT_NOTE)
+            })
+            .collect();
+    }
+
+    /// Where every note is, from the top of the first row.
+    fn spread(&self) -> HashMap<String, (i32, i32)> {
+        let place = |slot| {
+            let (x, y) = self.corner(slot);
+            (x, y + self.scroll.round() as i32)
+        };
+        (0..self.order.len())
+            .map(|slot| (self.card(slot).name.clone(), place(slot)))
+            .collect()
+    }
+
+    /// Has every note move from where it was `before` to its new place.
+    fn slide_from(&mut self, before: &HashMap<String, (i32, i32)>, now: Instant) {
+        if self.calm {
+            return;
+        }
+        let after = self.spread();
+        for (card, view) in self.shelf.cards.iter().zip(&mut self.views) {
+            if let (Some(from), Some(to)) = (before.get(&card.name), after.get(&card.name))
+                && from != to
+            {
+                view.slide = Some((from.0 - to.0, from.1 - to.1, now));
+            }
+        }
+    }
+
+    /// Takes the note in `slot` off the board. It falls into the tray while its file is moved.
+    fn take_down(&mut self, slot: usize, now: Instant) -> Option<Ask> {
+        if self.fallen_view {
+            return None;
+        }
+        let before = self.spread();
+        let (x, y) = self.corner(slot);
+        let i = self.order[slot];
+        let card = self.shelf.cards.remove(i);
+        let view = self.views.remove(i);
+        let color = card.doc.color.unwrap_or(toolbar::DEFAULT_NOTE);
+        let pitch = self.places.pitch;
+        if !self.calm
+            && let Some(sheet) = view.sheet
+        {
+            self.falling.push(Falling {
+                pixels: sheet.pixels,
+                side: pitch,
+                from: ((x + pitch / 2) as f32, (y + pitch / 2) as f32),
+                color,
+                turn: if slot.is_multiple_of(2) { 1.0 } else { -1.0 },
+                at: now,
+            });
+        }
+        self.colors.insert(0, color);
+        self.offer = Some((title(&card.doc.text), now));
+        self.message = None;
+        self.leaving.insert(card.name.clone());
+        self.arrange();
+        self.scroll_by(0.0, true);
+        self.slide_from(&before, now);
+        self.hover = None;
+        // The next note, or the one before; never one that the search didn't find.
+        self.current = self
+            .lit_from(slot as isize, 1)
+            .or_else(|| self.lit_from(slot as isize - 1, -1));
+        Some(Ask::Delete(card.name))
+    }
+
+    /// Says how deleting the note `name` went.
+    pub fn fell(
+        &mut self,
+        name: &str,
+        result: std::io::Result<Fallen>,
+        now: Instant,
+    ) -> Option<Ask> {
+        self.leaving.remove(name);
+        match result {
+            Ok(note) => {
+                // Unless the notes were read again since.
+                if !self.fallen.contains(&note) {
+                    self.fallen.insert(0, note.clone());
+                }
+                self.undo.push(note);
+                if std::mem::take(&mut self.undo_waits) {
+                    return self.undo();
+                }
+            }
+            Err(err) => {
+                eprintln!("could not delete {name}: {err}");
+                self.undo_waits = false;
+                self.offer = None;
+                self.falling.clear();
+                let before = self.spread();
+                self.reload(now);
+                self.slide_from(&before, now);
+                self.say("Couldn't take it down", now);
+            }
+        }
+        None
+    }
+
+    /// Sticks the note that was deleted last back up.
+    fn undo(&mut self) -> Option<Ask> {
+        if !self.leaving.is_empty() {
+            self.undo_waits = true;
+            return None;
+        }
+        Some(Ask::Restore(self.undo.last()?.path.clone()))
+    }
+
+    /// Says how putting the deleted note `from` back went.
+    pub fn stuck_back(&mut self, from: &Path, result: std::io::Result<PathBuf>, now: Instant) {
+        self.undo.retain(|note| note.path != from);
+        self.offer = None;
+        self.falling.clear();
+        let before = self.spread();
+        let path = match result {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("could not restore {}: {err}", from.display());
+                self.reload(now);
+                return self.say("Couldn't stick it back", now);
+            }
+        };
+        self.reload(now);
+        if self.fallen_view && self.shelf.cards.is_empty() {
+            // That was the last one.
+            self.show_fallen(false, now);
+        }
+        self.slide_from(&before, now);
+        self.say("Stuck back up", now);
+        if self.fallen_view {
+            return;
+        }
+        // A search must not hide what was just stuck up.
+        let Some(i) = self.shelf.cards.iter().position(|c| c.path == path) else {
+            return;
+        };
+        if !self.views[i].lit {
+            self.query.clear();
+            self.find(now);
+        }
+        self.views[i].stuck = (!self.calm).then_some(now);
+        self.current = self.order.iter().position(|&n| n == i);
+        if let Some(slot) = self.current {
+            self.show(slot);
+        }
+    }
+
+    /// Shows the deleted notes, or the board again.
+    fn show_fallen(&mut self, fallen: bool, now: Instant) {
+        self.fallen_view = fallen;
+        self.query.clear();
+        self.message = None;
+        self.offer = None;
+        self.current = None;
+        (self.scroll, self.scroll_to) = (0.0, 0.0);
+        self.reload(now);
     }
 
     fn card(&self, slot: usize) -> &Card {
@@ -740,6 +1020,10 @@ impl Board {
                 self.query_changed(now);
             }
             Press::Escape => {
+                if self.query.is_empty() && self.fallen_view {
+                    self.show_fallen(false, now);
+                    return None;
+                }
                 if self.query.is_empty() {
                     return Some(Ask::Close);
                 }
@@ -774,6 +1058,11 @@ impl Board {
                 let slot = self.current?;
                 self.toggle_pin(slot, now);
             }
+            Press::Delete => {
+                let slot = self.current?;
+                return self.take_down(slot, now);
+            }
+            Press::Undo => return self.undo(),
             Press::New => return Some(Ask::New),
         }
         None
@@ -797,7 +1086,11 @@ impl Board {
     fn open(&mut self, slot: usize, now: Instant) -> Option<Ask> {
         let path = self.card(slot).path.clone();
         if path.is_file() {
-            return Some(Ask::Open(path));
+            return Some(if self.fallen_view {
+                Ask::Restore(path)
+            } else {
+                Ask::Open(path)
+            });
         }
         // Deleted or renamed since the board was opened.
         self.reload(now);
@@ -822,6 +1115,10 @@ impl Board {
     }
 
     fn toggle_pin(&mut self, slot: usize, now: Instant) {
+        if self.fallen_view {
+            return;
+        }
+        let before = self.spread();
         let name = self.card(slot).name.clone();
         let pinned = !self.pins.remove(&name);
         if pinned {
@@ -843,6 +1140,7 @@ impl Board {
         pairs.sort_by(|a, b| shelf::by_place(&a.0, &b.0));
         (self.shelf.cards, self.views) = pairs.into_iter().unzip();
         self.arrange();
+        self.slide_from(&before, now);
         self.hover = None;
         self.current = self.place_of(&name);
         if let Some(slot) = self.current {
@@ -871,9 +1169,12 @@ impl Board {
                 return self.say("Couldn't save the note", now);
             }
         }
+        let before = self.spread();
         // A search would hide what was just stuck up.
         self.query.clear();
+        self.fallen_view = false;
         self.reload(now);
+        self.slide_from(&before, now);
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.current = self.place_of(&name);
         if let Some(slot) = self.current {
@@ -954,8 +1255,8 @@ impl Board {
         self.places.pitch as f32 / 2.0
     }
 
-    fn button_place(&self, slot: usize, number: i32) -> Clip4 {
-        let (x, y) = self.corner(slot);
+    /// Where a button is of the note whose corner is at `(x, y)`, counted from the right.
+    fn button_place(&self, (x, y): (i32, i32), number: i32) -> Clip4 {
         let p = &self.places;
         let side = self.px(BUTTON);
         let right = x + p.margin + p.card - self.px(5.0) - number * side;
@@ -977,6 +1278,12 @@ impl Board {
         if within(self.close_place()) {
             return Spot::Close;
         }
+        if self.tray.offer.is_some_and(|(_, button)| within(button)) {
+            return Spot::StickBack;
+        }
+        if self.tray.fallen.is_some_and(within) {
+            return Spot::Fallen;
+        }
         let p = &self.places;
         if !within(p.wall) {
             return Spot::Frame;
@@ -994,12 +1301,14 @@ impl Board {
         if slot >= self.order.len() || !inside(dx) || !inside(dy) {
             return Spot::Wall;
         }
-        if within(self.button_place(slot, 0)) {
-            Spot::CopyButton(slot)
-        } else if within(self.button_place(slot, 1)) {
-            Spot::PinButton(slot)
-        } else {
-            Spot::Note(slot)
+        let button = |n| within(self.button_place(self.corner(slot), n));
+        match (self.fallen_view, button(0), button(1), button(2)) {
+            (true, true, ..) => Spot::CopyButton(slot),
+            (true, ..) => Spot::Note(slot),
+            (_, true, ..) => Spot::DeleteButton(slot),
+            (_, _, true, _) => Spot::CopyButton(slot),
+            (_, _, _, true) => Spot::PinButton(slot),
+            _ => Spot::Note(slot),
         }
     }
 
@@ -1007,10 +1316,8 @@ impl Board {
     pub fn point(&mut self, at: Option<(f32, f32)>) {
         self.pointer = at;
         self.hover = at.map(|at| self.spot(at));
-        match self.hover {
-            Some(Spot::Note(slot) | Spot::PinButton(slot) | Spot::CopyButton(slot)) => {
-                self.current = Some(slot)
-            }
+        match self.hover.and_then(on_note) {
+            Some(slot) => self.current = Some(slot),
             _ if !self.searching() => self.current = None,
             _ => {}
         }
@@ -1025,17 +1332,39 @@ impl Board {
                 self.toggle_pin(slot, now);
                 None
             }
+            Spot::DeleteButton(slot) => {
+                // The next note has just moved under the pointer: a double click takes down
+                // one note, not two.
+                let falls = |at: Instant| now.saturating_duration_since(at) < FALL;
+                if self.offer.as_ref().is_some_and(|(_, at)| falls(*at)) {
+                    return None;
+                }
+                let ask = self.take_down(slot, now);
+                self.current = None;
+                ask
+            }
+            Spot::StickBack => self.undo(),
+            Spot::Fallen => {
+                self.show_fallen(!self.fallen_view, now);
+                None
+            }
             Spot::Frame | Spot::Wall => None,
         }
     }
 
     pub fn next(&self) -> Next {
-        let sticking = self.views.iter().any(|v| v.stuck.is_some());
-        if self.fade.is_some() || sticking || self.scroll != self.scroll_to {
+        let moving = |v: &View| v.stuck.is_some() || v.slide.is_some();
+        if self.fade.is_some()
+            || !self.falling.is_empty()
+            || self.scroll != self.scroll_to
+            || self.views.iter().any(moving)
+        {
             return Next::Frame;
         }
-        match &self.message {
-            Some((_, at)) => Next::At(*at + MESSAGE),
+        let message = self.message.as_ref().map(|(_, at)| *at + MESSAGE);
+        let offer = self.offer.as_ref().map(|(_, at)| *at + OFFER);
+        match message.into_iter().chain(offer).min() {
+            Some(at) => Next::At(at),
             None => Next::Idle,
         }
     }
@@ -1052,14 +1381,13 @@ impl Board {
         {
             self.fade = None;
         }
+        let over = |at: Instant, time: Duration| now.saturating_duration_since(at) >= time;
         for view in &mut self.views {
-            if view
-                .stuck
-                .is_some_and(|at| now.saturating_duration_since(at) >= STICK)
-            {
-                view.stuck = None;
-            }
+            view.stuck.take_if(|at| over(*at, STICK));
+            view.slide.take_if(|(_, _, at)| over(*at, SLIDE));
         }
+        self.falling.retain(|f| !over(f.at, FALL));
+        self.offer.take_if(|(_, at)| over(*at, OFFER));
         if self
             .message
             .as_ref()
@@ -1083,6 +1411,7 @@ impl Board {
         }
         self.advance(now);
         self.prepare();
+        self.lay_tray();
         let items = self.list(now);
         // What looks different from the last frame, where it was and where it is.
         let mut changed: Vec<Clip4> = Vec::new();
@@ -1224,7 +1553,7 @@ impl Board {
         let mut free_from = p.wall.1;
         for slot in 0..self.order.len() {
             let i = self.order[slot];
-            let (x, mut y) = self.corner(slot);
+            let (mut x, mut y) = self.corner(slot);
             if slot % p.columns == p.columns - 1 || slot + 2 > self.order.len() {
                 free_from = free_from.max(
                     y + if slot % p.columns == p.columns - 1 {
@@ -1235,6 +1564,12 @@ impl Board {
                 );
             }
             let view = &self.views[i];
+            if let Some((dx, dy, at)) = view.slide {
+                let t = now.saturating_duration_since(at).as_secs_f32() / SLIDE.as_secs_f32();
+                let left = (1.0 - t).max(0.0).powi(3);
+                x += (dx as f32 * left).round() as i32;
+                y += (dy as f32 * left).round() as i32;
+            }
             let mut landed = 0;
             if let Some(at) = view.stuck {
                 let t = now.saturating_duration_since(at).as_secs_f32() / STICK.as_secs_f32();
@@ -1257,6 +1592,7 @@ impl Board {
                     let button = match self.hover {
                         Some(Spot::PinButton(s)) if s == slot => 1,
                         Some(Spot::CopyButton(s)) if s == slot => 2,
+                        Some(Spot::DeleteButton(s)) if s == slot => 3,
                         _ => 0,
                     };
                     (button, self.hover_on(slot)).hash(h);
@@ -1296,14 +1632,224 @@ impl Board {
             look: 2,
             thing: Thing::Tray,
         });
+        for &(x, y, color) in &self.tray.crumpled {
+            items.push(Item {
+                place: (x, y, x + self.crumpled.w, y + self.crumpled.h),
+                look: look(&|h| (3, color).hash(h)),
+                thing: Thing::Crumpled { x, y, color },
+            });
+        }
+        if let Some(place) = self.tray.fallen {
+            items.push(Item {
+                place,
+                look: look(&|h| {
+                    let hovered = self.hover == Some(Spot::Fallen);
+                    (4, self.fallen_line(), hovered).hash(h);
+                }),
+                thing: Thing::Fallen,
+            });
+        }
+        if let (Some((place, _)), Some((what, _))) = (self.tray.offer, &self.offer) {
+            items.push(Item {
+                place,
+                look: look(&|h| (5, what, self.hover == Some(Spot::StickBack)).hash(h)),
+                thing: Thing::Offer,
+            });
+        }
+        // From the header down to the tray, but never over the frame.
+        let room = (p.header.0, p.header.1, p.header.2, p.h - self.px(3.0));
+        for (n, note) in self.falling.iter().enumerate() {
+            let place = match self.fall_of(note, now) {
+                (fall, false) => fall.place(note.side),
+                (fall, true) => {
+                    let (x, y) = (fall.x as i32, fall.y as i32);
+                    (x, y, x + self.crumpled.w, y + self.crumpled.h)
+                }
+            };
+            if let Some(place) = both(place, room) {
+                items.push(Item {
+                    place,
+                    look: look(&|h| now.saturating_duration_since(note.at).hash(h)),
+                    thing: Thing::Falling(n),
+                });
+            }
+        }
         items
     }
 
+    /// Where a falling note is now. At the end it is a crumpled one, given by its corner.
+    fn fall_of(&self, note: &Falling, now: Instant) -> (ink::Fall, bool) {
+        let t = now.saturating_duration_since(note.at).as_secs_f32() / FALL.as_secs_f32();
+        let t = t.min(1.0);
+        let to = self.crumple_corner(0);
+        let middle = (
+            to.0 as f32 + self.crumpled.w as f32 / 2.0,
+            to.1 as f32 + self.crumpled.h as f32 / 2.0,
+        );
+        let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+        // The glue gives way on one side, it hangs for a moment, then it drops.
+        let loose = smooth((t / 0.28).min(1.0));
+        let down = ((t - 0.16) / 0.68).clamp(0.0, 1.0);
+        let shrunk = smooth(((down - 0.35) / 0.65).clamp(0.0, 1.0));
+        if t > 0.84 {
+            // One small hop on the tray.
+            let hop = ((t - 0.84) / 0.16 * std::f32::consts::PI).sin() * 7.0 * self.scale;
+            let fall = ink::Fall {
+                x: to.0 as f32,
+                y: to.1 as f32 - hop,
+                size: 1.0,
+                turn: 0.0,
+                limp: 0.0,
+            };
+            return (fall, true);
+        }
+        let small = self.crumpled.w as f32 / note.side as f32;
+        let fall = ink::Fall {
+            x: note.from.0 + (middle.0 - note.from.0) * smooth(down),
+            y: note.from.1 + (middle.1 - note.from.1) * down * down,
+            size: 1.0 + (small - 1.0) * shrunk,
+            turn: note.turn * (0.3 * loose + 0.9 * down * down),
+            limp: loose + 0.6 * down,
+        };
+        (fall, false)
+    }
+
+    /// The corner of the crumpled note number `n` on the tray, from the right.
+    fn crumple_corner(&self, n: usize) -> (i32, i32) {
+        let p = &self.places;
+        let right = self.tray.fallen.map_or(p.wall.2, |place| place.0) - self.px(10.0);
+        let step = self.crumpled.w - self.px(6.0);
+        let x = right - self.crumpled.w - n as i32 * step;
+        // Not all on one line, as they fell.
+        let y = p.h - self.px(ink::FRONT) - self.px(6.0) - self.crumpled.h;
+        (x, y + if n % 2 == 1 { self.px(3.0) } else { 0 })
+    }
+
+    fn fallen_count(&self) -> usize {
+        self.fallen.len() + self.leaving.len()
+    }
+
+    fn fallen_line(&self) -> String {
+        match self.fallen_count() {
+            _ if self.fallen_view => "Back to the board".into(),
+            1 => "1 fallen note".into(),
+            n => format!("{n} fallen notes"),
+        }
+    }
+
+    /// Decides where the things on the tray go. What doesn't fit is left out.
+    fn lay_tray(&mut self) {
+        let old = std::mem::take(&mut self.tray);
+        let count = self.fallen_count();
+        let p = self.places;
+        let left = self.frame.tray_place(p.h).2 + self.px(14.0);
+        let mut right = p.wall.2 - self.px(10.0);
+        let high = self.px(28.0);
+        let top = p.h - self.px(ink::FRONT) - self.px(ink::LEDGE) + self.px(2.0);
+        let pad = self.px(12.0);
+        if count > 0 || self.fallen_view {
+            let n = self.writing(&self.fallen_line(), TRAY_TEXT);
+            let wide = self.writings[n].width.ceil() as i32 + 2 * pad;
+            if right - wide >= left {
+                self.tray.fallen = Some((right - wide, top, right, top + high));
+                right -= wide + self.px(10.0);
+            }
+        }
+        if let Some((what, _)) = &self.offer {
+            let what = format!("{what} fell off");
+            let n = self.writing(&what, TRAY_TEXT);
+            let told = self.writings[n].width.ceil() as i32;
+            let n = self.writing(STICK_BACK, TRAY_TEXT);
+            let button = self.writings[n].width.ceil() as i32;
+            let wide = pad + told + self.px(18.0) + button + pad;
+            if left + wide > right {
+                // On a narrow board, what can be done now matters more than the count.
+                self.tray.fallen = None;
+                right = p.wall.2 - self.px(10.0);
+            }
+            let end = (left + wide).min(right);
+            let place = (left, top, end, top + high);
+            let from = (end - pad - button - self.px(9.0)).max(left);
+            self.tray.offer = Some((place, (from, top, end, top + high)));
+        }
+        if self.tray.fallen.is_some() {
+            let first = self.tray.offer.map_or(left, |(place, _)| place.2);
+            // Those still in the air aren't on the tray yet.
+            let shown = count.min(CRUMPLED).min(self.colors.len());
+            for n in self.falling.len()..shown {
+                let (x, y) = self.crumple_corner(n);
+                if x >= first + self.px(4.0) {
+                    self.tray.crumpled.push((x, y, self.colors[n]));
+                }
+            }
+        }
+        // What is under a pointer that didn't move may have changed.
+        let same = old.fallen == self.tray.fallen && old.offer == self.tray.offer;
+        if !same && let Some(at) = self.pointer {
+            self.hover = Some(self.spot(at));
+        }
+    }
+
+    fn paint_pill(&mut self, canvas: &mut Canvas, part: Clip, place: Clip4, hovered: bool) {
+        let s = self.scale;
+        let (x, y) = (place.0 as f32, place.1 as f32);
+        let (w, h) = ((place.2 - place.0) as f32, (place.3 - place.1) as f32);
+        let (r, ring) = (9.0 * s, if hovered { YELLOW_CHALK } else { CHALK });
+        canvas.round_rect(x, y, w, h, r, toolbar::rgb_color(INK), part);
+        canvas.round_ring(x, y, w, h, r, 1.6 * s, toolbar::rgb_color(ring), part);
+    }
+
+    fn paint_fallen(&mut self, canvas: &mut Canvas, part: Clip) {
+        let Some(place) = self.tray.fallen else {
+            return;
+        };
+        let hovered = self.hover == Some(Spot::Fallen);
+        self.paint_pill(canvas, part, place, hovered);
+        let n = self.writing(&self.fallen_line(), TRAY_TEXT);
+        let y = (place.1 + place.3) as f32 / 2.0 - self.writings[n].height() / 2.0;
+        let color = if hovered { YELLOW_CHALK } else { CHALK };
+        let at = ((place.0 + self.px(12.0)) as f32, y);
+        self.write(canvas, part, n, at, color);
+    }
+
+    fn paint_offer(&mut self, canvas: &mut Canvas, part: Clip) {
+        let (Some((place, button)), Some((what, _))) = (self.tray.offer, &self.offer) else {
+            return;
+        };
+        let what = format!("{what} fell off");
+        let s = self.scale;
+        self.paint_pill(canvas, part, place, false);
+        let n = self.writing(&what, TRAY_TEXT);
+        let middle = (place.1 + place.3) as f32 / 2.0;
+        let y = middle - self.writings[n].height() / 2.0;
+        let told = Clip {
+            x1: part.x1.min(button.0),
+            ..part
+        };
+        self.write(
+            canvas,
+            told,
+            n,
+            ((place.0 + self.px(12.0)) as f32, y),
+            CHALK,
+        );
+        let n = self.writing(STICK_BACK, TRAY_TEXT);
+        let x = (button.0 + self.px(9.0)) as f32;
+        self.write(canvas, part, n, (x, y), YELLOW_CHALK);
+        let end = x + self.writings[n].width;
+        let low = middle + 9.0 * s;
+        let width = if self.hover == Some(Spot::StickBack) {
+            2.6 * s
+        } else {
+            1.4 * s
+        };
+        let line = [(x, low), (end, low - 1.0 * s)];
+        let pen = &mut self.artists[0].pen;
+        pen.chalk_line(canvas, part, &line, width, YELLOW_CHALK);
+    }
+
     fn hover_on(&self, slot: usize) -> bool {
-        matches!(
-            self.hover,
-            Some(Spot::Note(s) | Spot::PinButton(s) | Spot::CopyButton(s)) if s == slot
-        )
+        self.hover.and_then(on_note) == Some(slot)
     }
 
     /// What the top right corner says.
@@ -1317,13 +1863,22 @@ impl Board {
                 };
             }
             Some(Spot::CopyButton(_)) if self.message.is_none() => return "Copy the text".into(),
+            Some(Spot::DeleteButton(_)) if self.message.is_none() => return "Take it down".into(),
+            Some(Spot::Note(_)) if self.message.is_none() && self.fallen_view => {
+                return "Stick it back".into();
+            }
             _ => {}
         }
         if let Some((text, _)) = &self.message {
             return text.clone();
         }
         let all = self.shelf.cards.len();
-        let notes = if all == 1 { "note" } else { "notes" };
+        let notes = match (self.fallen_view, all) {
+            (true, 1) => "fallen note",
+            (true, _) => "fallen notes",
+            (_, 1) => "note",
+            _ => "notes",
+        };
         if self.searching() {
             format!("{} of {all} {notes}", self.found())
         } else if self.shelf.unreadable > 0 {
@@ -1352,6 +1907,22 @@ impl Board {
                 Thing::Bar => self.paint_bar(canvas, part),
                 Thing::Empty => self.paint_empty(canvas, part),
                 Thing::Tray => self.frame.draw_tray(&mut self.artists[0].pen, canvas, part),
+                Thing::Crumpled { x, y, color } => self.crumpled.draw(canvas, part, (x, y), color),
+                Thing::Fallen => self.paint_fallen(canvas, part),
+                Thing::Offer => self.paint_offer(canvas, part),
+                Thing::Falling(n) => {
+                    let note = &self.falling[n];
+                    let now = self.last_frame.unwrap_or(note.at);
+                    match self.fall_of(note, now) {
+                        (fall, false) => {
+                            ink::limp_note(canvas, part, &note.pixels, note.side, fall)
+                        }
+                        (fall, true) => {
+                            let at = (fall.x as i32, fall.y as i32);
+                            self.crumpled.draw(canvas, part, at, note.color);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1369,22 +1940,30 @@ impl Board {
         let p = self.places;
         let current = self.current == Some(slot);
         let searching = self.searching();
-        let buttons = [
-            (
-                1,
-                self.button_place(slot, 1),
-                self.hover == Some(Spot::PinButton(slot)),
-            ),
-            (
-                2,
-                self.button_place(slot, 0),
-                self.hover == Some(Spot::CopyButton(slot)),
-            ),
+        let mut buttons = vec![
+            (3, Spot::DeleteButton(slot)),
+            (2, Spot::CopyButton(slot)),
+            (1, Spot::PinButton(slot)),
         ];
+        if self.fallen_view {
+            buttons = vec![(2, Spot::CopyButton(slot))];
+        }
+        let buttons: Vec<(i32, Clip4, bool)> = buttons
+            .into_iter()
+            .zip(0..)
+            .map(|((kind, spot), n)| {
+                let place = self.button_place((x, y), n);
+                (kind, place, self.hover == Some(spot))
+            })
+            .collect();
         let show_buttons = self.hover_on(slot);
         let view = &self.views[i];
         let Some(sheet) = &view.sheet else { return };
-        copy_faded(canvas, part, (x, y), &sheet.pixels, p.pitch, lit);
+        if view.slide.is_some() {
+            copy_over(canvas, part, (x, y), &sheet.pixels, p.pitch, lit);
+        } else {
+            copy_faded(canvas, part, (x, y), &sheet.pixels, p.pitch, lit);
+        }
         let pen = &mut self.artists[0].pen;
         for &[rx, ry, w, h] in &sheet.rings {
             let ring = [x as f32 + rx, y as f32 + ry, w, h];
@@ -1459,7 +2038,14 @@ impl Board {
                 );
                 canvas.round_ring(bx + pad, by + pad, iw, ih, r, 1.2 * s, ink_color, part);
                 let (cx, cy) = (bx + w / 2.0, by + h / 2.0);
-                if kind == 1 {
+                if kind == 3 {
+                    // A cross.
+                    for d in [-1.0, 1.0] {
+                        let arm = 4.6 * s;
+                        let line = [(cx - arm, cy - d * arm), (cx + arm, cy + d * arm)];
+                        pen.ink_line(canvas, part, &line, 2.4 * s, INK);
+                    }
+                } else if kind == 1 {
                     // A small pin, on a slant.
                     let line = [(cx + 1.0 * s, cy + 0.5 * s), (cx - 4.5 * s, cy + 6.0 * s)];
                     pen.ink_line(canvas, part, &line, 1.6 * s, INK);
@@ -1575,7 +2161,12 @@ impl Board {
             ..part
         };
         if self.query.is_empty() {
-            let n = self.writing("Type to search", 23.0);
+            let hint = if self.fallen_view {
+                "Fallen notes. Click one to stick it back."
+            } else {
+                "Type to search"
+            };
+            let n = self.writing(hint, 23.0);
             let h = self.writings[n].height();
             let hint = ink::mix(CHALK, BOARD, 0.18);
             self.write(canvas, area, n, (from, middle - h / 2.0), hint);
@@ -1648,6 +2239,30 @@ impl Board {
     }
 }
 
+/// The place of the note that `spot` is on, if it is on one.
+fn on_note(spot: Spot) -> Option<usize> {
+    match spot {
+        Spot::Note(slot)
+        | Spot::PinButton(slot)
+        | Spot::CopyButton(slot)
+        | Spot::DeleteButton(slot) => Some(slot),
+        _ => None,
+    }
+}
+
+/// What a note is called on the tray: its first line, shortened.
+fn title(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+    let line = line
+        .unwrap_or("A note")
+        .trim_start_matches(['-', '*', '#', ' ']);
+    let mut short: String = line.chars().take(22).collect();
+    if line.chars().nth(22).is_some() {
+        short = format!("{}…", short.trim_end());
+    }
+    short
+}
+
 /// The start of the line that byte `at` of `text` is on; within a very long line, a little
 /// before `at`.
 fn line_start(text: &str, at: usize) -> usize {
@@ -1701,13 +2316,57 @@ fn copy_faded(
     }
 }
 
-/// Fewer, larger places to draw: many small ones (a scroll, a fade) become the box around them.
-fn join(places: Vec<Clip4>) -> Vec<Clip4> {
-    if places.len() <= 6 {
-        return places;
+/// Like `copy_faded`, for a note that passes over others: the board around it stays clear.
+fn copy_over(
+    canvas: &mut Canvas,
+    part: Clip,
+    (x, y): (i32, i32),
+    from: &[u32],
+    side: i32,
+    lit: u32,
+) {
+    let x0 = part.x0.max(x).max(0);
+    let x1 = part.x1.min(x + side).min(canvas.width as i32);
+    let y0 = part.y0.max(y).max(0);
+    let y1 = part.y1.min(y + side).min(canvas.height as i32);
+    if x0 >= x1 {
+        return;
     }
+    let dim = lit.min(256) as f32 / 256.0;
+    for row in y0..y1 {
+        let from = &from[((row - y) * side + x0 - x) as usize..][..(x1 - x0) as usize];
+        let to = &mut canvas.pixels[(row * canvas.width as i32 + x0) as usize..];
+        for (to, &from) in to.iter_mut().zip(from) {
+            if from != BOARD {
+                *to = if lit >= 256 {
+                    from
+                } else {
+                    ink::mix(BOARD, from, dim)
+                };
+            }
+        }
+    }
+}
+
+/// Fewer places to draw: two whose box is no larger than both together become that box, since
+/// what they share would be drawn twice. Many small ones (a scroll, a fade) become one.
+fn join(places: Vec<Clip4>) -> Vec<Clip4> {
     let around = |a: Clip4, b: Clip4| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
-    places.into_iter().reduce(around).into_iter().collect()
+    let size = |a: Clip4| (a.2 - a.0) as i64 * (a.3 - a.1) as i64;
+    let mut joined: Vec<Clip4> = Vec::with_capacity(places.len());
+    for mut place in places {
+        while let Some(at) = joined
+            .iter()
+            .position(|&other| size(around(place, other)) <= size(place) + size(other))
+        {
+            place = around(place, joined.swap_remove(at));
+        }
+        joined.push(place);
+    }
+    if joined.len() > 6 {
+        joined = joined.into_iter().reduce(around).into_iter().collect();
+    }
+    joined
 }
 
 /// Where the pins of the notes folder `notes` are kept.
@@ -1761,6 +2420,36 @@ mod tests {
                 height: self.size.1,
             };
             self.board.draw(&mut canvas, age, self.now)
+        }
+
+        /// Does what the window does with the board's wishes about files.
+        fn act(&mut self, ask: Option<Ask>) {
+            let more = match ask {
+                Some(Ask::Delete(name)) => {
+                    let result = trash::delete(&self.dir, &name);
+                    self.board.fell(&name, result, self.now)
+                }
+                Some(Ask::Restore(path)) => {
+                    let result = trash::restore(&self.dir, &path);
+                    self.board.stuck_back(&path, result, self.now);
+                    None
+                }
+                _ => None,
+            };
+            if more.is_some() {
+                self.act(more);
+            }
+        }
+
+        fn delete(&mut self, name: &str) {
+            let slot = self.board.place_of(name).unwrap();
+            let ask = self.board.take_down(slot, self.now);
+            self.act(ask);
+        }
+
+        fn names(&self) -> Vec<String> {
+            let cards = &self.board.shelf.cards;
+            cards.iter().map(|c| c.name.clone()).collect()
         }
 
         fn wait(&mut self, millis: u64) {
@@ -1914,7 +2603,7 @@ mod tests {
         assert_eq!(desk.board.spot(at), Spot::Note(1));
         let asked = desk.board.click(at, now);
         assert_eq!(asked, Some(Ask::Open(desk.dir.join("b.md"))));
-        let copy = middle(desk.board.button_place(1, 0));
+        let copy = middle(desk.board.button_place((x, y), 1));
         let Some(Ask::Copy(copied)) = desk.board.click(copy, now) else {
             panic!("copies");
         };
@@ -1922,7 +2611,7 @@ mod tests {
             copied,
             "Trip to Lisbon\n- book the train\n- renew passport\n- pack light\n"
         );
-        let pin = middle(desk.board.button_place(1, 1));
+        let pin = middle(desk.board.button_place((x, y), 2));
         assert_eq!(desk.board.click(pin, now), None);
         assert_eq!(desk.board.card(0).name, "b.md");
         assert!(desk.board.card(0).pinned);
@@ -1934,6 +2623,148 @@ mod tests {
         desk.board.saver.flush_all();
         let pins = shelf::load_pins(&desk.dir.join("pins.txt"));
         assert_eq!(pins, BTreeSet::from(["b.md".to_string()]));
+    }
+
+    #[test]
+    fn a_deleted_note_falls_and_is_stuck_back() {
+        let mut desk = desk("delete");
+        let middle = |c: Clip4| ((c.0 + c.2) as f32 / 2.0, (c.1 + c.3) as f32 / 2.0);
+        desk.draw(0);
+        assert!(desk.board.tray.fallen.is_none(), "nothing on the tray yet");
+        let before = desk.names();
+        let cross = middle(desk.board.button_place(desk.board.corner(1), 0));
+        desk.board.point(Some(cross));
+        assert_eq!(desk.board.tally(), "Take it down");
+        let ask = desk.board.click(cross, desk.now);
+        assert_eq!(ask, Some(Ask::Delete("b.md".into())));
+        // The other half of a double click doesn't take down the next note.
+        assert_eq!(desk.board.click(cross, desk.now), None);
+        assert_eq!(desk.board.shelf.cards.len(), 11);
+        desk.act(ask);
+        assert!(!desk.dir.join("b.md").exists());
+        desk.draw(1);
+        assert_eq!(desk.board.falling.len(), 1);
+        assert_eq!(desk.board.offer.as_ref().unwrap().0, "Trip to Lisbon");
+        assert_eq!(desk.board.fallen_line(), "1 fallen note");
+        desk.wait(1000);
+        desk.draw(1);
+        assert_eq!(desk.board.falling.len(), 0);
+        assert_eq!(desk.board.tray.crumpled.len(), 1);
+        assert!(matches!(desk.board.next(), Next::At(_)), "nothing moves");
+
+        let back = middle(desk.board.tray.offer.unwrap().1);
+        let ask = desk.board.click(back, desk.now);
+        desk.act(ask);
+        assert_eq!(desk.names(), before);
+        assert_eq!(desk.board.current, Some(1));
+        desk.draw(1);
+        assert!(desk.board.tray.fallen.is_none());
+        assert_eq!(desk.press(Press::Undo), None, "nothing left to undo");
+    }
+
+    #[test]
+    fn undo_goes_back_one_note_at_a_time() {
+        let mut desk = desk("undo");
+        let before = desk.names();
+        for name in ["c.md", "a.md", "widgets/f.md"] {
+            desk.delete(name);
+        }
+        assert_eq!(desk.names().len(), 9);
+        for left in [10, 11, 12] {
+            let ask = desk.press(Press::Undo);
+            desk.act(ask);
+            assert_eq!(desk.names().len(), left);
+        }
+        assert_eq!(desk.names(), before);
+        // Undo pressed while the file is still being moved happens right after.
+        let ask = desk.board.take_down(0, desk.now);
+        assert_eq!(desk.press(Press::Undo), None);
+        desk.act(ask);
+        assert_eq!(desk.names(), before);
+    }
+
+    #[test]
+    fn deleting_while_searching_goes_on_to_the_next_note_found() {
+        let mut desk = desk("found");
+        desk.press(text("eggs"));
+        assert_eq!(desk.board.found(), 2);
+        for left in [1, 0] {
+            assert!(desk.board.current.is_some());
+            let ask = desk.press(Press::Delete);
+            desk.act(ask);
+            assert_eq!(desk.board.found(), left);
+        }
+        assert_eq!(desk.board.current, None);
+        assert_eq!(desk.press(Press::Delete), None);
+        assert_eq!(desk.board.shelf.cards.len(), 10);
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_deleted_stays() {
+        let mut desk = desk("refused");
+        let before = desk.names();
+        let _ = desk.board.take_down(2, desk.now);
+        assert_eq!(desk.names().len(), 11);
+        // Reading the notes again meanwhile doesn't bring it back for a moment.
+        desk.board.reload(desk.now);
+        assert_eq!(desk.names().len(), 11);
+        let refused = Err(std::io::Error::other("the app kept the note"));
+        assert_eq!(desk.board.fell("c.md", refused, desk.now), None);
+        assert_eq!(desk.names(), before);
+        assert_eq!(desk.board.tally(), "Couldn't take it down");
+        assert_eq!(desk.board.fallen_count(), 0);
+    }
+
+    #[test]
+    fn the_fallen_notes_are_shown_and_go_back_one_by_one() {
+        let mut desk = desk("fallen");
+        desk.delete("a.md");
+        desk.wait(5);
+        desk.delete("widgets/f.md");
+        // They are still there for a board opened later.
+        let fonts = crate::fonts::bundled();
+        let pins = desk.dir.join("pins.txt");
+        desk.board = Board::new(desk.dir.clone(), pins, fonts, 1.0, SIZE, ink::FRAME);
+        desk.draw(0);
+        assert_eq!(desk.press(Press::Undo), None);
+        let place = desk.board.tray.fallen.expect("on the tray");
+        let at = ((place.0 + 5) as f32, (place.1 + 5) as f32);
+        assert_eq!(desk.board.click(at, desk.now), None);
+        assert!(desk.board.fallen_view);
+        assert_eq!(desk.board.shelf.cards.len(), 2);
+        assert_eq!(desk.board.shelf.cards[1].days_left, Some(30));
+        assert_eq!(desk.board.tally(), "2 fallen notes");
+        // They can't be deleted, pinned or opened there.
+        desk.press(Press::Home);
+        assert_eq!(desk.press(Press::Delete), None);
+        assert_eq!(desk.press(Press::Pin), None);
+        assert_eq!(desk.board.shelf.cards.len(), 2);
+        let ask = desk.press(Press::Enter);
+        desk.act(ask);
+        assert!(desk.dir.join("widgets/f.md").exists());
+        assert!(desk.board.fallen_view, "one is left");
+        desk.press(Press::Home);
+        let ask = desk.press(Press::Enter);
+        desk.act(ask);
+        assert!(
+            !desk.board.fallen_view,
+            "back to the board after the last one"
+        );
+        assert_eq!(desk.board.shelf.cards.len(), 12);
+        // Escape leaves the fallen notes before it closes the board.
+        desk.delete("a.md");
+        desk.board.show_fallen(true, desk.now);
+        assert_eq!(desk.press(Press::Escape), None);
+        assert!(!desk.board.fallen_view);
+        assert_eq!(desk.press(Press::Escape), Some(Ask::Close));
+    }
+
+    #[test]
+    fn titles_on_the_tray_are_short() {
+        assert_eq!(title("\n  - eggs\nmilk"), "eggs");
+        assert_eq!(title("  "), "A note");
+        assert_eq!(title(&"é".repeat(40)), format!("{}…", "é".repeat(22)));
+        assert_eq!(title(&"é".repeat(22)), "é".repeat(22));
     }
 
     #[test]
@@ -2049,7 +2880,7 @@ mod tests {
             let mut buffers = [desk.pixels.clone(), desk.pixels.clone()];
             for step in 0..100u32 {
                 let at = (dice(SIZE.0) as f32, dice(SIZE.1) as f32);
-                match dice(9) {
+                match dice(12) {
                     0 => drop(desk.press(text(["e", "g", " ", "o"][dice(4) as usize]))),
                     1 => drop(desk.press(Press::Backspace)),
                     2 => desk.board.point(Some(at)),
@@ -2058,6 +2889,15 @@ mod tests {
                     5 => drop(desk.press(Press::Pin)),
                     6 => desk.board.point(None),
                     7 => drop(desk.press(Press::Escape)),
+                    8 if desk.board.order.len() > 3 => {
+                        let ask = desk.press(Press::Delete);
+                        desk.act(ask);
+                    }
+                    9 => {
+                        let ask = desk.press(Press::Undo);
+                        desk.act(ask);
+                    }
+                    10 => desk.board.show_fallen(!desk.board.fallen_view, desk.now),
                     _ => desk.board.copied(true, desk.now),
                 }
                 desk.wait(dice(90) as u64);
@@ -2134,6 +2974,54 @@ mod tests {
         desk.wait(500);
         desk.draw(1);
         desk.save(&format!("{folder}/4.png"));
+        desk.press(Press::Escape);
+        desk.wait(500);
+        desk.draw(1);
+        for name in ["a.md", "e.md"] {
+            desk.delete(name);
+            desk.wait(700);
+            desk.draw(1);
+        }
+        desk.delete("i.md");
+        desk.board.current = None;
+        let mut times = Vec::new();
+        for step in 0..14 {
+            let at = Instant::now();
+            desk.draw(1);
+            times.push(at.elapsed());
+            desk.save(&format!("{folder}/fall-{step:02}.png"));
+            desk.wait(40);
+        }
+        println!("falling frames {times:?}");
+        for _ in 0..6 {
+            let ask = desk.press(Press::Undo);
+            desk.act(ask);
+            desk.wait(700);
+            desk.draw(1);
+            desk.delete("c.md");
+            let mut times = Vec::new();
+            for _ in 0..140 {
+                let at = Instant::now();
+                desk.draw(1);
+                times.push(at.elapsed());
+                desk.wait(4);
+            }
+            let first = times.remove(0);
+            times.sort();
+            println!(
+                "a fall: first {first:?}, median {:?}, slowest {:?}",
+                times[69], times[138]
+            );
+        }
+        desk.draw(1);
+        desk.board.point(Some((950.0, 300.0)));
+        desk.draw(1);
+        desk.save(&format!("{folder}/7.png"));
+        desk.board.point(None);
+        desk.board.show_fallen(true, desk.now);
+        desk.wait(500);
+        desk.draw(1);
+        desk.save(&format!("{folder}/8.png"));
         let mut empty = Desk::new("none", &[], (1180, 760), 1.0);
         empty.draw(0);
         empty.save(&format!("{folder}/5.png"));

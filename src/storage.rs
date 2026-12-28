@@ -247,13 +247,7 @@ pub enum Written {
 pub fn write_checked(path: &Path, bytes: &[u8], expect: Expect) -> io::Result<Written> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        // The old name, shared with copies of the program from before the rename.
-        .open(dir.join(".sticky-note.lock"))?;
-    lock.lock()?;
+    let _lock = lock_folder(dir)?;
 
     let on_disk = match fs::read(path) {
         Ok(current) => Some(Fingerprint::of(&current)),
@@ -273,6 +267,49 @@ pub fn write_checked(path: &Path, bytes: &[u8], expect: Expect) -> io::Result<Wr
     }
     write_atomic(path, bytes)?;
     Ok(Written::Saved(written))
+}
+
+/// Waits for its turn to change the notes in `dir`, which lasts until the answer is dropped.
+pub fn lock_folder(dir: &Path) -> io::Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        // The old name, shared with copies of the program from before the rename.
+        .open(dir.join(".sticky-note.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Moves the file `from` to `to`, unless `to` exists (`AlreadyExists`): it never replaces one.
+pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    // A second name for the file fails if `to` appeared just now, which a rename wouldn't. For
+    // a moment the file has both names; it never has none.
+    match fs::hard_link(from, to) {
+        Ok(()) => {
+            if let Err(err) = fs::remove_file(from) {
+                let _ = fs::remove_file(to);
+                return Err(err);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
+        // Not every disk has links (exFAT, some network shares).
+        Err(_) => match rename_replacing(from, to) {
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                // `widgets` may be a link to another disk.
+                write_atomic(to, &fs::read(from)?)?;
+                fs::remove_file(from)?;
+            }
+            other => other?,
+        },
+    }
+    for path in [from, to] {
+        let _ = sync_dir(path.parent().unwrap_or_else(|| Path::new(".")));
+    }
+    Ok(())
 }
 
 /// `notes/1734.md` becomes `notes/1734 (conflict 1797700000000).md`, never an existing file.

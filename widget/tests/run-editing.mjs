@@ -40,6 +40,8 @@ swap(/PlasmoidItem \{\n {4}id: root\n/, `Item {
     property var testPlasmoid: ({ id: 1, configuration: { notePath: "/note.md" } })
     property string disk: ""    // what the note's file holds, in the wire format
     property int version: 1     // changes with the file, like a fingerprint
+    property bool gone: false   // whether the note is among the deleted ones
+    property int reads: 0
     property alias box: loader.item
     Loader { id: loader; anchors.fill: parent; sourceComponent: root.fullRepresentation }
 `)
@@ -50,6 +52,16 @@ swap(/ {4}P5Support\.DataSource \{\n[\s\S]*?\n {4}\}\n/, `    QtObject {
             Qt.callLater(() => {
                 const done = root.pending[source]
                 delete root.pending[source]
+                if (source.includes(" restore ")) {
+                    root.gone = false
+                    done(0, "/note.md\\n", "")
+                    return
+                }
+                if (source.includes(" read-styled ") && root.gone) {
+                    root.reads += 1
+                    done(3, "", "this note was deleted")
+                    return
+                }
                 if (source.includes(" read-styled ")) {
                     done(0, "v" + root.version + " " + encodeURIComponent(root.disk), "")
                     return

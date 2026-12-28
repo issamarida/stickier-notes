@@ -26,6 +26,8 @@
 //!   after its save id, so two saves never share one. After the last part it prints
 //!   `saved <fingerprint>`, or `conflict <fingerprint> <path of the copy>` when the file had
 //!   changed elsewhere.
+//!   With the exit code 3, the note was deleted and can still be put back.
+//! - `widget restore <path>`: puts that deleted note back and prints its path.
 //! - `widget read …` and `widget write …`: the same with the file's text as it is.
 
 use std::fs::{self, OpenOptions};
@@ -34,12 +36,24 @@ use std::path::{Path, PathBuf};
 
 use crate::format;
 use crate::storage::{self, Expect, Fingerprint, Written};
+use crate::trash;
+
+/// The exit code for a note that is among the deleted ones.
+const DELETED: i32 = 3;
 
 /// Runs a widget command and returns the process exit code.
 pub fn run(args: &[String]) -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let ["read" | "read-styled", path] = args.as_slice()
+        && !Path::new(path).exists()
+        && deleted(Path::new(path)).is_some()
+    {
+        eprintln!("this note was deleted");
+        return DELETED;
+    }
     let result = match args.as_slice() {
         ["new"] => new_note(&storage::notes_dir()).map(|path| println!("{}", path.display())),
+        ["restore", path] => restore(Path::new(path)).map(|path| println!("{}", path.display())),
         [command @ ("read" | "read-styled"), path] => {
             read(Path::new(path), Form::of(command)).map(|out| print!("{out}"))
         }
@@ -67,7 +81,7 @@ pub fn run(args: &[String]) -> i32 {
             _ => Err(invalid("bad fingerprint or part numbers")),
         },
         _ => Err(invalid(
-            "usage: stickier-notes widget new | read[-styled] <path> | \
+            "usage: stickier-notes widget new | restore <path> | read[-styled] <path> | \
              write[-styled] <path> <fingerprint|any> <save-id> <part> <parts> <text>",
         )),
     };
@@ -100,6 +114,30 @@ fn new_note(notes: &Path) -> io::Result<PathBuf> {
         }
     }
     unreachable!()
+}
+
+/// The notes folder of the note at `path`, and the note among the deleted ones there.
+fn deleted(path: &Path) -> Option<(&Path, trash::Fallen)> {
+    let folder = path.parent()?;
+    let file = path.file_name()?.to_str()?;
+    let (dir, name) = if folder.ends_with(storage::WIDGETS) {
+        (folder.parent()?, format!("{}/{file}", storage::WIDGETS))
+    } else {
+        (folder, file.to_string())
+    };
+    Some((dir, trash::last_named(dir, &name)?))
+}
+
+fn restore(path: &Path) -> io::Result<PathBuf> {
+    match deleted(path) {
+        // Put back already, on the board or by another widget.
+        _ if path.is_file() => Ok(path.to_path_buf()),
+        Some((dir, note)) => trash::restore(dir, &note.path),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the note is no longer among the deleted ones",
+        )),
+    }
 }
 
 /// How a command carries the note: the file's text as it is, or the wire format.
@@ -313,6 +351,26 @@ mod tests {
     fn decodes_what_encode_uri_component_produces() {
         // encodeURIComponent("a b'ç") with ' replaced by %27, as the widget sends it.
         assert_eq!(decode("a%20b%27%C3%A7").unwrap(), "a b'ç".as_bytes());
+    }
+
+    #[test]
+    fn a_deleted_note_is_put_back() {
+        let dir = temp_dir("restore");
+        let path = new_note(&dir).unwrap();
+        fs::write(&path, "text").unwrap();
+        let shown = path.to_str().unwrap().to_string();
+        let read = |command: &str| run(&[command.to_string(), shown.clone()]);
+        assert_eq!(read("read-styled"), 0);
+        let name = format!("widgets/{}", path.file_name().unwrap().to_str().unwrap());
+        trash::delete(&dir, &name).unwrap();
+        assert_eq!(read("read-styled"), DELETED);
+        assert_eq!(restore(&path).unwrap(), path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text");
+        assert_eq!(restore(&path).unwrap(), path, "twice does no harm");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read("read-styled"), 1, "missing, but not deleted by us");
+        assert!(restore(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
