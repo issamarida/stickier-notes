@@ -105,6 +105,10 @@ if [ -n "$share" ]; then
         exec_path=$(sed -n 's/^Exec="\(.*\)"$/\1/p' "$share/applications/$id.desktop")
         [ "$exec_path" = "$prefix/bin/stickier-notes" ] || fail "menu entry runs '$exec_path'"
         PATH=/usr/bin:/bin "$exec_path" --version
+        for action in board new; do
+            grep -qxF "Exec=\"$prefix/bin/stickier-notes\" $action" "$share/applications/$id.desktop" ||
+                fail "the menu's action '$action' doesn't run the program with '$action'"
+        done
     fi
     appstreamcli validate --no-net "$share/metainfo/$id.metainfo.xml"
 fi
