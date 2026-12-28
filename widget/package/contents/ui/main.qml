@@ -41,6 +41,7 @@ PlasmoidItem {
     property bool saving: false
     property string error: ""
     property string notice: ""      // not an error, such as a conflict copy; click to dismiss
+    property bool deleted: false    // the note was deleted on the board and can be put back
     property bool replacing: false  // true while text from the file replaces what's shown
     // Typed into the box but not yet copied into `text`. Reading the whole box is only done
     // when a save is due, not on every key, so a long note stays quick to type in.
@@ -122,6 +123,13 @@ PlasmoidItem {
             // A newer read was asked for after this one: its reply decides, not this older one.
             if (thisRead !== readCount)
                 return
+            // Not an error to try again and again: it stays deleted until someone puts it back.
+            deleted = code === 3
+            if (deleted) {
+                loadFailed = true
+                error = ""
+                return
+            }
             if (code !== 0) {
                 loadFailed = true
                 error = failure(code, err, "Couldn't open the note")
@@ -160,6 +168,19 @@ PlasmoidItem {
                 savedText = onDisk
             }
             loaded = true
+        })
+    }
+
+    function putBack() {
+        run("restore " + quote(Plasmoid.configuration.notePath), (code, out, err) => {
+            if (code !== 0) {
+                deleted = false
+                error = failure(code, err, "Couldn't put the note back")
+                retry.start()
+                return
+            }
+            Plasmoid.configuration.notePath = out.trim()
+            load()
         })
     }
 
@@ -225,6 +246,7 @@ PlasmoidItem {
             saving = false
             savedText = snapshot
             error = ""
+            deleted = false
             if (isDirty())
                 saveSoon.restart()
         })
@@ -1017,7 +1039,7 @@ PlasmoidItem {
 
         Rectangle {
             id: errorBar
-            visible: root.error !== "" || root.notice !== ""
+            visible: root.error !== "" || root.notice !== "" || root.deleted
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
@@ -1029,7 +1051,9 @@ PlasmoidItem {
                 id: errorLabel
                 anchors.fill: parent
                 anchors.margins: Kirigami.Units.smallSpacing
-                text: root.error !== "" ? root.error : root.notice
+                text: root.error !== "" ? root.error
+                    : root.deleted ? "This note was deleted. <u>Put it back</u>" : root.notice
+                textFormat: root.error === "" && root.deleted ? Text.StyledText : Text.PlainText
                 color: "#ffffff"
                 wrapMode: Text.Wrap
                 verticalAlignment: Text.AlignVCenter
@@ -1038,7 +1062,8 @@ PlasmoidItem {
             MouseArea {
                 anchors.fill: parent
                 enabled: root.error === ""
-                onClicked: root.notice = ""
+                cursorShape: root.deleted ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: root.deleted ? root.putBack() : root.notice = ""
             }
         }
     }

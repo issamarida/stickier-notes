@@ -6,13 +6,16 @@
 use crate::board::{Ask, Board, Next, Press, Spot, pins_path};
 use crate::instance::{self, Instance, Request};
 use crate::render::Canvas;
+use crate::trash::{self, Fallen};
 use crate::{cli, fonts, ink, motion, storage};
 use cosmic_text::FontSystem;
+use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -36,6 +39,9 @@ enum Event {
     LessMotion,
     /// The board was asked for again.
     Show(Sender<bool>),
+    /// A note was moved to the deleted ones, or put back.
+    Deleted(String, io::Result<Fallen>),
+    Restored(PathBuf, io::Result<PathBuf>),
 }
 
 struct App {
@@ -45,6 +51,8 @@ struct App {
     shown: Option<Shown>,
     modifiers: ModifiersState,
     clipboard: Option<arboard::Clipboard>,
+    /// Deletes and restores that may still be running: the board waits for them when it closes.
+    moves: Vec<JoinHandle<()>>,
     /// What was copied last, to keep it available after the board closes.
     copied: Option<String>,
     fonts_asked: bool,
@@ -96,12 +104,14 @@ pub fn run(started: Instant, measure: bool) -> i32 {
         }
     }
     let calm = event_loop.create_proxy();
+    let old = dir.clone();
     let _ = std::thread::Builder::new()
         .name("motion".into())
         .spawn(move || {
             if motion::wants_less() {
                 let _ = calm.send_event(Event::LessMotion);
             }
+            trash::clear_old(&old, SystemTime::now());
         });
     let mut app = App {
         started,
@@ -110,6 +120,7 @@ pub fn run(started: Instant, measure: bool) -> i32 {
         shown: None,
         modifiers: ModifiersState::empty(),
         clipboard: None,
+        moves: Vec::new(),
         copied: None,
         fonts_asked: false,
         composing: false,
@@ -119,6 +130,9 @@ pub fn run(started: Instant, measure: bool) -> i32 {
     };
     let result = event_loop.run_app(&mut app);
     app.shown = None;
+    for busy in app.moves.drain(..) {
+        let _ = busy.join();
+    }
     // The next board may open from here on.
     drop(lock);
     if let Some(text) = app.copied.take() {
@@ -172,7 +186,42 @@ fn open_in_app(dir: &Path, path: Option<&Path>) {
     }
 }
 
+/// Moves the note `name` to the deleted ones. If the app runs, it does that, because it may have
+/// the note open with changes that aren't saved yet. Otherwise it is kept from starting
+/// meanwhile.
+fn delete(dir: &Path, name: &str) -> io::Result<Fallen> {
+    let state = instance::state_dir(dir);
+    let started = Instant::now();
+    loop {
+        if let Some(_alone) = instance::alone(&state)? {
+            return trash::delete(dir, name);
+        }
+        let asked = instance::ask(&state, &Request::Delete(name.to_string()));
+        // The app may quit right after, with its last window, before its answer gets here. So
+        // the file tells how it went.
+        if storage::note_named(dir, name).is_none() {
+            let gone = || io::Error::new(io::ErrorKind::NotFound, "that note is gone");
+            return trash::last_named(dir, name).ok_or_else(gone);
+        }
+        if started.elapsed() > Duration::from_secs(2) {
+            return Err(asked
+                .err()
+                .unwrap_or_else(|| io::Error::other("the app kept the note")));
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
 impl App {
+    /// Runs `job` beside the window, which goes on drawing.
+    fn beside(&mut self, job: impl FnOnce() -> Event + Send + 'static) {
+        let proxy = self.proxy.clone();
+        self.moves.retain(|busy| !busy.is_finished());
+        self.moves.push(thread::spawn(move || {
+            let _ = proxy.send_event(job());
+        }));
+    }
+
     fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
         if self.clipboard.is_none() {
             self.clipboard = arboard::Clipboard::new().ok();
@@ -246,6 +295,20 @@ impl App {
             Ask::Close => event_loop.exit(),
             Ask::Open(path) => open_in_app(&self.dir, Some(&path)),
             Ask::New => open_in_app(&self.dir, None),
+            Ask::Delete(name) => {
+                let dir = self.dir.clone();
+                self.beside(move || {
+                    let result = delete(&dir, &name);
+                    Event::Deleted(name, result)
+                });
+            }
+            Ask::Restore(path) => {
+                let dir = self.dir.clone();
+                self.beside(move || {
+                    let result = trash::restore(&dir, &path);
+                    Event::Restored(path, result)
+                });
+            }
             Ask::Copy(text) => {
                 let worked = self
                     .clipboard()
@@ -347,12 +410,13 @@ impl App {
                 Some('v') if !event.repeat => shown.board.press(Press::Paste, now),
                 Some('n') if !event.repeat => shown.board.press(Press::New, now),
                 Some('p') if !event.repeat => shown.board.press(Press::Pin, now),
+                Some('z') if !event.repeat => shown.board.press(Press::Undo, now),
                 _ => return,
             }
         } else {
-            match press_for(&event, command || mods.alt_key(), mods.shift_key()) {
+            match press_for(&event, command, command || mods.alt_key(), mods.shift_key()) {
                 // Held down, these would act on one note after another.
-                Some(Press::Enter | Press::Escape) if event.repeat => return,
+                Some(Press::Enter | Press::Escape | Press::Delete) if event.repeat => return,
                 Some(press) => shown.board.press(press, now),
                 None => return,
             }
@@ -420,19 +484,20 @@ impl Shown {
             return edge.into();
         }
         match self.board.spot((self.mouse.x as f32, self.mouse.y as f32)) {
-            Spot::Close | Spot::Note(_) | Spot::PinButton(_) | Spot::CopyButton(_) => {
-                CursorIcon::Pointer
-            }
             Spot::Frame | Spot::Wall => CursorIcon::Default,
+            _ => CursorIcon::Pointer,
         }
     }
 }
 
 /// What a key means to the board, apart from the Ctrl and Cmd shortcuts.
-fn press_for(event: &KeyEvent, word: bool, shift: bool) -> Option<Press> {
+fn press_for(event: &KeyEvent, command: bool, word: bool, shift: bool) -> Option<Press> {
     Some(match &event.logical_key {
         Key::Named(named) => match named {
+            // A Mac's own key for deleting a file; Option+Backspace deletes a word there.
+            NamedKey::Backspace if cfg!(target_os = "macos") && command => Press::Delete,
             NamedKey::Backspace if word => Press::BackWord,
+            NamedKey::Delete => Press::Delete,
             NamedKey::Backspace => Press::Backspace,
             NamedKey::Enter => Press::Enter,
             NamedKey::Escape => Press::Escape,
@@ -553,6 +618,14 @@ impl ApplicationHandler<Event> for App {
         match event {
             Event::SystemFonts(fonts) => shown.board.set_fonts(*fonts),
             Event::LessMotion => shown.board.calm = true,
+            Event::Deleted(name, result) => {
+                let ask = shown.board.fell(&name, result, Instant::now());
+                shown.window.request_redraw();
+                return self.act(event_loop, ask);
+            }
+            Event::Restored(from, result) => {
+                shown.board.stuck_back(&from, result, Instant::now());
+            }
             Event::Show(answer) => {
                 if answer.send(true).is_err() {
                     return;

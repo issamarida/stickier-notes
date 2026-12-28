@@ -17,6 +17,7 @@ mod render;
 mod shelf;
 mod storage;
 mod toolbar;
+mod trash;
 mod widget;
 
 use closing::{CloseStep, Closing, QuitStep};
@@ -437,6 +438,10 @@ impl App {
         request: Request,
         answer: &std::sync::mpsc::Sender<bool>,
     ) {
+        if let Request::Delete(name) = &request {
+            let _ = answer.send(self.delete(event_loop, name));
+            return;
+        }
         let path = match &request {
             Request::Open(name) => storage::note_named(&self.dir, name),
             _ => None,
@@ -472,6 +477,37 @@ impl App {
         };
         if let Some(nw) = opened.and_then(|id| find(&mut self.notes, id)) {
             nw.window.focus_window();
+        }
+    }
+
+    /// Moves a note to the deleted ones for the board, closing its window first. A note that
+    /// can't be saved stays open: what was typed is only there.
+    fn delete(&mut self, event_loop: &ActiveEventLoop, name: &str) -> bool {
+        let Some(path) = storage::note_named(&self.dir, name) else {
+            return false;
+        };
+        if let Some(i) = self.notes.iter().position(|nw| nw.path == path) {
+            let id = self.notes[i].window.id();
+            self.save_now(i);
+            if let Some((_, err)) = self.flush().into_iter().find(|(w, _)| *w == id) {
+                if let Some(nw) = find(&mut self.notes, id) {
+                    nw.save_error = Some(format!("Not saved: {err}"));
+                    nw.save_due.get_or_insert(Instant::now() + RETRY_DELAY);
+                    nw.window.request_redraw();
+                }
+                return false;
+            }
+            // The save may have moved it to a conflict copy, which then stays open.
+            if self.notes.iter().any(|nw| nw.path == path) {
+                self.close_note(event_loop, id, false);
+            }
+        }
+        match trash::delete(&self.dir, name) {
+            Ok(_) => true,
+            Err(err) => {
+                eprintln!("could not delete {name}: {err}");
+                false
+            }
         }
     }
 

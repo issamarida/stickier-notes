@@ -219,6 +219,31 @@ Item {
             compare(view.contentY, before)
         }
 
+        // The note was deleted on the app's board.
+        function test_a_deleted_note_is_put_back() {
+            open(3)
+            const before = text()
+            w.gone = true
+            w.load()
+            tryCompare(w, "deleted", true)
+            compare(w.error, "")
+            const reads = w.reads
+            wait(2300)
+            compare(w.reads, reads, "it doesn't ask again and again")
+            w.putBack()
+            tryCompare(w, "deleted", false)
+            compare(w.loaded, true)
+            compare(text(), before)
+            // Typed into a note that is deleted: the save brings it back.
+            w.gone = true
+            w.load()
+            tryCompare(w, "deleted", true)
+            goTo(1)
+            type("x")
+            tryVerify(() => w.disk.includes("linex 1"))
+            tryCompare(w, "deleted", false)
+        }
+
         function test_typing_is_undone_word_by_word() {
             open(3)
             goTo(1)

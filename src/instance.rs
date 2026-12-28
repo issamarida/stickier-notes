@@ -35,8 +35,8 @@ const REACH_FOR: Duration = Duration::from_secs(3);
 /// How long the running copy's window has to answer a `show`.
 const SHOW_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// What a launch asks of the running copy. On the wire: `show <token>`, `new <token>` or
-/// `open <token> <name>`, where the name may hold spaces.
+/// What a launch asks of the running copy. On the wire: `show <token>`, `new <token>`,
+/// `open <token> <name>` or `delete <token> <name>`, where the name may hold spaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     /// Bring the open notes forward.
@@ -45,6 +45,8 @@ pub enum Request {
     New,
     /// Open this note: `<file>.md` or `widgets/<file>.md`.
     Open(String),
+    /// Close this note if it is open, once it is saved, and move it to the deleted ones.
+    Delete(String),
 }
 
 /// The longest request read. A file name is at most 255 bytes.
@@ -55,10 +57,11 @@ impl Request {
         let line = match self {
             Self::Show => format!("show {token}\n"),
             Self::New => format!("new {token}\n"),
-            Self::Open(name) if name.contains(['\n', '\r']) => {
+            Self::Open(name) | Self::Delete(name) if name.contains(['\n', '\r']) => {
                 return Err(io::Error::other("the note's name has a line break in it"));
             }
             Self::Open(name) => format!("open {token} {name}\n"),
+            Self::Delete(name) => format!("delete {token} {name}\n"),
         };
         if line.len() as u64 > LONGEST_REQUEST {
             return Err(io::Error::other("the note's name is too long"));
@@ -74,6 +77,7 @@ impl Request {
             ("show", None) if rest.is_empty() => Some(Self::Show),
             ("new", None) if rest.is_empty() => Some(Self::New),
             ("open", Some(name)) => Some(Self::Open(name.to_string())),
+            ("delete", Some(name)) => Some(Self::Delete(name.to_string())),
             _ => None,
         }
     }
@@ -140,6 +144,18 @@ pub fn claim(dir: &Path, request: &Request) -> io::Result<Instance> {
             Err(_) => {}
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Makes sure no copy runs, and that none starts until the answer is dropped (one that is
+/// launched meanwhile waits). `None` if a copy runs.
+pub fn alone(dir: &Path) -> io::Result<Option<File>> {
+    private_dir(dir)?;
+    let file = open_lock(dir)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(err),
     }
 }
 

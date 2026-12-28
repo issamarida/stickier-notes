@@ -28,6 +28,13 @@ keyboard shortcut of your desktop. The same key closes it again.
 - **Pin and copy** with the two buttons that show on a note, or Ctrl+P and Ctrl+C. Pins are kept
   on this computer only, so they never change a synced note.
 - **Ctrl+V** sticks up what you copied as a new note. Ctrl+N opens a new, empty one.
+- **Delete** (⌘⌫) or the × on a note takes it down: it falls into the chalk tray. "Stick it back"
+  or Ctrl+Z puts it back up. A deleted note is kept for 30 days in the folder `deleted` in the
+  notes folder. Click the fallen notes on the tray to see them all and how long each is kept, and
+  click one to stick it back. It never replaces another note.
+
+  ![A deleted note falling into the tray](board-delete.png)
+
 - The arrow keys go from note to note. Escape clears the search, then closes the board.
 
 The board only runs while it is open. It leaves out all movement if your system is set to show
@@ -113,7 +120,8 @@ folder to the new name and leaves a link behind (on Linux and macOS), so nothing
 
 The widget uses the program for every read and save, so it gets the same crash-safe saving as the
 app, 0.3 s after you stop typing. Each widget keeps its note in `notes/widgets/`. **Removing the
-widget doesn't delete its note**: the file stays there. If a save fails, a red bar says why and it
+widget doesn't delete its note**: the file stays there. If you delete the note on the board, its
+widget says so and offers to put it back. If a save fails, a red bar says why and it
 retries every 2 s. Edits made to the file elsewhere show up when you click back into the widget,
 and a save never replaces them: if the file changed while you were typing, your text goes to a
 conflict copy and the widget says so. Opening a note never rewrites it; only your edits do.

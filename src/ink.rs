@@ -677,6 +677,120 @@ impl Picture {
     }
 }
 
+/// Where a falling note is: its middle, how large, how far turned, and how limp it hangs.
+#[derive(Clone, Copy)]
+pub struct Fall {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub turn: f32,
+    pub limp: f32,
+}
+
+impl Fall {
+    /// The box that a drawing `side` pixels wide stays within.
+    pub fn place(&self, side: i32) -> (i32, i32, i32, i32) {
+        let (sin, cos) = self.turn.sin_cos();
+        let reach = side as f32 / 2.0 * self.size * (sin.abs() + cos.abs() + 0.3 * self.limp);
+        (
+            (self.x - reach) as i32 - 1,
+            (self.y - reach) as i32 - 1,
+            (self.x + reach) as i32 + 2,
+            (self.y + reach) as i32 + 2,
+        )
+    }
+}
+
+/// Draws a finished drawing of a note, `side` pixels wide and high, as it falls. What is board
+/// in the drawing stays clear.
+pub fn limp_note(canvas: &mut Canvas, clip: Clip, pixels: &[u32], side: i32, fall: Fall) {
+    let (x0, y0, x1, y1) = fall.place(side);
+    let (x0, y0) = (x0.max(clip.x0).max(0), y0.max(clip.y0).max(0));
+    let (x1, y1) = (
+        x1.min(clip.x1).min(canvas.width as i32),
+        y1.min(clip.y1).min(canvas.height as i32),
+    );
+    if x0 >= x1 {
+        return;
+    }
+    let (sin, cos) = fall.turn.sin_cos();
+    let (half, last) = (side as f32 / 2.0, (side - 1) as f32);
+    // The folds, by how far to the right: how much lower the paper hangs, and how dark it is.
+    let wave = std::f32::consts::TAU * 1.1 / side as f32;
+    let folds: Vec<(f32, f32)> = (0..side)
+        .map(|u| {
+            let (rise, slope) = (u as f32 * wave + 0.7).sin_cos();
+            (
+                rise * fall.limp * side as f32 * 0.09,
+                slope.max(0.0) * fall.limp * 70.0,
+            )
+        })
+        .collect();
+    let (across, down) = (cos / fall.size, sin / fall.size);
+    for y in y0..y1 {
+        let row = &mut canvas.pixels[(y * canvas.width as i32) as usize..];
+        let row = &mut row[x0 as usize..x1 as usize];
+        let (dx, dy) = (x0 as f32 + 0.5 - fall.x, y as f32 + 0.5 - fall.y);
+        let left = dx * across + dy * down + half - 0.5;
+        let top = dy * across - dx * down + half - 0.5;
+        for (i, px) in row.iter_mut().enumerate() {
+            let u = left + i as f32 * across;
+            if !(0.0..last).contains(&u) {
+                continue;
+            }
+            let v = top - i as f32 * down;
+            // The lower a part is, the more it hangs in folds.
+            let low = (v / side as f32).clamp(0.0, 1.0);
+            let (rise, dark) = folds[u as usize];
+            let v = v + rise * low * low;
+            if !(0.0..last).contains(&v) {
+                continue;
+            }
+            let at = (v as i32 * side + u as i32) as usize;
+            let four = [
+                pixels[at],
+                pixels[at + 1],
+                pixels[at + side as usize],
+                pixels[at + side as usize + 1],
+            ];
+            // The folds that turn away are a little darker.
+            let shade = 256 - (dark * low) as u32;
+            let tone = |color: u32| {
+                let two = (((color & 0xff_00ff) * shade) >> 8) & 0xff_00ff;
+                two | (((color & 0x00_ff00) * shade) >> 8) & 0x00_ff00
+            };
+            if four[0] == four[1] && four[0] == four[2] && four[0] == four[3] {
+                // Most of a note is plain paper.
+                if four[0] != BOARD {
+                    *px = tone(four[0]);
+                }
+                continue;
+            }
+            let (fu, fv) = ((u.fract() * 16.0) as u32, (v.fract() * 16.0) as u32);
+            let parts = [
+                (16 - fu) * (16 - fv),
+                fu * (16 - fv),
+                (16 - fu) * fv,
+                fu * fv,
+            ];
+            let (mut red, mut green, mut blue, mut solid) = (0, 0, 0, 0);
+            for (color, part) in four.into_iter().zip(parts) {
+                if color != BOARD {
+                    red += (color >> 16 & 0xff) * part;
+                    green += (color >> 8 & 0xff) * part;
+                    blue += (color & 0xff) * part;
+                    solid += part;
+                }
+            }
+            if solid > 0 {
+                let part = |sum: u32| sum.checked_div(solid).unwrap_or(0);
+                let color = rgb(part(red) as u8, part(green) as u8, part(blue) as u8);
+                *px = blend(*px, tone(color), solid * 255 / 256);
+            }
+        }
+    }
+}
+
 /// The wooden frame, the chalk tray and what lies on it, at one screen scale.
 pub struct Frame {
     wood: Picture,
