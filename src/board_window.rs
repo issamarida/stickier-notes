@@ -8,7 +8,7 @@ use crate::board::{Ask, Board, Next, Press, Spot, pins_path, with_command};
 use crate::errands::{Errands, Messenger, News, Then};
 use crate::instance::{self, Instance, Lock, Request};
 use crate::render::Canvas;
-use crate::{cli, fonts, ink, storage};
+use crate::{fonts, ink, storage};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -138,7 +138,7 @@ impl App {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let attributes = {
             use winit::platform::wayland::WindowAttributesExtWayland;
-            attributes.with_name(cli::APP_ID, "stickier-notes")
+            attributes.with_name(crate::cli::APP_ID, "stickier-notes")
         };
         #[cfg(target_os = "macos")]
         let attributes = {

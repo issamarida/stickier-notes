@@ -714,6 +714,7 @@ impl Board {
     }
 
     /// How high the board is, in pixels, when all its notes fit: two rows at least.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn full_height(&self) -> u32 {
         let p = &self.places;
         let rows = self.shelf.cards.len().div_ceil(p.columns.max(1)).max(2) as i32;
