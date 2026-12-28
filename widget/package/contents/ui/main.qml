@@ -11,6 +11,7 @@
 import QtQuick
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
+import Qt.labs.folderlistmodel
 import org.kde.plasma.plasmoid
 import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasma5support as P5Support
@@ -49,6 +50,9 @@ PlasmoidItem {
     property var flushBox: null     // copies the box into `text`; set by the box
     property int editCount: 0
     property int readCount: 0      // numbers each read, so only the newest reply is used
+    property string seenPath: ""   // the file last seen in its folder, and its time and size
+    property string seenStamp: ""
+    property bool changedMeanwhile: false // it changed while there was text to save
     signal replacedFromDisk()
     // A function, not a bound property: a binding can still hold its old value inside a
     // change handler that runs before it updates, which once skipped the save after a key.
@@ -171,6 +175,22 @@ PlasmoidItem {
         })
     }
 
+    // The folder says the note's file has this time and size now ("" if it isn't there).
+    function fileSeen(path, stamp) {
+        const known = path === seenPath
+        if (known && stamp === seenStamp)
+            return
+        seenPath = path
+        seenStamp = stamp
+        // The first look only tells what to compare with: the note is read at the start anyway.
+        if (!known)
+            return
+        // Reading now would be for nothing: what is typed stays, and its save checks the file.
+        changedMeanwhile = saving || isDirty()
+        if (!changedMeanwhile)
+            load()
+    }
+
     function putBack() {
         run("restore " + quote(Plasmoid.configuration.notePath), (code, out, err) => {
             if (code !== 0) {
@@ -247,8 +267,13 @@ PlasmoidItem {
             savedText = snapshot
             error = ""
             deleted = false
-            if (isDirty())
+            if (isDirty()) {
                 saveSoon.restart()
+            } else if (changedMeanwhile) {
+                // Most often that was this save. The read tells, and then changes nothing.
+                changedMeanwhile = false
+                load()
+            }
         })
         send(0)
     }
@@ -264,6 +289,28 @@ PlasmoidItem {
             const code = data["exit code"] === undefined ? -1 : data["exit code"]
             if (done)
                 done(code, data["stdout"] || "", data["stderr"] || "")
+        }
+    }
+
+    // Watches the note's folder, so a change made in the app, on the board or by a sync tool
+    // shows at once. The system reports it; nothing is checked on a timer.
+    // (Qt can't watch a folder with # or ? in its name; there a click into the widget looks.)
+    FolderListModel {
+        id: folder
+        readonly property string path: Plasmoid.configuration.notePath || ""
+        readonly property string name: path.slice(path.lastIndexOf("/") + 1)
+        folder: path ? "file://" + path.slice(0, path.lastIndexOf("/") + 1).split("/").map(encodeURIComponent).join("/") : ""
+        // Only this file; the brackets keep characters that mean something in a filter plain.
+        nameFilters: [name.replace(/[*?[]/g, "[$&]")]
+        caseSensitive: true
+        showDirs: false
+        showHidden: true
+        sortField: FolderListModel.Unsorted
+        onStatusChanged: {
+            if (status !== FolderListModel.Ready || !path)
+                return
+            const there = count > 0 && get(0, "fileName") === name
+            root.fileSeen(path, there ? get(0, "fileModified").getTime() + " " + get(0, "fileSize") : "")
         }
     }
 
@@ -743,7 +790,8 @@ PlasmoidItem {
                         })
                     }
                 }
-                // Picks up edits made elsewhere (a text editor, a sync tool) when you click back in.
+                // Picks up what the folder doesn't report: an editor that writes into the file
+                // itself instead of replacing it.
                 onActiveFocusChanged: if (activeFocus && root.loaded && !root.isDirty() && !root.saving) root.load()
 
                 Keys.onPressed: event => {

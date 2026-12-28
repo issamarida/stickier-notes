@@ -130,13 +130,14 @@ folder to the new name and leaves a link behind (on Linux and macOS), so nothing
 
 ## The KDE Plasma widget
 
-The widget uses the program for every read and save, so it gets the same crash-safe saving as the
-app, 0.3 s after you stop typing. Each widget keeps its note in `notes/widgets/`. **Removing the
-widget doesn't delete its note**: the file stays there. If you delete the note on the board, its
-widget says so and offers to put it back. If a save fails, a red bar says why and it
-retries every 2 s. Edits made to the file elsewhere show up when you click back into the widget,
-and a save never replaces them: if the file changed while you were typing, your text goes to a
-conflict copy and the widget says so. Opening a note never rewrites it; only your edits do.
+The widget uses the program for every read and save, so it gets the same crash-safe saving as
+the app, 0.3 s after you stop typing. Each widget keeps its note in `notes/widgets/`.
+**Removing the widget doesn't delete its note**: the file stays there. If you delete the note
+on the board, its widget says so and offers to put it back. If a save fails, a red bar says why
+and it retries every 2 s. Edits made to the note elsewhere (in the app, on the board, by a sync
+tool) show up at once, and a save never replaces them: if the file changed while you were
+typing, your text goes to a conflict copy and the widget says so. Opening a note never rewrites
+it; only your edits do.
 
 macOS and Windows have no desktop widgets you can type into, so there the app's own window is the
 note. How to install the widget: [install.md](install.md#kde-plasma-widget).

@@ -219,6 +219,58 @@ Item {
             compare(view.contentY, before)
         }
 
+        // The folder reports that the note's file changed.
+        function changeOnDisk(added) {
+            w.disk += added
+            w.version += 1
+            w.fileSeen("/note.md", "changed " + w.version)
+        }
+
+        function test_a_change_elsewhere_shows_at_once() {
+            open(3)
+            w.fileSeen("/note.md", "as it was")
+            changeOnDisk("\nadded elsewhere")
+            tryVerify(() => text().endsWith("added elsewhere"))
+            // The same again, as when another note in the folder changes: nothing to read.
+            const reads = w.readCount
+            w.fileSeen("/note.md", "changed " + w.version)
+            compare(w.readCount, reads)
+            // Another file (a conflict copy became this widget's note): only remembered.
+            w.fileSeen("/copy.md", "new")
+            compare(w.readCount, reads)
+        }
+
+        function test_a_change_elsewhere_leaves_what_is_being_typed() {
+            open(3)
+            w.fileSeen("/note.md", "as it was")
+            goTo(1)
+            type("abc")
+            const reads = w.readCount
+            changeOnDisk("\nadded elsewhere")
+            compare(w.readCount, reads, "it waits for the save")
+            compare(line(1), "lineabc 1")
+            // The save is what settles it (the program keeps the other version). Then it looks.
+            tryVerify(() => w.readCount > reads && !w.saving && !w.isDirty())
+            settle()
+            compare(line(1), "lineabc 1")
+            undo()
+            compare(line(1), "line 1", "its own save doesn't cost it its undo")
+        }
+
+        function test_a_note_deleted_and_put_back_elsewhere() {
+            open(3)
+            const before = text()
+            w.fileSeen("/note.md", "as it was")
+            w.gone = true
+            w.fileSeen("/note.md", "")
+            tryCompare(w, "deleted", true)
+            w.gone = false
+            w.fileSeen("/note.md", "as it was")
+            tryCompare(w, "deleted", false)
+            compare(text(), before)
+            compare(w.error, "")
+        }
+
         // The note was deleted on the app's board.
         function test_a_deleted_note_is_put_back() {
             open(3)
