@@ -1,9 +1,16 @@
 name: CI
 
+# Nothing here reads the README or the docs, so changes to only those don't run it.
 on:
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - docs/**
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - docs/**
 
 permissions:
   contents: read
