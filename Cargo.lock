@@ -1822,11 +1822,17 @@ dependencies = [
  "arboard",
  "cosmic-text",
  "dirs",
+ "memmap2",
  "png",
+ "rustix 1.1.6",
  "softbuffer",
  "sys-locale",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
  "winit",
  "winresource",
+ "xkbcommon-dl",
 ]
 
 [[package]]

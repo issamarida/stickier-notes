@@ -2,14 +2,22 @@
 
 //! Stickier Notes: sticky note windows that save as you type.
 
+mod activation;
 mod board;
 mod board_window;
 mod cli;
 mod closing;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod drop_down;
+mod errands;
 mod fonts;
 mod format;
 mod ink;
 mod instance;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod kde;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod keyboard;
 mod layout;
 mod motion;
 mod note;
@@ -22,7 +30,7 @@ mod widget;
 
 use closing::{CloseStep, Closing, QuitStep};
 use cosmic_text::{Action, Buffer, Color, Edit, FontSystem, Metrics, Motion, Shaping, SwashCache};
-use instance::Request;
+use instance::{Call, Request};
 use note::Note;
 use render::{Canvas, Clip, rgb};
 use std::collections::HashSet;
@@ -79,7 +87,7 @@ enum UserEvent {
     TookOver,
     Saved(SaveResult),
     /// Another launch, or the board, asks for something; answer whether it will be done.
-    Ask(Request, std::sync::mpsc::Sender<bool>),
+    Ask(Call, std::sync::mpsc::Sender<bool>),
 }
 
 struct NoteWindow {
@@ -162,6 +170,8 @@ struct App {
     only_new_note: bool,
     /// What this launch was asked to open, instead of the notes from last time.
     asked: Request,
+    /// Lets the next window opened come forward on Wayland (see `activation`).
+    activation: Option<String>,
     /// The notes from last time weren't opened, because one note was asked for. They open once
     /// the notes are asked for.
     others_wait: bool,
@@ -286,15 +296,19 @@ impl NoteWindow {
 
     /// Un-minimizes the window and brings it forward. Wayland lets no program take the focus by
     /// itself; there, with `attention`, it asks the desktop to bring the note forward or mark it
-    /// in the taskbar. Only the note that ends in `front` takes the focus again once it is no
+    /// in the taskbar, or with a token from the program used just now (`activation`) brings it
+    /// forward. Only the note that ends in `front` takes the focus again once it is no
     /// longer minimized, so it stays in front.
-    fn bring_forward(&mut self, attention: bool, front: bool) {
+    fn bring_forward(&mut self, attention: bool, front: bool, activation: Option<&str>) {
         if self.window.is_minimized() == Some(true) {
             // macOS only raises a window that is no longer minimized.
             self.window.set_minimized(false);
             self.refocus = front;
         }
         self.window.focus_window();
+        if activation.is_some_and(|token| activation::activate(&self.window, token)) {
+            return;
+        }
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if attention {
             use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -367,6 +381,7 @@ impl App {
             first_frame_done: false,
             only_new_note: false,
             asked: Request::Show,
+            activation: None,
             others_wait: false,
         }
     }
@@ -435,9 +450,13 @@ impl App {
     fn answer(
         &mut self,
         event_loop: &ActiveEventLoop,
-        request: Request,
+        call: Call,
         answer: &std::sync::mpsc::Sender<bool>,
     ) {
+        let Call {
+            request,
+            activation,
+        } = call;
         if let Request::Delete(name) = &request {
             let _ = answer.send(self.delete(event_loop, name));
             return;
@@ -456,11 +475,12 @@ impl App {
         if answer.send(true).is_err() {
             return;
         }
+        self.activation = activation.clone();
         let opened = match (request, path) {
             (Request::Open(_), Some(path)) => {
                 match self.notes.iter_mut().find(|nw| nw.path == path) {
                     Some(nw) => {
-                        nw.bring_forward(true, true);
+                        nw.bring_forward(true, true, activation.as_deref());
                         None
                     }
                     None => self.open_known(event_loop, path),
@@ -471,10 +491,11 @@ impl App {
                 self.open_note(event_loop, path, None, None)
             }
             _ => {
-                self.show_all(event_loop);
+                self.show_all(event_loop, activation.as_deref());
                 None
             }
         };
+        self.activation = None;
         if let Some(nw) = opened.and_then(|id| find(&mut self.notes, id)) {
             nw.window.focus_window();
         }
@@ -512,7 +533,7 @@ impl App {
     }
 
     /// Brings every note forward, the one used last on top.
-    fn show_all(&mut self, event_loop: &ActiveEventLoop) {
+    fn show_all(&mut self, event_loop: &ActiveEventLoop, activation: Option<&str>) {
         if self.others_wait {
             self.open_last_time(event_loop);
         }
@@ -525,7 +546,8 @@ impl App {
         let last = order.last().copied();
         for i in order {
             // On Wayland, only the note that ends in front asks for attention.
-            self.notes[i].bring_forward(Some(i) == last, Some(i) == last);
+            let activation = activation.filter(|_| Some(i) == last);
+            self.notes[i].bring_forward(Some(i) == last, Some(i) == last, activation);
         }
     }
 
@@ -642,6 +664,10 @@ impl App {
             // file, so the desktop shows the app's name and icon for the window.
             use winit::platform::wayland::WindowAttributesExtWayland;
             attributes.with_name(cli::APP_ID, "stickier-notes")
+        };
+        let attributes = match self.activation.take() {
+            Some(token) => activation::with_token(attributes, event_loop, token),
+            None => attributes,
         };
         #[cfg(target_os = "macos")]
         let attributes = {
@@ -925,7 +951,7 @@ impl App {
         let (order, notice) = closing::refused_quit(&failing, pressed, recency);
         let front = order.last().copied();
         for i in order {
-            self.notes[i].bring_forward(true, Some(i) == front);
+            self.notes[i].bring_forward(true, Some(i) == front, None);
         }
         if notice && let Some(p) = pressed {
             let nw = &mut self.notes[p];
@@ -1054,7 +1080,7 @@ impl App {
                 Some('n') => new_note = true,
                 Some('o') => {
                     moved = false;
-                    if let Err(err) = cli::start(&["board"]) {
+                    if let Err(err) = cli::start(&["board"], None) {
                         nw.notice = Some((format!("Couldn't open the board: {err}"), true));
                         nw.window.request_redraw();
                     }
@@ -1565,7 +1591,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.layout_changed();
                 }
             }
-            UserEvent::Ask(request, answer) => self.answer(event_loop, request, &answer),
+            UserEvent::Ask(call, answer) => self.answer(event_loop, call, &answer),
             UserEvent::Saved(result) => {
                 let Some(i) = self.notes.iter().position(|nw| {
                     nw.path == result.path || result.conflict_copy.as_ref() == Some(&nw.path)
@@ -1697,6 +1723,7 @@ fn main() {
         ["new"] => Request::New,
         _ => Request::Show,
     };
+    let activation = activation::from_launch();
     let dir = storage::notes_dir();
     // One running copy per notes folder; a later launch shows that copy's notes and quits.
     // `--measure-startup` opens a window every time, to be measured.
@@ -1705,7 +1732,8 @@ fn main() {
     let instance = if measure {
         None
     } else {
-        match instance::claim(&instance::state_dir(&dir), &asked) {
+        let call = Call::new(asked.clone(), activation.clone());
+        match instance::claim(&instance::state_dir(&dir), call) {
             Ok(instance::Instance::Shown) => return,
             Ok(instance::Instance::First(lock)) => Some(lock),
             Ok(instance::Instance::Unreachable(wait, err)) => {
@@ -1730,7 +1758,7 @@ fn main() {
     };
     let proxy = event_loop.create_proxy();
     let took_over = event_loop.create_proxy();
-    let deliver = move |request, answer| proxy.send_event(UserEvent::Ask(request, answer)).is_ok();
+    let deliver = move |call, answer| proxy.send_event(UserEvent::Ask(call, answer)).is_ok();
     let listening = match (&instance, waiting) {
         (Some(lock), _) => lock.listen(deliver),
         (None, Some(waiting)) => waiting.take_over(
@@ -1747,6 +1775,7 @@ fn main() {
     let mut app = App::new(event_loop.create_proxy(), started, dir);
     app.only_new_note = new_note;
     app.asked = asked;
+    app.activation = activation;
     // A measuring run, or a copy beside one that didn't answer (until it takes over), leaves
     // the windows' places to the copy that owns them.
     if new_note || measure {

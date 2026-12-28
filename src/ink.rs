@@ -5,6 +5,8 @@
 //! `assets/board`, shrunk once to the size they are shown at.
 
 use crate::render::{Canvas, Clip, blend, rgb};
+use std::sync::{Arc, LazyLock};
+use std::thread::{self, Scope};
 
 /// The blackboard. It is one flat colour, so a finished note can be copied onto it as it is.
 pub const BOARD: u32 = rgb(0x11, 0x11, 0x11);
@@ -791,6 +793,34 @@ pub fn limp_note(canvas: &mut Canvas, clip: Clip, pixels: &[u32], side: i32, fal
     }
 }
 
+/// The program's own pictures, each read once.
+macro_rules! picture {
+    ($name:ident, $file:literal) => {
+        pub static $name: LazyLock<Picture> =
+            LazyLock::new(|| Picture::load(include_bytes!(concat!("../assets/board/", $file))));
+    };
+}
+picture!(WOOD, "wood.png");
+picture!(ERASER, "eraser.png");
+picture!(WHITE_CHALK, "chalk-white.png");
+picture!(YELLOW_CHALK_STICK, "chalk-yellow.png");
+picture!(STICKIER, "stickier.png");
+picture!(CRUMPLED, "crumpled.png");
+
+/// Starts reading the pictures while the board still talks to the desktop.
+pub fn warm_up() {
+    static PARTS: [&[&LazyLock<Picture>]; 2] = [
+        &[&WOOD, &WHITE_CHALK],
+        &[&STICKIER, &ERASER, &YELLOW_CHALK_STICK, &CRUMPLED],
+    ];
+    for part in PARTS {
+        // Without the thread, whoever needs a picture first reads it.
+        let _ = thread::Builder::new()
+            .name("pictures".into())
+            .spawn(move || part.iter().for_each(|picture| _ = LazyLock::force(picture)));
+    }
+}
+
 /// The wooden frame, the chalk tray and what lies on it, at one screen scale.
 pub struct Frame {
     wood: Picture,
@@ -812,14 +842,13 @@ pub const FRONT: f32 = 16.0;
 
 impl Frame {
     pub fn new(scale: f32) -> Self {
-        let part = |png: &[u8], height: f32| Picture::load(png).sized(height * scale);
         Self {
-            wood: part(include_bytes!("../assets/board/wood.png"), 60.0),
+            wood: WOOD.sized(60.0 * scale),
             // Never pure white: the frame stays calmer than the notes.
             tones: std::array::from_fn(|g| mix(INK, rgb(0xe2, 0xe0, 0xdc), g as f32 / 255.0)),
-            eraser: part(include_bytes!("../assets/board/eraser.png"), 38.0),
-            white: part(include_bytes!("../assets/board/chalk-white.png"), 17.0),
-            yellow: part(include_bytes!("../assets/board/chalk-yellow.png"), 17.0),
+            eraser: ERASER.sized(38.0 * scale),
+            white: WHITE_CHALK.sized(17.0 * scale),
+            yellow: YELLOW_CHALK_STICK.sized(17.0 * scale),
             scale,
         }
     }
@@ -836,8 +865,37 @@ impl Frame {
 
     /// Draws the empty board within `clip`; `top` is how wide the frame is above the board.
     pub fn draw(&self, canvas: &mut Canvas, clip: Clip, top: i32) {
+        self.draw_rows(canvas.pixels, 0, (canvas.width, canvas.height), clip, top);
+    }
+
+    /// Draws all of the empty board, in several threads of `scope`: it is the largest part of a
+    /// first frame.
+    pub fn draw_beside<'s>(
+        self: &Arc<Self>,
+        scope: &'s Scope<'s, '_>,
+        canvas: &'s mut Canvas,
+        top: i32,
+    ) {
+        let (size, all) = ((canvas.width, canvas.height), canvas.full());
+        let cores = thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        let rows = size.1.div_ceil(cores.min(6)).max(1);
+        let bands = canvas.pixels.chunks_mut((rows * size.0) as usize);
+        for (band, n) in bands.zip(0..) {
+            let frame = self.clone();
+            let from = (n * rows) as i32;
+            let clip = Clip {
+                y0: from,
+                y1: from + rows as i32,
+                ..all
+            };
+            scope.spawn(move || frame.draw_rows(band, from, size, clip, top));
+        }
+    }
+
+    /// Draws within `clip` on `pixels`, which start at row `from` of a board of size `(w, h)`.
+    fn draw_rows(&self, pixels: &mut [u32], from: i32, (w, h): (u32, u32), clip: Clip, top: i32) {
         let s = self.scale;
-        let (w, h) = (canvas.width as i32, canvas.height as i32);
+        let (w, h) = (w as i32, h as i32);
         let px = |v: f32| (v * s).round() as i32;
         let (side, lip) = (px(FRAME), px(LIP));
         let front = h - px(FRONT);
@@ -860,7 +918,7 @@ impl Frame {
             seed: 3,
         };
         for y in clip.y0..clip.y1 {
-            let row = &mut canvas.pixels[(y * w) as usize..][..w as usize];
+            let row = &mut pixels[((y - from) * w) as usize..][..w as usize];
             // The part of the row that is only board.
             let (mut b0, mut b1) = (w, w);
             if y >= top + lip && y < ledge {
@@ -1014,14 +1072,14 @@ mod tests {
 
     #[test]
     fn pictures_load_and_keep_their_shape_when_resized() {
-        let picture = Picture::load(include_bytes!("../assets/board/stickier.png"));
+        let picture = &*STICKIER;
         let small = picture.sized(95.0);
         assert_eq!((small.h, small.w), (95, 76));
         let light =
             |p: &Picture| p.pixels.iter().map(|p| p.0 as f64).sum::<f64>() / p.pixels.len() as f64;
-        assert!((light(&picture) - light(&small)).abs() < 2.0);
+        assert!((light(picture) - light(&small)).abs() < 2.0);
         let large = picture.sized(500.0);
-        assert!((light(&picture) - light(&large)).abs() < 2.0);
+        assert!((light(picture) - light(&large)).abs() < 2.0);
     }
 
     #[test]

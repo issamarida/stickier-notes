@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- The wooden frame, in ink on white, and the blackboard in it -->
+  <rect x="14" y="30" width="228" height="186" rx="14" fill="#ecebe6" stroke="#161616" stroke-width="8"/>
+  <rect x="34" y="50" width="188" height="142" rx="4" fill="#161616"/>
+  <!-- Three notes, with their glued strips and a folded corner -->
+  <g>
+    <path fill="#fff09a" d="M48 66l46-2 1 47-47 1z"/>
+    <path fill="#dccb5e" d="M48 66l46-2v10l-46 2z"/>
+    <path fill="#ffc9df" d="M105 64l46 2-1 46-46-1z"/>
+    <path fill="#e097b7" d="M105 64l46 2-.2 10-46-2z"/>
+    <path fill="#c5e2ff" d="M162 66l46-2 1 47-47 1z"/>
+    <path fill="#8fb8de" d="M162 66l46-2v10l-46 2z"/>
+  </g>
+  <!-- Chalk writing -->
+  <g fill="none" stroke="#f2f0ea" stroke-width="8" stroke-linecap="round">
+    <path d="M52 138c30-5 58 4 92-1"/>
+    <path d="M52 162c18-3 34 2 54-1"/>
+  </g>
+  <circle cx="184" cy="146" r="15" fill="none" stroke="#ffe14d" stroke-width="8"/>
+  <path d="M195 158l14 15" stroke="#ffe14d" stroke-width="8" stroke-linecap="round"/>
+  <!-- The tray, with a piece of chalk -->
+  <rect x="6" y="196" width="244" height="26" rx="8" fill="#ecebe6" stroke="#161616" stroke-width="8"/>
+  <rect x="150" y="184" width="46" height="13" rx="6" fill="#ffe14d" stroke="#161616" stroke-width="5"/>
+</svg>

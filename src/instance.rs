@@ -16,6 +16,9 @@
 //! that a sync tool shares between machines never carries them, and cache cleaners leave them
 //! alone (on Linux their sticky bit asks the system to keep them, as the XDG spec allows).
 //!
+//! On Wayland a program may only bring its window forward with a token from the one the person
+//! just used, so a launch passes on the token it was started with.
+//!
 //! A copy that got no answer opens a new note and waits for the lock, so it becomes the running
 //! copy as soon as the silent one quits, and the launch after that finds it.
 
@@ -36,7 +39,8 @@ const REACH_FOR: Duration = Duration::from_secs(3);
 const SHOW_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What a launch asks of the running copy. On the wire: `show <token>`, `new <token>`,
-/// `open <token> <name>` or `delete <token> <name>`, where the name may hold spaces.
+/// `open <token> <name>` or `delete <token> <name>`, where the name may hold spaces, all after
+/// `with <activation> ` if there is one (see `Call`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     /// Bring the open notes forward.
@@ -51,6 +55,55 @@ pub enum Request {
 
 /// The longest request read. A file name is at most 255 bytes.
 const LONGEST_REQUEST: u64 = 1024;
+
+/// A request, and what lets a window come forward for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub request: Request,
+    /// The Wayland activation token this comes with.
+    pub activation: Option<String>,
+}
+
+impl From<&Request> for Call {
+    fn from(request: &Request) -> Self {
+        Self {
+            request: request.clone(),
+            activation: None,
+        }
+    }
+}
+
+impl Call {
+    pub fn new(request: Request, activation: Option<String>) -> Self {
+        // Anything else would break the line apart.
+        let fits = |token: &String| {
+            (1..=256).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_graphic())
+        };
+        Self {
+            request,
+            activation: activation.filter(fits),
+        }
+    }
+
+    fn write(&self, token: &str) -> io::Result<String> {
+        let request = self.request.write(token)?;
+        Ok(match &self.activation {
+            Some(activation) => format!("with {activation} {request}"),
+            None => request,
+        })
+    }
+
+    fn read(line: &str, token: &str) -> Option<Self> {
+        let (activation, request) = match line.strip_prefix("with ") {
+            Some(rest) => {
+                let (activation, request) = rest.split_once(' ')?;
+                (Some(activation.to_string()), request)
+            }
+            None => (None, line),
+        };
+        Some(Self::new(Request::read(request, token)?, activation))
+    }
+}
 
 impl Request {
     fn write(&self, token: &str) -> io::Result<String> {
@@ -120,9 +173,9 @@ pub fn state_dir(notes: &Path) -> PathBuf {
         .join(format!("instance-{id:08x}"))
 }
 
-/// Becomes the running copy, or asks the running one for `request`. `dir` comes from
-/// `state_dir`.
-pub fn claim(dir: &Path, request: &Request) -> io::Result<Instance> {
+/// Becomes the running copy, or asks the running one for `call`. `dir` comes from `state_dir`.
+pub fn claim(dir: &Path, call: impl Into<Call>) -> io::Result<Instance> {
+    let mut call = call.into();
     private_dir(dir)?;
     let file = open_lock(dir)?;
     let started = Instant::now();
@@ -132,7 +185,7 @@ pub fn claim(dir: &Path, request: &Request) -> io::Result<Instance> {
             Err(fs::TryLockError::WouldBlock) => {}
             Err(fs::TryLockError::Error(err)) => return Err(err),
         }
-        match ask(dir, request) {
+        match ask(dir, call.clone()) {
             Ok(()) => return Ok(Instance::Shown),
             Err(err) if started.elapsed() >= REACH_FOR => {
                 let waiting = Waiting {
@@ -141,7 +194,8 @@ pub fn claim(dir: &Path, request: &Request) -> io::Result<Instance> {
                 };
                 return Ok(Instance::Unreachable(waiting, err));
             }
-            Err(_) => {}
+            // Version 0.1.0 knows nothing of activation tokens.
+            Err(_) => call.activation = None,
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -208,7 +262,7 @@ impl Lock {
     /// quitting), and the window then sees its answer fail and stays where it is.
     pub fn listen(
         &self,
-        deliver: impl Fn(Request, Sender<bool>) -> bool + Send + 'static,
+        deliver: impl Fn(Call, Sender<bool>) -> bool + Send + 'static,
     ) -> io::Result<()> {
         let Some((listener, token)) = &self.listener else {
             return Ok(());
@@ -229,7 +283,7 @@ impl Waiting {
     pub fn take_over(
         self,
         became_first: impl FnOnce() + Send + 'static,
-        deliver: impl Fn(Request, Sender<bool>) -> bool + Send + 'static,
+        deliver: impl Fn(Call, Sender<bool>) -> bool + Send + 'static,
     ) -> io::Result<()> {
         thread::Builder::new()
             .name("instance".into())
@@ -252,11 +306,7 @@ impl Waiting {
     }
 }
 
-fn serve(
-    listener: &TcpListener,
-    token: &str,
-    deliver: &impl Fn(Request, Sender<bool>) -> bool,
-) -> ! {
+fn serve(listener: &TcpListener, token: &str, deliver: &impl Fn(Call, Sender<bool>) -> bool) -> ! {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -271,29 +321,29 @@ fn serve(
 fn answer(
     stream: TcpStream,
     token: &str,
-    deliver: &impl Fn(Request, Sender<bool>) -> bool,
+    deliver: &impl Fn(Call, Sender<bool>) -> bool,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     let line = read_line(&stream)?;
-    let Some(request) = Request::read(&line, token) else {
+    let Some(call) = Call::read(&line, token) else {
         return Ok(());
     };
     let (tx, rx) = mpsc::channel();
-    let shown = deliver(request, tx) && rx.recv_timeout(SHOW_TIMEOUT).unwrap_or(false);
+    let shown = deliver(call, tx) && rx.recv_timeout(SHOW_TIMEOUT).unwrap_or(false);
     // From here a late answer fails, so the window never moves after we said busy.
     drop(rx);
     let reply: &[u8] = if shown { b"ok\n" } else { b"busy\n" };
     (&stream).write_all(reply)
 }
 
-/// Asks the running copy for `request`, if one runs.
-pub fn ask(dir: &Path, request: &Request) -> io::Result<()> {
+/// Asks the running copy for `call`, if one runs.
+pub fn ask(dir: &Path, call: impl Into<Call>) -> io::Result<()> {
     let (port, token, pid) = read_port(&dir.join("port"))?;
     allow_focus(pid);
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300))?;
     stream.set_read_timeout(Some(SHOW_TIMEOUT + Duration::from_millis(500)))?;
-    (&stream).write_all(request.write(&token)?.as_bytes())?;
+    (&stream).write_all(call.into().write(&token)?.as_bytes())?;
     match read_line(&stream)?.as_str() {
         "ok" => Ok(()),
         "busy" => Err(io::Error::other("the running copy is quitting")),
@@ -440,8 +490,8 @@ mod tests {
         let dir = temp_dir("ask");
         let lock = first(&dir);
         let (tx, rx) = mpsc::channel();
-        lock.listen(move |request, answer| {
-            tx.send(request).unwrap();
+        lock.listen(move |call, answer| {
+            tx.send(call).unwrap();
             answer.send(true).is_ok()
         })
         .unwrap();
@@ -453,8 +503,11 @@ mod tests {
             open("widgets/café.md"),
         ] {
             assert!(matches!(claim(&dir, &request).unwrap(), Instance::Shown));
-            assert_eq!(rx.recv().unwrap(), request);
+            assert_eq!(rx.recv().unwrap(), Call::from(&request));
         }
+        let call = Call::new(open("a b.md"), Some("kwin-7".into()));
+        ask(&dir, call.clone()).unwrap();
+        assert_eq!(rx.recv().unwrap(), call);
         // Names that would break the line apart never leave this copy.
         assert!(ask(&dir, &open("a\nshow.md")).is_err());
         assert!(ask(&dir, &open(&"a".repeat(2000))).is_err());
@@ -471,6 +524,14 @@ mod tests {
             read("open abc a b.md"),
             Some(Request::Open("a b.md".into()))
         );
+        let call = Call::new(Request::Show, Some("kwin-7".into()));
+        assert_eq!(Call::read("with kwin-7 show abc", "abc"), Some(call));
+        assert_eq!(Call::read("with kwin-7 show abd", "abc"), None);
+        assert_eq!(Call::read("with show abc", "abc"), None);
+        for bad in ["", "a b", "a\nshow", "é"] {
+            let call = Call::new(Request::Show, Some(bad.into()));
+            assert_eq!(call.activation, None, "{bad:?}");
+        }
         for line in [
             "show",
             "show abd",

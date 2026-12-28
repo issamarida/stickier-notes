@@ -7,7 +7,9 @@
 //! the places that changed are drawn again. When nothing moves, nothing runs.
 
 use crate::format::Doc;
-use crate::ink::{self, BOARD, CHALK, Frame, INK, Paper, Pen, Picture, YELLOW_CHALK};
+use crate::ink::{
+    self, BOARD, CHALK, CRUMPLED, Frame, INK, Paper, Pen, Picture, STICKIER, YELLOW_CHALK,
+};
 use crate::layout;
 use crate::note::Note;
 use crate::render::{Canvas, Clip};
@@ -20,6 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -38,6 +41,8 @@ const TEXT_SIDE: f32 = 17.0;
 const TEXT_TOP: f32 = ink::STRIP + 9.0;
 const TEXT_BOTTOM: f32 = 14.0;
 const BUTTON: f32 = 26.0;
+/// How far above the tray the last row stops, clear of what stands on it.
+const LAST_ROW: f32 = 14.0;
 
 /// How lit a note is that the search didn't find, out of 256.
 const FADED: f32 = 42.0;
@@ -51,12 +56,14 @@ const SLIDE: Duration = Duration::from_millis(200);
 /// How long the tray offers to stick a deleted note back.
 const OFFER: Duration = Duration::from_secs(9);
 /// The most crumpled notes drawn on the tray.
-const CRUMPLED: usize = 3;
+const MOST_CRUMPLED: usize = 3;
 /// The most threads that draw notes at the same time.
 const ARTISTS: usize = 6;
 /// The most of a note's text that is laid out for its card, in bytes. Far more than fits.
 const EXCERPT: usize = 3000;
 /// The longest text that Ctrl+V turns into a note.
+/// The longest that notes are drawn again with the system's fonts within one frame.
+const WIDE_AT_ONCE: Duration = Duration::from_millis(2);
 const LONGEST_PASTE: usize = 1 << 20;
 
 /// What the board wants done that it can't do itself.
@@ -98,6 +105,21 @@ pub enum Press {
     Delete,
     Undo,
     New,
+    Close,
+}
+
+/// What Ctrl (⌘ on macOS) does with this letter.
+pub fn with_command(letter: char) -> Option<Press> {
+    Some(match letter {
+        // The key that opened the board also closes it.
+        'w' | 'q' | 'o' => Press::Close,
+        'c' => Press::Copy,
+        'v' => Press::Paste,
+        'n' => Press::New,
+        'p' => Press::Pin,
+        'z' => Press::Undo,
+        _ => return None,
+    })
 }
 
 /// What is under the pointer.
@@ -134,6 +156,8 @@ struct Sheet {
     serial: u64,
     /// The note has a character none of the fonts have.
     missing_glyphs: bool,
+    /// It was drawn with the system's fonts.
+    wide: bool,
     note: Note,
     /// Where in the note's text the part that was laid out starts.
     from: usize,
@@ -362,6 +386,7 @@ impl Artist {
             pixels,
             serial: 0,
             missing_glyphs: missing,
+            wide: false,
             note,
             from,
             marked: String::new(),
@@ -471,6 +496,8 @@ struct Writing {
     size: f32,
     buffer: Buffer,
     width: f32,
+    /// It needs the system's fonts.
+    wide: bool,
 }
 
 impl Writing {
@@ -486,7 +513,18 @@ impl Writing {
             size,
             buffer,
             width,
+            wide: false,
         }
+    }
+
+    /// Whether the fonts it was laid out with lack one of its characters.
+    fn lacks_glyphs(&self) -> bool {
+        !self.text.is_ascii()
+            && self.buffer.layout_runs().any(|run| {
+                run.glyphs
+                    .iter()
+                    .any(|g| g.glyph_id == 0 && !run.text[g.start..g.end].is_ascii())
+            })
     }
 
     fn height(&self) -> f32 {
@@ -538,21 +576,21 @@ pub struct Board {
     places: Places,
     /// The first draws everything but notes; all of them draw notes.
     artists: Vec<Artist>,
-    frame: Frame,
+    frame: Arc<Frame>,
     stickier: Picture,
     stickier_large: Option<Picture>,
     writings: Vec<Writing>,
     serial: u64,
     /// A character no font here has was met, so the system's fonts are needed.
     missing_glyphs: bool,
-    system_fonts: bool,
+    /// Draws what only the system's fonts have.
+    wide: Option<Artist>,
+    /// Some notes still wait for `wide`.
+    unfinished: bool,
     items: Vec<Item>,
     /// What the last two frames drew again, newest first. `None` stands for everything.
     drawn: [Option<Vec<Clip4>>; 2],
 }
-
-static STICKIER: &[u8] = include_bytes!("../assets/board/stickier.png");
-static CRUMPLED_NOTE: &[u8] = include_bytes!("../assets/board/crumpled.png");
 
 impl Board {
     pub fn new(
@@ -564,7 +602,14 @@ impl Board {
         top: f32,
     ) -> Self {
         let pins = shelf::load_pins(&pins_path);
-        let shelf = Shelf::load(&dir, &pins);
+        // The pictures at their size, while the notes are read.
+        let (shelf, frame, (stickier, crumpled)) = thread::scope(|scope| {
+            let frame = scope.spawn(|| Frame::new(scale));
+            let others = scope.spawn(|| pictures(scale));
+            let shelf = Shelf::load(&dir, &pins);
+            let frame = frame.join().expect("the frame's pictures");
+            (shelf, frame, others.join().expect("the pictures"))
+        });
         let mut board = Self {
             dir,
             pins_path,
@@ -589,7 +634,7 @@ impl Board {
             undo: Vec::new(),
             undo_waits: false,
             offer: None,
-            crumpled: Picture::load(CRUMPLED_NOTE).sized(37.0 * scale),
+            crumpled,
             tray: TrayPlaces::default(),
             fade: None,
             scroll: 0.0,
@@ -600,13 +645,14 @@ impl Board {
             top,
             places: Places::default(),
             artists: vec![Artist::new(font_system)],
-            frame: Frame::new(scale),
-            stickier: Picture::load(STICKIER).sized(132.0 * scale),
+            frame: Arc::new(frame),
+            stickier,
             stickier_large: None,
             writings: Vec::new(),
             serial: 0,
             missing_glyphs: false,
-            system_fonts: false,
+            wide: None,
+            unfinished: false,
             items: Vec::new(),
             drawn: [None, None],
         };
@@ -623,10 +669,9 @@ impl Board {
     pub fn resize(&mut self, (w, h): (u32, u32), scale: f32) {
         if scale != self.scale {
             self.scale = scale;
-            self.frame = Frame::new(scale);
-            self.stickier = Picture::load(STICKIER).sized(132.0 * scale);
+            self.frame = Arc::new(Frame::new(scale));
+            (self.stickier, self.crumpled) = pictures(scale);
             self.stickier_large = None;
-            self.crumpled = Picture::load(CRUMPLED_NOTE).sized(37.0 * scale);
             self.writings.clear();
             self.forget_sheets();
         }
@@ -668,6 +713,16 @@ impl Board {
         self.arrange();
     }
 
+    /// How high the board is, in pixels, when all its notes fit: two rows at least.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn full_height(&self) -> u32 {
+        let p = &self.places;
+        let rows = self.shelf.cards.len().div_ceil(p.columns.max(1)).max(2) as i32;
+        let around = p.top + self.px(ink::LIP) + self.px(HEADER);
+        let below = self.px(LAST_ROW) + self.px(ink::LEDGE) + self.px(ink::FRONT);
+        (around + rows * p.pitch + below) as u32
+    }
+
     /// Draws everything again: the window lost its picture.
     pub fn redraw_all(&mut self) {
         self.drawn = [None, None];
@@ -682,15 +737,12 @@ impl Board {
     /// Whether a note needs a character only the system's fonts have. They are slow to load,
     /// so that happens only then, and only once.
     pub fn wants_system_fonts(&self) -> bool {
-        self.missing_glyphs && !self.system_fonts
+        self.missing_glyphs && self.wide.is_none()
     }
 
     pub fn set_fonts(&mut self, font_system: FontSystem) {
-        self.artists = vec![Artist::new(font_system)];
-        self.system_fonts = true;
+        self.wide = Some(Artist::new(font_system));
         self.writings.clear();
-        self.forget_sheets();
-        self.drawn = [None, None];
     }
 
     /// Reads the notes again, keeping the drawings of those that didn't change.
@@ -745,7 +797,7 @@ impl Board {
         self.colors = self
             .fallen
             .iter()
-            .take(CRUMPLED)
+            .take(MOST_CRUMPLED)
             .map(|note| {
                 let text = shelf::read_note(&note.path).unwrap_or_default();
                 let color = crate::format::parse(&text).color;
@@ -972,8 +1024,7 @@ impl Board {
     fn max_scroll(&self) -> f32 {
         let p = &self.places;
         let rows = self.shelf.cards.len().div_ceil(p.columns.max(1)) as i32;
-        // The last row may stop a little above the tray, clear of what stands on it.
-        let content = rows * p.pitch + self.px(14.0);
+        let content = rows * p.pitch + self.px(LAST_ROW);
         (content - (p.wall.3 - p.wall.1)).max(0) as f32
     }
 
@@ -1064,6 +1115,7 @@ impl Board {
             }
             Press::Undo => return self.undo(),
             Press::New => return Some(Ask::New),
+            Press::Close => return Some(Ask::Close),
         }
         None
     }
@@ -1356,6 +1408,7 @@ impl Board {
         let moving = |v: &View| v.stuck.is_some() || v.slide.is_some();
         if self.fade.is_some()
             || !self.falling.is_empty()
+            || self.unfinished
             || self.scroll != self.scroll_to
             || self.views.iter().any(moving)
         {
@@ -1410,7 +1463,18 @@ impl Board {
             self.resize((canvas.width, canvas.height), self.scale);
         }
         self.advance(now);
-        self.prepare();
+        let first = self.drawn == [None, None];
+        let all = first || age == 0 || age > 2 || (age == 2 && self.drawn[0].is_none());
+        if all {
+            // The empty board gets drawn while the notes are.
+            let (frame, top) = (self.frame.clone(), self.places.top);
+            thread::scope(|scope| {
+                frame.draw_beside(scope, canvas, top);
+                self.prepare();
+            });
+        } else {
+            self.prepare();
+        }
         self.lay_tray();
         let items = self.list(now);
         // What looks different from the last frame, where it was and where it is.
@@ -1425,25 +1489,22 @@ impl Board {
         }
         self.items = items;
         let whole = (0, 0, self.places.w, self.places.h);
-        let first = self.drawn == [None, None];
         let changed = if first { vec![whole] } else { join(changed) };
         let mut again = changed.clone();
-        if age == 0 || age > 2 {
+        if all {
             again = vec![whole];
         } else if age == 2 {
-            match &self.drawn[0] {
-                Some(before) => {
-                    again.extend(before);
-                    again = join(again);
-                }
-                None => again = vec![whole],
-            }
+            again.extend(self.drawn[0].iter().flatten());
+            again = join(again);
         }
         // Nothing to draw means nothing to show: the picture on screen stays the last one.
         if !again.is_empty() {
             self.drawn = [Some(changed), self.drawn[0].take()];
         }
         for &place in &again {
+            if !all {
+                self.frame.draw(canvas, clip(place), self.places.top);
+            }
             self.paint(canvas, place);
         }
         again
@@ -1530,6 +1591,32 @@ impl Board {
             }
             self.views[i].sheet = Some(sheet);
         }
+        self.unfinished = false;
+        let Some(wide) = &mut self.wide else { return };
+        // The first emoji of a kind takes a while: never so many at once that a frame is late.
+        let started = Instant::now();
+        for (view, card) in self.views.iter_mut().zip(&self.shelf.cards) {
+            let Some(sheet) = view.sheet.take_if(|s| s.missing_glyphs && !s.wide) else {
+                continue;
+            };
+            if started.elapsed() > WIDE_AT_ONCE {
+                self.unfinished = true;
+                view.sheet = Some(sheet);
+                continue;
+            }
+            let mut better = wide.draw(card, sheet.from, cut);
+            let found = shelf::matches(&card.doc.text, &sheet.marked);
+            better.wide = true;
+            better.rings = if sheet.rings.is_empty() {
+                Vec::new()
+            } else {
+                better.boxes(&found, cut)
+            };
+            better.marked = sheet.marked;
+            self.serial += 1;
+            better.serial = self.serial;
+            view.sheet = Some(better);
+        }
     }
 
     /// Everything on screen, from back to front.
@@ -1546,7 +1633,7 @@ impl Board {
                 self.query.hash(h);
                 self.tally().hash(h);
                 (self.hover == Some(Spot::Close)).hash(h);
-                self.system_fonts.hash(h);
+                self.wide.is_some().hash(h);
             }),
             thing: Thing::Header,
         }];
@@ -1603,7 +1690,7 @@ impl Board {
         if self.shelf.cards.is_empty() {
             items.push(Item {
                 place: p.wall,
-                look: look(&|h| (0, self.system_fonts).hash(h)),
+                look: look(&|h| (0, self.wide.is_some()).hash(h)),
                 thing: Thing::Empty,
             });
         } else if self.max_scroll() > 0.0 {
@@ -1652,7 +1739,10 @@ impl Board {
         if let (Some((place, _)), Some((what, _))) = (self.tray.offer, &self.offer) {
             items.push(Item {
                 place,
-                look: look(&|h| (5, what, self.hover == Some(Spot::StickBack)).hash(h)),
+                look: look(&|h| {
+                    let hovered = self.hover == Some(Spot::StickBack);
+                    (5, what, hovered, self.wide.is_some()).hash(h);
+                }),
                 thing: Thing::Offer,
             });
         }
@@ -1775,7 +1865,7 @@ impl Board {
         if self.tray.fallen.is_some() {
             let first = self.tray.offer.map_or(left, |(place, _)| place.2);
             // Those still in the air aren't on the tray yet.
-            let shown = count.min(CRUMPLED).min(self.colors.len());
+            let shown = count.min(MOST_CRUMPLED).min(self.colors.len());
             for n in self.falling.len()..shown {
                 let (x, y) = self.crumple_corner(n);
                 if x >= first + self.px(4.0) {
@@ -1892,7 +1982,6 @@ impl Board {
 
     /// Draws one place again: the bare board, then all that lies over it.
     fn paint(&mut self, canvas: &mut Canvas, place: Clip4) {
-        self.frame.draw(canvas, clip(place), self.places.top);
         for n in 0..self.items.len() {
             let Some(part) = both(self.items[n].place, place) else {
                 continue;
@@ -2079,13 +2168,13 @@ impl Board {
         if self.writings.len() > 12 {
             self.writings.clear();
         }
-        let writing = Writing::new(&mut self.artists[0].fonts, text, CHALK_FONT, size);
-        if !text.is_ascii() {
-            self.missing_glyphs |= writing.buffer.layout_runs().any(|run| {
-                run.glyphs
-                    .iter()
-                    .any(|g| g.glyph_id == 0 && !run.text[g.start..g.end].is_ascii())
-            });
+        let mut writing = Writing::new(&mut self.artists[0].fonts, text, CHALK_FONT, size);
+        if writing.lacks_glyphs() {
+            self.missing_glyphs = true;
+            if let Some(wide) = &mut self.wide {
+                writing = Writing::new(&mut wide.fonts, text, CHALK_FONT, size);
+                writing.wide = true;
+            }
         }
         self.writings.push(writing);
         self.writings.len() - 1
@@ -2101,7 +2190,10 @@ impl Board {
             let c = Color::rgba(c.r(), c.g(), c.b(), alpha as u8);
             canvas.blend_rect(x, y, w, h, c, part);
         };
-        let artist = &mut self.artists[0];
+        let artist = match &mut self.wide {
+            Some(wide) if writing.wide => wide,
+            _ => &mut self.artists[0],
+        };
         writing
             .buffer
             .draw(&mut artist.fonts, &mut artist.swash, base, draw);
@@ -2219,7 +2311,7 @@ impl Board {
             .stickier_large
             .take()
             .filter(|p| p.h == tall.round().max(1.0) as i32)
-            .unwrap_or_else(|| Picture::load(STICKIER).sized(tall));
+            .unwrap_or_else(|| STICKIER.sized(tall));
         let top = (wall.1 + wall.3) as f32 / 2.0 - tall / 2.0 - 40.0 * s;
         let at = ((middle - picture.w as f32 / 2.0) as i32, top as i32);
         picture.draw_chalk(canvas, part, at, CHALK);
@@ -2237,6 +2329,11 @@ impl Board {
             y += h;
         }
     }
+}
+
+/// Stickier and a crumpled note, as large as the board shows them.
+fn pictures(scale: f32) -> (Picture, Picture) {
+    (STICKIER.sized(132.0 * scale), CRUMPLED.sized(37.0 * scale))
 }
 
 /// The place of the note that `spot` is on, if it is on one.
@@ -2910,8 +3007,10 @@ mod tests {
                     width: SIZE.0,
                     height: SIZE.1,
                 };
-                desk.board
-                    .paint(&mut canvas, (0, 0, SIZE.0 as i32, SIZE.1 as i32));
+                let all = (0, 0, SIZE.0 as i32, SIZE.1 as i32);
+                let top = desk.board.places.top;
+                desk.board.frame.draw(&mut canvas, clip(all), top);
+                desk.board.paint(&mut canvas, all);
                 let wrong = (0..whole.len()).find(|&i| whole[i] != desk.pixels[i]);
                 let wrong = wrong.map(|i| (i % SIZE.0 as usize, i / SIZE.0 as usize));
                 assert_eq!(wrong, None, "step {step}, scale {scale}, drew {drawn:?}");
