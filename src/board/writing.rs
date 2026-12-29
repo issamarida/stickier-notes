@@ -565,6 +565,7 @@ impl Board {
                 }
                 // A character only the system's fonts have.
                 writer.wide = true;
+                writer.rescale(&mut wide.fonts, self.scale);
                 let metrics = metrics(self.scale);
                 writer.note.relayout(&mut wide.fonts, metrics);
                 pixels = sheet.pixels;
@@ -1177,6 +1178,34 @@ mod tests {
         assert!(file.contains("**Done is better than perfect.**"), "{file}");
         assert!(file.contains("color: \"#"), "{file}");
         assert_eq!(desk.board.shelf.cards.len(), 12);
+    }
+
+    #[test]
+    fn the_tools_look_the_same_with_the_systems_fonts() {
+        let mut desk = desk("write-fonts");
+        let at = desk.line("l.md", 0, 100);
+        desk.click(at);
+        desk.write("🙂");
+        desk.draw(1);
+        let strip = |desk: &Desk| {
+            let slot = desk.board.written().unwrap();
+            let sheet = desk.board.views[desk.board.order[slot]].sheet.as_ref();
+            let (sheet, cut) = (sheet.unwrap(), desk.board.cut(slot));
+            let rows = cut.margin + (ink::STRIP * cut.scale) as i32;
+            (
+                sheet.wide,
+                sheet.pixels[..(rows * cut.size.0) as usize].to_vec(),
+            )
+        };
+        let (wide, before) = strip(&desk);
+        assert!(!wide && desk.board.wants_system_fonts());
+        let fonts = crate::fonts::bundled_after_another();
+        let artist = desk.board.practice()(fonts);
+        desk.board.set_fonts(artist);
+        desk.draw(1);
+        let (wide, after) = strip(&desk);
+        assert!(wide);
+        assert!(before == after);
     }
 
     #[test]

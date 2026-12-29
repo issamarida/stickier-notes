@@ -48,3 +48,12 @@ pub fn load_system_in_background(done: impl FnOnce(FontSystem) + Send + 'static)
             done(fonts);
         });
 }
+
+/// The bundled fonts after another one, as after the system's: the same letters under other
+/// numbers.
+#[cfg(test)]
+pub fn bundled_after_another() -> FontSystem {
+    let mut db = fontdb::Database::new();
+    db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(KALAM)));
+    FontSystem::new_with_locale_and_db(locale(), with_bundled(db))
+}

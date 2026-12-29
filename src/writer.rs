@@ -89,6 +89,7 @@ impl Writer {
         }
     }
 
+    /// Lays the tools out for another scale or other fonts.
     pub fn rescale(&mut self, fonts: &mut FontSystem, scale: f32) {
         self.toolbar = tools(fonts, scale);
         self.stale = true;
