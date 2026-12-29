@@ -475,14 +475,22 @@ fn run(rx: Receiver<Job>, on_saved: impl Fn(SaveResult)) {
     let mut expect: HashMap<PathBuf, Expect> = HashMap::new();
     let mut redirect: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut failing: HashMap<PathBuf, String> = HashMap::new();
-    while let Ok(first) = rx.recv() {
+    let mut next = None;
+    while let Some(first) = next.take().or_else(|| rx.recv().ok()) {
         let mut latest: HashMap<PathBuf, (String, u64)> = HashMap::new();
         let mut order: Vec<PathBuf> = Vec::new();
         let mut writes: HashMap<PathBuf, Vec<u8>> = HashMap::new();
         let mut flushes = Vec::new();
         for job in std::iter::once(first).chain(rx.try_iter()) {
             match job {
+                // What was sent before the note was opened again goes where it went until now.
+                Job::Track(path, what) if latest.contains_key(&path) => {
+                    next = Some(Job::Track(path, what));
+                    break;
+                }
+                // Opened again: a copy made of it earlier is another note.
                 Job::Track(path, what) => {
+                    redirect.remove(&path);
                     expect.insert(path, what);
                 }
                 Job::Save {

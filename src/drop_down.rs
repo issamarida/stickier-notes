@@ -12,7 +12,7 @@
 //! Sliding draws nothing. The board is drawn once, and each frame only shows more of it: the
 //! desktop's graphics card does the rest. When nothing moves, this sleeps in `poll`.
 
-use crate::board::{Ask, Board, Clip4, Cursor, Kept, Next, Press, Spot};
+use crate::board::{Ask, Board, Clip4, Cursor, Kept, Mods, Next, Press, Spot};
 use crate::errands::{Errands, Messenger, News, Then};
 use crate::instance::Lock;
 use crate::keyboard::Keyboard;
@@ -175,7 +175,7 @@ struct Desk {
     inputs: Vec<Input>,
     /// The size of the screen without its panels, in logical pixels.
     screen: Option<(u32, u32)>,
-    /// Where the search is written, in logical pixels, for the list of words an input method
+    /// Where someone writes, in logical pixels, for the list of words an input method
     /// shows.
     writing_at: (i32, i32),
     /// An input method listens.
@@ -587,6 +587,8 @@ struct DropDown {
     chosen: Chosen,
     chosen_path: PathBuf,
     grab: Option<Grab>,
+    /// How many notes there were a moment ago.
+    notes: usize,
     /// The pointer is at an edge, or pulls one.
     at_edge: bool,
     /// The edge taken hold of last, for double clicks: which, where and when.
@@ -678,6 +680,8 @@ impl DropDown {
             (desk.pixels(screen.0), 1),
             ink::FRAME,
         );
+        let errands = Errands::new(dir.to_path_buf(), messenger);
+        errands.listen_to(&board);
         let chosen_path = layout::state_file(dir, "board");
         let floating = on_kde && kde::floating_panel_on_top();
         let mut shown = Self {
@@ -685,7 +689,7 @@ impl DropDown {
             queue,
             news,
             wake,
-            errands: Errands::new(dir.to_path_buf(), messenger),
+            errands,
             board,
             shade,
             surface,
@@ -701,6 +705,7 @@ impl DropDown {
             chosen: Chosen::load(&chosen_path),
             chosen_path,
             grab: None,
+            notes: usize::MAX,
             at_edge: false,
             grabbed: None,
             settle: None,
@@ -749,6 +754,8 @@ impl DropDown {
             self.fit(desk);
             let now = Instant::now();
             self.repeat(desk, now)?;
+            self.board.tend(now);
+            self.grow(desk, now);
             if self.away.is_some_and(|at| now >= at + AWAY) {
                 self.away = None;
                 self.close(desk);
@@ -768,7 +775,9 @@ impl DropDown {
     }
 
     /// Takes the board off the screen.
-    fn leave(self) -> Errands {
+    fn leave(mut self) -> Errands {
+        // The desktop may have taken it away while someone was writing.
+        self.board.finish(Instant::now());
         self.viewport.destroy();
         self.part.destroy();
         self.surface.destroy();
@@ -785,6 +794,7 @@ impl DropDown {
             again,
             self.away.map(|at| at + AWAY),
             self.held.map(|(_, at)| at),
+            self.board.next_save(),
             // Frames may stop coming, such as when the screen locks: it still closes.
             sliding_up.map(|at| at + UP),
         ];
@@ -855,6 +865,19 @@ impl DropDown {
         self.tell_place(desk);
     }
 
+    /// A new note that begins a new row gets room for it, if the board's height is its own.
+    fn grow(&mut self, desk: &Desk, now: Instant) {
+        let notes = self.board.count();
+        if std::mem::replace(&mut self.notes, notes) >= notes || self.grab.is_some() {
+            return;
+        }
+        let goal = self.chosen_span(desk);
+        if goal.height > self.goal.height {
+            self.goal = goal;
+            self.settle = Some((self.span, now));
+        }
+    }
+
     /// Where the board goes as chosen; what wasn't chosen it decides by its notes.
     fn chosen_span(&self, desk: &Desk) -> Span {
         let width = self.chosen.span(self.room, desk.factor(), 1).width;
@@ -889,10 +912,19 @@ impl DropDown {
         from.toward(self.goal, 1.0 - (1.0 - t).powi(3))
     }
 
-    /// Lets the input method know where the search is now.
+    /// Where someone writes, in logical pixels on the screen: the search, or a note.
+    fn writing_at(&self, desk: &Desk) -> (i32, i32) {
+        let logical = |pixels: i32| (pixels as f32 / desk.factor()) as i32;
+        let left = self.span.left;
+        match self.board.writing_at() {
+            Some((x, y)) => (logical(left + x), self.gap + logical(y)),
+            None => (logical(left) + 90, self.gap + 24),
+        }
+    }
+
+    /// Lets the input method know where that is now.
     fn tell_place(&self, desk: &mut Desk) {
-        let left = (self.span.left as f32 / desk.factor()) as i32;
-        desk.writing_at = (left + 90, self.gap + 24);
+        desk.writing_at = self.writing_at(desk);
         if let Some(input) = desk.text_input.as_ref().filter(|_| desk.writes) {
             desk.tell_writing_at(input);
         }
@@ -942,6 +974,9 @@ impl DropDown {
             }
             changed = self.draw(i);
             self.stale = false;
+            if desk.writes && self.grab.is_none() && desk.writing_at != self.writing_at(desk) {
+                self.tell_place(desk);
+            }
             if self.timing && (resizes || self.board.holds()) {
                 self.pulled.draws.push(before.elapsed());
                 let last = self.pulled.last.replace(now);
@@ -1080,6 +1115,12 @@ impl DropDown {
         let now = Instant::now();
         self.let_go(desk);
         self.board.let_go(now);
+        self.stale = true;
+        if !self.board.finish(now) {
+            // Something isn't saved: it stays, and says so.
+            self.away = None;
+            return;
+        }
         let from = if self.board.calm {
             0.0
         } else {
@@ -1092,7 +1133,6 @@ impl DropDown {
         };
         self.held = None;
         self.reach_through(desk, true);
-        self.stale = true;
     }
 
     /// The board was asked for again while it was on its way up.
@@ -1139,7 +1179,7 @@ impl DropDown {
 
     /// Does what the board asked for. A note that opens takes the board's place.
     fn act(&mut self, desk: &mut Desk, ask: Option<Ask>) -> Result<(), Box<dyn Error>> {
-        let opens = matches!(ask, Some(Ask::Open(_) | Ask::New));
+        let opens = matches!(ask, Some(Ask::Open(_)));
         let activation = if opens { self.token(desk)? } else { None };
         let then = self.errands.run(&mut self.board, ask, activation);
         self.then(desk, then);
@@ -1191,10 +1231,10 @@ impl DropDown {
                     self.settle = Some((self.span, now));
                     self.point_cursor(desk);
                 } else if let Some(press) = press {
-                    if !again_and_again(&press) {
+                    if !self.board.repeats(&press) {
                         self.held = None;
                     }
-                    let ask = self.board.press(press, now);
+                    let ask = self.board.stroke(press, desk.keys.mods(), now);
                     self.act(desk, ask)?;
                 }
             }
@@ -1202,7 +1242,7 @@ impl DropDown {
                 self.held.take_if(|(held, _)| *held == key);
             }
             Input::Text(text) => {
-                self.board.press(Press::Text(text), now);
+                self.board.stroke(Press::Text(text), Mods::default(), now);
             }
             Input::Point(at) => {
                 let scale = desk.factor();
@@ -1258,9 +1298,9 @@ impl DropDown {
             Input::Button(..) | Input::Focus(_) => {}
             Input::Wheel(turns) => {
                 let step = self.board.wheel_step();
-                self.board.scroll_by(turns as f32 * step, true);
+                self.board.wheel(turns as f32 * step, true);
             }
-            Input::Drag(by) => self.board.scroll_by(by as f32 * desk.factor(), false),
+            Input::Drag(by) => self.board.wheel(by as f32 * desk.factor(), false),
         }
         Ok(())
     }
@@ -1362,6 +1402,7 @@ impl DropDown {
             },
             (_, None | Some(Cursor::Arrow)) => Shape::Default,
             (_, Some(Cursor::Hand)) => Shape::Pointer,
+            (_, Some(Cursor::Text)) => Shape::Text,
             (_, Some(Cursor::Grab)) => Shape::Grabbing,
             (_, Some(Cursor::Side)) => Shape::EwResize,
             (_, Some(Cursor::Down)) => Shape::NsResize,
@@ -1389,7 +1430,7 @@ impl DropDown {
                 break;
             };
             self.input_at.get_or_insert(now);
-            let ask = self.board.press(press, now);
+            let ask = self.board.stroke(press, desk.keys.mods(), now);
             self.act(desk, ask)?;
         }
         Ok(())
@@ -1417,23 +1458,6 @@ impl Pulled {
             draws.len()
         );
     }
-}
-
-/// Whether holding the key down does it again: typing and moving do. The others would act on
-/// one note after another.
-fn again_and_again(press: &Press) -> bool {
-    !matches!(
-        press,
-        Press::Enter
-            | Press::Escape
-            | Press::Delete
-            | Press::Copy
-            | Press::Paste
-            | Press::Pin
-            | Press::Undo
-            | Press::New
-            | Press::Close
-    )
 }
 
 impl Shade {

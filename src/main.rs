@@ -29,6 +29,7 @@ mod toolbar;
 mod trash;
 mod wall;
 mod widget;
+mod writer;
 
 use closing::{CloseStep, Closing, QuitStep};
 use cosmic_text::{Action, Buffer, Color, Edit, FontSystem, Metrics, Motion, Shaping, SwashCache};

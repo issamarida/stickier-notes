@@ -22,6 +22,8 @@ pub enum News {
     /// A note was moved to the deleted ones, or put back.
     Deleted(String, io::Result<Fallen>),
     Restored(PathBuf, io::Result<PathBuf>),
+    /// What was written on the board is in its file, or couldn't be put there.
+    Saved,
 }
 
 /// Takes news to the board from another thread, waking it up.
@@ -82,6 +84,14 @@ impl Errands {
         }
     }
 
+    /// Has the save thread of `board` wake it up.
+    pub fn listen_to(&self, board: &Board) {
+        let messenger = self.messenger.clone();
+        board.wake_with(move || {
+            messenger.tell(News::Saved);
+        });
+    }
+
     /// Runs `job` beside the board, which goes on drawing.
     fn beside(&mut self, job: impl FnOnce() -> Option<News> + Send + 'static) {
         let messenger = self.messenger.clone();
@@ -109,11 +119,7 @@ impl Errands {
         match ask {
             Ask::Close => return Then::Close,
             Ask::Open(path) => self.beside(move || {
-                open_in_app(&dir, Some(&path), activation);
-                None
-            }),
-            Ask::New => self.beside(move || {
-                open_in_app(&dir, None, activation);
+                open_in_app(&dir, &path, activation);
                 None
             }),
             Ask::Delete(name) => self.beside(move || {
@@ -151,6 +157,7 @@ impl Errands {
                 let ask = board.fell(&name, result, Instant::now());
                 return self.run(board, ask, None);
             }
+            News::Saved => board.tend(Instant::now()),
             News::Restored(from, result) => board.stuck_back(&from, result, Instant::now()),
         }
         Then::Nothing
@@ -198,24 +205,15 @@ fn keep_copied(clipboard: Option<arboard::Clipboard>, text: String) {
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn keep_copied(_clipboard: Option<arboard::Clipboard>, _text: String) {}
 
-/// Has the app open the note at `path`, or a new one: the running copy, or else a new one.
-fn open_in_app(dir: &Path, path: Option<&Path>, activation: Option<String>) {
-    let request = match path {
-        None => Request::New,
-        Some(path) => {
-            let name = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
-            Request::Open(name.replace('\\', "/"))
-        }
-    };
-    let call = Call::new(request, activation);
+/// Has the app open the note at `path`: the running copy, or else a new one.
+fn open_in_app(dir: &Path, path: &Path, activation: Option<String>) {
+    let name = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
+    let name = name.replace('\\', "/");
+    let call = Call::new(Request::Open(name.clone()), activation);
     if instance::ask(&instance::state_dir(dir), call.clone()).is_ok() {
         return;
     }
-    let args: &[&str] = match &call.request {
-        Request::Open(name) => &["open", name],
-        _ => &["new"],
-    };
-    if let Err(err) = cli::start(args, call.activation.as_deref()) {
+    if let Err(err) = cli::start(&["open", &name], call.activation.as_deref()) {
         eprintln!("could not start Stickier Notes: {err}");
     }
 }

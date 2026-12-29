@@ -36,10 +36,16 @@ and macOS.
 
 - **Type to search.** Every word has to be in the note, in any order; capitals and accents don't
   matter. The notes found stay lit, with the words ringed in chalk, even far down in a long note.
-- **Click a note, or press Enter**, to open it in its own window.
-- **Pin and copy** with the two buttons that show on a note, or Ctrl+P and Ctrl+C. A copied note
-  says so. Pins are kept on this computer only, so they never change a synced note.
-- **Ctrl+V** sticks up what you copied as a new note. Ctrl+N opens a new, empty one.
+- **Click a note and write**, right there on the board; Enter does the same for the note with the
+  chalk box. The strip shows the formatting tools, and the keys are those of a note's own window.
+  It saves by itself, as below. Escape, or a click elsewhere, ends writing.
+- **A new note** is one step away: the plus at the top right, Ctrl+N, or a double click on the bare
+  board, which puts it there. When a search finds nothing, Enter makes a note of what you typed.
+  On an empty board just type. A note you leave empty isn't kept.
+- **Open in its own window, pin, copy** with the buttons that show on a note, or Ctrl+Enter, Ctrl+P
+  and Ctrl+C. A copied note says so. Pins are kept on this computer only, so they never change a
+  synced note.
+- **Ctrl+V** sticks up what you copied as a new note.
 - **Delete** (⌘⌫) or the × on a note takes it down: it falls into the chalk tray. "Stick it back"
   or Ctrl+Z puts it back up. A deleted note is kept for 30 days in the folder `deleted` in the
   notes folder. Click the fallen notes on the tray to see them all and how long each is kept, and
@@ -54,7 +60,8 @@ and macOS.
   like. Drag a note by its paper to put it somewhere else. It stays where you leave it, and the
   others make room. Two clicks on an edge put it back in line, and Escape while you pull undoes
   the pull. Sizes and places are kept on this computer only, not in the notes' files.
-- The arrow keys go from note to note. Escape clears the search, then closes the board.
+- The arrow keys go from note to note. Escape ends writing, clears the search, then closes the
+  board. If what you wrote can't be saved, the board stays open and says why.
 
 The board only runs while it is open. It leaves out all movement if your system is set to show
 less of it.
