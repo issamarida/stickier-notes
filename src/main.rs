@@ -23,6 +23,7 @@ mod motion;
 mod note;
 mod render;
 mod shelf;
+mod span;
 mod storage;
 mod toolbar;
 mod trash;
@@ -1321,11 +1322,7 @@ impl App {
         let Ok(mut frame) = surface.buffer_mut() else {
             return;
         };
-        let mut canvas = Canvas {
-            pixels: &mut frame,
-            width: size.width,
-            height: size.height,
-        };
+        let mut canvas = Canvas::new(&mut frame, size.width, size.height);
         let c = note_color.unwrap_or(toolbar::DEFAULT_NOTE);
         canvas.fill(rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
         let full = canvas.full();

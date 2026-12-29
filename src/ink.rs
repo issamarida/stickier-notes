@@ -172,7 +172,7 @@ impl Pen {
 
     /// Paints what was added. `ink` gives each pixel its colour and strength (0 to 255).
     pub fn paint(&self, canvas: &mut Canvas, clip: Clip, ink: impl Fn(i32, i32) -> (u32, u32)) {
-        let stride = canvas.width as usize;
+        let stride = canvas.stride as usize;
         let x0 = clip.x0.max(0);
         let x1 = clip.x1.min(canvas.width as i32);
         let y0 = clip.y0.max(0);
@@ -203,7 +203,7 @@ impl Pen {
     /// Paints what was added in one colour. Between a shape's edges the cover doesn't change, so
     /// whole runs are filled at once.
     fn paint_flat(&self, canvas: &mut Canvas, clip: Clip, color: u32) {
-        let stride = canvas.width as usize;
+        let stride = canvas.stride as usize;
         let from = (clip.x0.max(0) - self.x).max(0) as usize;
         let to = (clip.x1.min(canvas.width as i32) - self.x).clamp(0, self.w as i32) as usize;
         let y0 = clip.y0.max(0);
@@ -668,7 +668,7 @@ impl Picture {
         }
         for row in y0..y1 {
             let from = &self.pixels[((row - y) * self.w + x0 - x) as usize..];
-            let to = &mut canvas.pixels[(row * canvas.width as i32 + x0) as usize..];
+            let to = &mut canvas.pixels[(row * canvas.stride as i32 + x0) as usize..];
             for (px, &p) in to[..(x1 - x0) as usize].iter_mut().zip(from) {
                 let (color, alpha) = ink(p);
                 if alpha > 0 {
@@ -730,7 +730,7 @@ pub fn limp_note(canvas: &mut Canvas, clip: Clip, pixels: &[u32], side: i32, fal
         .collect();
     let (across, down) = (cos / fall.size, sin / fall.size);
     for y in y0..y1 {
-        let row = &mut canvas.pixels[(y * canvas.width as i32) as usize..];
+        let row = &mut canvas.pixels[(y * canvas.stride as i32) as usize..];
         let row = &mut row[x0 as usize..x1 as usize];
         let (dx, dy) = (x0 as f32 + 0.5 - fall.x, y as f32 + 0.5 - fall.y);
         let left = dx * across + dy * down + half - 0.5;
@@ -829,8 +829,13 @@ pub struct Frame {
     eraser: Picture,
     white: Picture,
     yellow: Picture,
+    /// The colours of the lines on the tray, for rows that start at each fifth of a pixel.
+    lines: [Vec<u32>; 5],
     scale: f32,
 }
+
+/// After at most how many pixels the lines on the tray repeat.
+const LINES: i32 = 2048;
 
 /// How wide the frame is, in logical pixels.
 pub const FRAME: f32 = 18.0;
@@ -842,7 +847,24 @@ pub const FRONT: f32 = 16.0;
 
 impl Frame {
     pub fn new(scale: f32) -> Self {
+        let hatch = Hatch {
+            color: rgb(0x2c, 0x2c, 0x2c),
+            step: 3.6 * scale,
+            width: 1.1 * scale,
+            strength: 1.0,
+            seed: 3,
+        };
+        let grey = rgb(0x74, 0x74, 0x74);
+        // As long as a whole number of lines, or nearly, so there is no seam.
+        let off = |long: i32| {
+            let lines = long as f32 / hatch.step;
+            (lines - lines.round()).abs()
+        };
+        let long = (LINES - 200..=LINES).min_by(|&a, &b| off(a).total_cmp(&off(b)));
+        let long = long.unwrap_or(LINES);
+        let line = |x, y| mix(grey, hatch.color, hatch.at(x, y) as f32 / 255.0);
         Self {
+            lines: std::array::from_fn(|y| (0..long).map(|x| line(x, y as i32)).collect()),
             wood: WOOD.sized(60.0 * scale),
             // Never pure white: the frame stays calmer than the notes.
             tones: std::array::from_fn(|g| mix(INK, rgb(0xe2, 0xe0, 0xdc), g as f32 / 255.0)),
@@ -864,8 +886,10 @@ impl Frame {
     }
 
     /// Draws the empty board within `clip`; `top` is how wide the frame is above the board.
+    #[cfg(test)]
     pub fn draw(&self, canvas: &mut Canvas, clip: Clip, top: i32) {
-        self.draw_rows(canvas.pixels, 0, (canvas.width, canvas.height), clip, top);
+        let size = (canvas.width, canvas.height);
+        self.draw_rows(canvas.pixels, canvas.stride, 0, size, clip, top);
     }
 
     /// Draws all of the empty board, in several threads of `scope`: it is the largest part of a
@@ -877,9 +901,10 @@ impl Frame {
         top: i32,
     ) {
         let (size, all) = ((canvas.width, canvas.height), canvas.full());
+        let stride = canvas.stride;
         let cores = thread::available_parallelism().map_or(1, |n| n.get() as u32);
         let rows = size.1.div_ceil(cores.min(6)).max(1);
-        let bands = canvas.pixels.chunks_mut((rows * size.0) as usize);
+        let bands = canvas.pixels.chunks_mut((rows * stride) as usize);
         for (band, n) in bands.zip(0..) {
             let frame = self.clone();
             let from = (n * rows) as i32;
@@ -888,12 +913,20 @@ impl Frame {
                 y1: from + rows as i32,
                 ..all
             };
-            scope.spawn(move || frame.draw_rows(band, from, size, clip, top));
+            scope.spawn(move || frame.draw_rows(band, stride, from, size, clip, top));
         }
     }
 
     /// Draws within `clip` on `pixels`, which start at row `from` of a board of size `(w, h)`.
-    fn draw_rows(&self, pixels: &mut [u32], from: i32, (w, h): (u32, u32), clip: Clip, top: i32) {
+    pub fn draw_rows(
+        &self,
+        pixels: &mut [u32],
+        stride: u32,
+        from: i32,
+        (w, h): (u32, u32),
+        clip: Clip,
+        top: i32,
+    ) {
         let s = self.scale;
         let (w, h) = (w as i32, h as i32);
         let px = |v: f32| (v * s).round() as i32;
@@ -909,70 +942,131 @@ impl Frame {
         if clip.x0 >= clip.x1 {
             return;
         }
-        let line = (1.6 * s).round().max(1.0) as i32;
-        let hatch = Hatch {
-            color: rgb(0x2c, 0x2c, 0x2c),
-            step: 3.6 * s,
-            width: 1.1 * s,
-            strength: 1.0,
-            seed: 3,
-        };
+        let line = self.line();
         for y in clip.y0..clip.y1 {
-            let row = &mut pixels[((y - from) * w) as usize..][..w as usize];
-            // The part of the row that is only board.
-            let (mut b0, mut b1) = (w, w);
-            if y >= top + lip && y < ledge {
-                (b0, b1) = (side + lip, w - side - lip);
-                let (from, to) = (clip.x0.max(b0), clip.x1.min(b1));
-                if from < to {
-                    row[from as usize..to as usize].fill(BOARD);
-                }
+            let row = &mut pixels[((y - from) * stride as i32) as usize..][..w as usize];
+            // The long part of the row that is all the same thing, which goes fast.
+            let from = if y >= front {
+                line
+            } else if y < top {
+                side + line
+            } else if y >= ledge {
+                side
+            } else if y >= top + lip {
+                side + lip
+            } else {
+                w
+            };
+            let (x0, x1) = (from.max(clip.x0), (w - from).min(clip.x1));
+            let (x0, x1) = if x0 < x1 {
+                (x0, x1)
+            } else {
+                (clip.x1, clip.x1)
+            };
+            for x in (clip.x0..x0).chain(x1..clip.x1) {
+                row[x as usize] = self.pixel((x, y), (w, h), top);
             }
-            for x in (clip.x0..clip.x1.min(b0)).chain(clip.x0.max(b1)..clip.x1) {
-                let edge = x.min(w - 1 - x);
-                row[x as usize] = if y >= front {
-                    // The tray's front edge, over the full width.
-                    if y - front < line || h - 1 - y < line || edge < line {
-                        INK
-                    } else {
-                        self.wood(x + 311, y - front + px(40.0))
-                    }
-                } else if y < top && (y * side <= edge * top) {
-                    if y < line || top - 1 - y < line || (edge * top - y * side) < line * top {
-                        INK
-                    } else {
-                        self.wood(x, y)
-                    }
-                } else if edge < side {
-                    if edge < line || side - 1 - edge < line {
-                        INK
-                    } else if x < side {
-                        self.wood(y + 97, x + px(20.0))
-                    } else {
-                        self.wood(y + 633, w - 1 - x + px(20.0))
-                    }
-                } else if y >= ledge {
-                    if y - ledge < line {
-                        rgb(0xd8, 0xd6, 0xd2)
-                    } else {
-                        mix(
-                            rgb(0x74, 0x74, 0x74),
-                            hatch.color,
-                            hatch.at(x, y) as f32 / 255.0,
-                        )
-                    }
-                } else if y < top + lip || edge < side + lip {
-                    // The step down to the board: dots, as printed manga does grey.
-                    let dot = (s.round() as i32).max(1);
-                    if (x / dot + y / dot) % 2 == 0 {
-                        rgb(0x8a, 0x8a, 0x8a)
-                    } else {
-                        INK
-                    }
+            let long = &mut row[x0 as usize..x1 as usize];
+            if y >= front {
+                if y - front < line || h - 1 - y < line {
+                    long.fill(INK);
                 } else {
-                    BOARD
-                };
+                    self.wood_row(long, x0 + 311, y - front + px(40.0));
+                }
+            } else if y < top {
+                if y < line || top - 1 - y < line {
+                    long.fill(INK);
+                } else {
+                    self.wood_row(long, x0, y);
+                }
+            } else if y >= ledge {
+                self.tray_row(long, x0, y - ledge, line);
+            } else {
+                long.fill(BOARD);
             }
+        }
+    }
+
+    /// How thick the lines around the parts are, in pixels.
+    fn line(&self) -> i32 {
+        (1.6 * self.scale).round().max(1.0) as i32
+    }
+
+    /// A row of wood along a beam, from `along` on.
+    fn wood_row(&self, row: &mut [u32], along: i32, across: i32) {
+        let wide = self.wood.w;
+        let from = (across.rem_euclid(self.wood.h) * wide) as usize;
+        let grain = &self.wood.pixels[from..][..wide as usize];
+        let span = 2 * wide - 2;
+        let mut x = along.rem_euclid(span);
+        for to in row {
+            let at = if x < wide { x } else { span - x };
+            *to = self.tones[grain[at as usize].0 as usize];
+            x = if x + 1 == span { 0 } else { x + 1 };
+        }
+    }
+
+    /// A row of the tray, `down` from where it begins.
+    fn tray_row(&self, row: &mut [u32], x: i32, down: i32, line: i32) {
+        if down < line {
+            row.fill(rgb(0xd8, 0xd6, 0xd2));
+            return;
+        }
+        // Each row the lines are four fifths of a pixel further.
+        let lines = &self.lines[(down % 5) as usize];
+        let mut at = (x + down / 5 * 4) as usize % lines.len();
+        let mut rest = row;
+        while !rest.is_empty() {
+            let n = rest.len().min(lines.len() - at);
+            let (now, later) = rest.split_at_mut(n);
+            now.copy_from_slice(&lines[at..at + n]);
+            (rest, at) = (later, 0);
+        }
+    }
+
+    /// One pixel of an empty board of size `(w, h)`.
+    fn pixel(&self, (x, y): (i32, i32), (w, h): (i32, i32), top: i32) -> u32 {
+        let px = |v: f32| (v * self.scale).round() as i32;
+        let (side, lip) = (px(FRAME), px(LIP));
+        let front = h - px(FRONT);
+        let ledge = front - px(LEDGE);
+        let line = self.line();
+        let edge = x.min(w - 1 - x);
+        if y >= front {
+            // The tray's front edge, over the full width.
+            if y - front < line || h - 1 - y < line || edge < line {
+                INK
+            } else {
+                self.wood(x + 311, y - front + px(40.0))
+            }
+        } else if y < top && (y * side <= edge * top) {
+            if y < line || top - 1 - y < line || (edge * top - y * side) < line * top {
+                INK
+            } else {
+                self.wood(x, y)
+            }
+        } else if edge < side {
+            if edge < line || side - 1 - edge < line {
+                INK
+            } else if x < side {
+                self.wood(y + 97, x + px(20.0))
+            } else {
+                self.wood(y + 633, w - 1 - x + px(20.0))
+            }
+        } else if y >= ledge {
+            let mut pixel = [0];
+            self.tray_row(&mut pixel, x, y - ledge, line);
+            pixel[0]
+        } else if y < top + lip || edge < side + lip {
+            // The step down to the board: dots, as printed manga does grey.
+            let dot = (self.scale.round() as i32).max(1);
+            if (x / dot + y / dot) % 2 == 0 {
+                rgb(0x8a, 0x8a, 0x8a)
+            } else {
+                INK
+            }
+        } else {
+            BOARD
         }
     }
 
@@ -1016,11 +1110,7 @@ mod tests {
 
     fn canvas(pixels: &mut [u32], width: u32) -> Canvas<'_> {
         let height = pixels.len() as u32 / width;
-        Canvas {
-            pixels,
-            width,
-            height,
-        }
+        Canvas::new(pixels, width, height)
     }
 
     #[test]
@@ -1042,6 +1132,31 @@ mod tests {
         let back: Vec<Point> = square.iter().rev().copied().collect();
         pen.fill(&mut c, clip, &back, 0xff_ffff);
         assert_eq!(pixels, other);
+    }
+
+    /// The rows that are drawn at once must look as if drawn pixel by pixel.
+    #[test]
+    fn the_empty_board_is_the_same_drawn_fast() {
+        for (w, h, scale, top) in [
+            (900, 500, 1.0, 18),
+            (2300, 260, 1.25, 23),
+            (330, 250, 1.0, 28),
+            (90, 80, 2.0, 36),
+            (20, 15, 1.5, 27),
+        ] {
+            let frame = Frame::new(scale);
+            let mut pixels = vec![0; (w * h) as usize];
+            let mut c = canvas(&mut pixels, w as u32);
+            let whole = c.full();
+            frame.draw(&mut c, whole, top);
+            for y in 0..h {
+                for x in 0..w {
+                    let drawn = pixels[(y * w + x) as usize];
+                    let slow = frame.pixel((x, y), (w, h), top);
+                    assert_eq!(drawn, slow, "{x} {y} on {w}x{h}");
+                }
+            }
+        }
     }
 
     #[test]

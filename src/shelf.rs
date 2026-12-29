@@ -21,6 +21,7 @@ const READ_LIMIT: u64 = 4 << 20;
 const PARALLEL_FROM: usize = 64;
 
 /// One note, as the board shows it.
+#[derive(Clone)]
 pub struct Card {
     pub path: PathBuf,
     /// `<name>.md`, or `widgets/<name>.md` for a note of the KDE widget: how the pins file
