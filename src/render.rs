@@ -3,7 +3,9 @@
 //! A note is small enough that a full repaint takes well under a millisecond, and drawing on
 //! the processor avoids the start-up cost of setting up the graphics card.
 
-use cosmic_text::Color;
+use cosmic_text::{
+    Buffer, Color, FontSystem, PhysicalGlyph, Renderer, SwashCache, SwashContent, render_decoration,
+};
 
 /// A picture to draw on, which may be a part of a larger one.
 pub struct Canvas<'a> {
@@ -80,7 +82,93 @@ impl<'a> Canvas<'a> {
     }
 }
 
+/// Draws rectangles; letters are drawn row by row in `print`.
+struct Lines<'a, 'b>(&'a mut Canvas<'b>, (i32, i32), Clip);
+
+impl Renderer for Lines<'_, '_> {
+    fn rectangle(&mut self, x: i32, y: i32, w: u32, h: u32, color: Color) {
+        let (left, top) = self.1;
+        self.0.blend_rect(left + x, top + y, w, h, color, self.2);
+    }
+
+    fn glyph(&mut self, _: PhysicalGlyph, _: Color) {}
+}
+
 impl Canvas<'_> {
+    /// Draws text that is laid out already, with its corner at `at`. The same picture as
+    /// `Buffer::draw` with `blend_rect` makes, but whole rows of a letter at a time, and nothing
+    /// of the lines outside `clip`.
+    pub fn print(
+        &mut self,
+        buffer: &Buffer,
+        fonts: &mut FontSystem,
+        swash: &mut SwashCache,
+        color: Color,
+        at: (i32, i32),
+        clip: Clip,
+    ) {
+        let (x0, x1) = (clip.x0.max(0), clip.x1.min(self.width as i32));
+        let (y0, y1) = (clip.y0.max(0), clip.y1.min(self.height as i32));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = self.stride as usize;
+        for run in buffer.layout_runs() {
+            // Letters may reach a little out of their line.
+            let (top, high) = (at.1 as f32 + run.line_top, run.line_height);
+            if top - high > y1 as f32 {
+                break;
+            }
+            if top + 2.0 * high < y0 as f32 {
+                continue;
+            }
+            for glyph in run.glyphs {
+                let place = glyph.physical((0.0, run.line_y), 1.0);
+                let color = glyph.color_opt.unwrap_or(color);
+                let Some(image) = swash.get_image(fonts, place.cache_key) else {
+                    continue;
+                };
+                let (w, h) = (
+                    image.placement.width as usize,
+                    image.placement.height as i32,
+                );
+                let left = at.0 + place.x + image.placement.left;
+                let top = at.1 + place.y - image.placement.top;
+                let from = (x0 - left).clamp(0, w as i32) as usize;
+                let to = (x1 - left).clamp(0, w as i32) as usize;
+                if from >= to {
+                    continue;
+                }
+                let src = rgb(color.r(), color.g(), color.b());
+                for row in (y0 - top).max(0)..(y1 - top).min(h) {
+                    let start = (top + row) as usize * stride + (left + from as i32) as usize;
+                    let line = &mut self.pixels[start..][..to - from];
+                    let row = row as usize * w;
+                    match image.content {
+                        SwashContent::Mask => {
+                            let cover = &image.data[row + from..row + to];
+                            for (px, &alpha) in line.iter_mut().zip(cover) {
+                                match alpha {
+                                    0 => {}
+                                    255 => *px = src,
+                                    _ => *px = blend(*px, src, u32::from(alpha)),
+                                }
+                            }
+                        }
+                        SwashContent::Color => {
+                            let colors = image.data[4 * (row + from)..4 * (row + to)].as_chunks();
+                            for (px, &[r, g, b, a]) in line.iter_mut().zip(colors.0) {
+                                *px = blend(*px, rgb(r, g, b), u32::from(a));
+                            }
+                        }
+                        SwashContent::SubpixelMask => {}
+                    }
+                }
+            }
+            render_decoration(&mut Lines(self, at, clip), &run, color);
+        }
+    }
+
     /// A filled rectangle with round corners, its edges smoothed. A circle is a square with a
     /// radius of half its side.
     #[allow(clippy::too_many_arguments)]
@@ -153,6 +241,52 @@ mod tests {
         assert_eq!(pixels[0], rgb(0, 0, 0));
         assert_eq!(pixels[2 * 4 + 2], rgb(127, 127, 127));
         assert_eq!(pixels[3], rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn printed_text_is_the_same_as_the_library_draws() {
+        use cosmic_text::{Attrs, Family, Metrics, Shaping, UnderlineStyle};
+        let mut fonts = crate::fonts::bundled();
+        let mut swash = SwashCache::new();
+        let mut buffer = Buffer::new(&mut fonts, Metrics::new(17.3, 21.0));
+        buffer.set_size(Some(150.0), Some(400.0));
+        let plain = Attrs::new().family(Family::Name("Inter"));
+        let lined = plain
+            .clone()
+            .underline(UnderlineStyle::Single)
+            .strikethrough()
+            .color(Color::rgb(200, 10, 90));
+        let parts = [
+            ("Milk, jam & eggs. ", plain.clone()),
+            ("Fjørd Ångström ", lined),
+            ("the lazy dog\njumps over it all", plain.clone()),
+        ];
+        buffer.set_rich_text(parts, &plain, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut fonts, false);
+        let ink = Color::rgb(20, 20, 30);
+        let whole = Clip {
+            x0: 0,
+            y0: 0,
+            x1: 160,
+            y1: 140,
+        };
+        let part = Clip {
+            x0: 21,
+            y0: 17,
+            x1: 97,
+            y1: 71,
+        };
+        for (clip, at) in [(whole, (9, 5)), (part, (9, 5)), (whole, (-20, -13))] {
+            let mut theirs = vec![0xff_ee88; 160 * 140];
+            let mut ours = theirs.clone();
+            let mut canvas = Canvas::new(&mut theirs, 160, 140);
+            buffer.draw(&mut fonts, &mut swash, ink, |x, y, w, h, c| {
+                canvas.blend_rect(at.0 + x, at.1 + y, w, h, c, clip);
+            });
+            Canvas::new(&mut ours, 160, 140).print(&buffer, &mut fonts, &mut swash, ink, at, clip);
+            assert!(theirs.iter().any(|&p| p != 0xff_ee88));
+            assert!(theirs == ours);
+        }
     }
 
     #[test]
