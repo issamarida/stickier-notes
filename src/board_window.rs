@@ -51,6 +51,9 @@ struct Shown {
     mouse: PhysicalPosition<f64>,
     pressed: Option<Spot>,
     focused: bool,
+    /// The desktop keeps what was drawn. X11 and Windows may lose parts of it, such as all of it
+    /// before the window is on screen, and then ask for the window to be drawn again.
+    kept: bool,
     input_at: Option<Instant>,
     /// Where the input method was told someone writes, in pixels.
     writing_at: Option<(i32, i32)>,
@@ -178,6 +181,10 @@ impl App {
             }
         };
         window.set_ime_allowed(true);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let kept = winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(event_loop);
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let kept = cfg!(target_os = "macos");
         let context = softbuffer::Context::new(window.clone()).expect("no drawing context");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("no surface");
         let size = window.inner_size();
@@ -199,6 +206,7 @@ impl App {
             mouse: PhysicalPosition::new(-1.0, -1.0),
             pressed: None,
             focused: false,
+            kept,
             input_at: None,
             writing_at: None,
             opened: size.to_logical(scale),
@@ -250,7 +258,10 @@ impl App {
             started,
         );
         let took = started.elapsed();
-        let damage: Vec<softbuffer::Rect> = drawn
+        // The buffer holds the whole board, so showing all of it again only copies it.
+        let whole = [(0, 0, size.width as i32, size.height as i32)];
+        let shows = if shown.kept { &drawn[..] } else { &whole };
+        let damage: Vec<softbuffer::Rect> = shows
             .iter()
             .filter_map(|&(x0, y0, x1, y1)| {
                 Some(softbuffer::Rect {
