@@ -37,8 +37,8 @@ and macOS.
 - **Type to search.** Every word has to be in the note, in any order; capitals and accents don't
   matter. The notes found stay lit, with the words ringed in chalk, even far down in a long note.
 - **Click a note, or press Enter**, to open it in its own window.
-- **Pin and copy** with the two buttons that show on a note, or Ctrl+P and Ctrl+C. Pins are kept
-  on this computer only, so they never change a synced note.
+- **Pin and copy** with the two buttons that show on a note, or Ctrl+P and Ctrl+C. A copied note
+  says so. Pins are kept on this computer only, so they never change a synced note.
 - **Ctrl+V** sticks up what you copied as a new note. Ctrl+N opens a new, empty one.
 - **Delete** (⌘⌫) or the × on a note takes it down: it falls into the chalk tray. "Stick it back"
   or Ctrl+Z puts it back up. A deleted note is kept for 30 days in the folder `deleted` in the

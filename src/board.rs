@@ -50,6 +50,8 @@ const LIT: f32 = 256.0;
 const FADE: Duration = Duration::from_millis(110);
 const STICK: Duration = Duration::from_millis(260);
 const MESSAGE: Duration = Duration::from_millis(1800);
+/// How long a note says that it was copied.
+const COPIED: Duration = Duration::from_millis(1400);
 /// How long a deleted note falls, and how long notes take to close the gap.
 const FALL: Duration = Duration::from_millis(560);
 const SLIDE: Duration = Duration::from_millis(200);
@@ -548,6 +550,8 @@ pub struct Board {
     hover: Option<Spot>,
     pointer: Option<(f32, f32)>,
     message: Option<(String, Instant)>,
+    /// How copying went: said on the note itself, by its name, where the eyes are.
+    copied: Option<(String, bool, Instant)>,
     /// Shows the deleted notes instead of the board.
     fallen_view: bool,
     /// The deleted notes, the last one first, and the colours of the first few.
@@ -626,6 +630,7 @@ impl Board {
             hover: None,
             pointer: None,
             message: None,
+            copied: None,
             fallen_view: false,
             fallen: Vec::new(),
             colors: Vec::new(),
@@ -1102,7 +1107,7 @@ impl Board {
             }
             Press::Copy => {
                 let slot = self.current?;
-                return Some(self.copy(slot));
+                return Some(self.copy(slot, now));
             }
             Press::Paste => return Some(Ask::Paste),
             Press::Pin => {
@@ -1150,20 +1155,32 @@ impl Board {
         None
     }
 
-    fn copy(&self, slot: usize) -> Ask {
-        Ask::Copy(self.card(slot).doc.text.clone())
+    /// Asks for the text of the note in `slot` to be copied. `copied` then says on that note how
+    /// it went.
+    fn copy(&mut self, slot: usize, now: Instant) -> Ask {
+        let card = self.card(slot);
+        let (name, text) = (card.name.clone(), card.doc.text.clone());
+        self.copied = Some((name, false, now));
+        Ask::Copy(text)
     }
 
-    /// Says how a copy went.
+    /// Says how a copy went, on the note that was copied.
     pub fn copied(&mut self, worked: bool, now: Instant) {
-        self.say(
-            if worked {
-                "Copied!"
-            } else {
-                "Couldn't use the clipboard"
-            },
-            now,
-        );
+        let Some((name, went, at)) = &mut self.copied else {
+            return;
+        };
+        (*went, *at) = (worked, now);
+        // It hops, like a note that was just stuck up.
+        let i = self.shelf.cards.iter().position(|c| c.name == *name);
+        if let Some(i) = i.filter(|_| worked && !self.calm) {
+            self.views[i].stuck = Some(now);
+        }
+    }
+
+    /// How copying the note in `slot` went, if that was just now.
+    fn copied_here(&self, slot: usize) -> Option<bool> {
+        let (name, worked, _) = self.copied.as_ref()?;
+        (*name == self.card(slot).name).then_some(*worked)
     }
 
     fn toggle_pin(&mut self, slot: usize, now: Instant) {
@@ -1379,7 +1396,7 @@ impl Board {
         match self.spot(at) {
             Spot::Close => Some(Ask::Close),
             Spot::Note(slot) => self.open(slot, now),
-            Spot::CopyButton(slot) => Some(self.copy(slot)),
+            Spot::CopyButton(slot) => Some(self.copy(slot, now)),
             Spot::PinButton(slot) => {
                 self.toggle_pin(slot, now);
                 None
@@ -1415,8 +1432,9 @@ impl Board {
             return Next::Frame;
         }
         let message = self.message.as_ref().map(|(_, at)| *at + MESSAGE);
+        let copied = self.copied.as_ref().map(|(_, _, at)| *at + COPIED);
         let offer = self.offer.as_ref().map(|(_, at)| *at + OFFER);
-        match message.into_iter().chain(offer).min() {
+        match message.into_iter().chain(copied).chain(offer).min() {
             Some(at) => Next::At(at),
             None => Next::Idle,
         }
@@ -1441,6 +1459,7 @@ impl Board {
         }
         self.falling.retain(|f| !over(f.at, FALL));
         self.offer.take_if(|(_, at)| over(*at, OFFER));
+        self.copied.take_if(|(_, _, at)| over(*at, COPIED));
         if self
             .message
             .as_ref()
@@ -1682,7 +1701,7 @@ impl Board {
                         Some(Spot::DeleteButton(s)) if s == slot => 3,
                         _ => 0,
                     };
-                    (button, self.hover_on(slot)).hash(h);
+                    (button, self.hover_on(slot), self.copied_here(slot)).hash(h);
                 }),
                 thing: Thing::Note { slot, x, y, lit },
             });
@@ -1942,23 +1961,20 @@ impl Board {
         self.hover.and_then(on_note) == Some(slot)
     }
 
+    /// What the thing under the pointer does, said beside the buttons of the note in `slot`.
+    fn hint(&self, slot: usize) -> Option<&'static str> {
+        Some(match self.hover? {
+            Spot::PinButton(s) if s == slot && self.card(slot).pinned => "Unpin",
+            Spot::PinButton(s) if s == slot => "Pin in front",
+            Spot::CopyButton(s) if s == slot => "Copy",
+            Spot::DeleteButton(s) if s == slot => "Take down",
+            Spot::Note(s) if s == slot && self.fallen_view => STICK_BACK,
+            _ => return None,
+        })
+    }
+
     /// What the top right corner says.
     fn tally(&self) -> String {
-        match self.hover {
-            Some(Spot::PinButton(slot)) if self.message.is_none() => {
-                return if self.card(slot).pinned {
-                    "Take the pin out".into()
-                } else {
-                    "Pin it in front".into()
-                };
-            }
-            Some(Spot::CopyButton(_)) if self.message.is_none() => return "Copy the text".into(),
-            Some(Spot::DeleteButton(_)) if self.message.is_none() => return "Take it down".into(),
-            Some(Spot::Note(_)) if self.message.is_none() && self.fallen_view => {
-                return "Stick it back".into();
-            }
-            _ => {}
-        }
         if let Some((text, _)) = &self.message {
             return text.clone();
         }
@@ -2046,6 +2062,9 @@ impl Board {
             })
             .collect();
         let show_buttons = self.hover_on(slot);
+        let copied = self.copied_here(slot);
+        let hint = self.hint(slot).filter(|_| copied.is_none());
+        let first_button = buttons.iter().map(|(_, place, _)| place.0).min();
         let view = &self.views[i];
         let Some(sheet) = &view.sheet else { return };
         if view.slide.is_some() {
@@ -2127,7 +2146,15 @@ impl Board {
                 );
                 canvas.round_ring(bx + pad, by + pad, iw, ih, r, 1.2 * s, ink_color, part);
                 let (cx, cy) = (bx + w / 2.0, by + h / 2.0);
-                if kind == 3 {
+                if kind == 2 && copied == Some(true) {
+                    // A tick: it worked.
+                    let tick = [
+                        (cx - 5.0 * s, cy + 0.5 * s),
+                        (cx - 1.5 * s, cy + 4.5 * s),
+                        (cx + 5.5 * s, cy - 5.0 * s),
+                    ];
+                    pen.ink_line(canvas, part, &tick, 2.6 * s, INK);
+                } else if kind == 3 {
                     // A cross.
                     for d in [-1.0, 1.0] {
                         let arm = 4.6 * s;
@@ -2156,6 +2183,56 @@ impl Board {
                 }
             }
         }
+        if let (Some(hint), Some(right)) = (hint, first_button) {
+            let (left, top) = (x + p.margin + self.px(6.0), y + p.margin + self.px(3.0));
+            let room = (
+                left,
+                top,
+                right - self.px(3.0),
+                top + self.px(ink::STRIP - 5.0),
+            );
+            self.paint_label(canvas, part, hint, 14.0, room, 1.0);
+        }
+        if let Some(worked) = copied {
+            let text = if worked { "Copied!" } else { "Couldn't copy" };
+            let middle = y + p.margin + p.card / 2;
+            let half = self.px(21.0);
+            let room = (
+                x + p.margin,
+                middle - half,
+                x + p.margin + p.card,
+                middle + half,
+            );
+            self.paint_label(canvas, part, text, 25.0, room, 0.5);
+        }
+    }
+
+    /// A white paper label with `text`, as high as `room`. `side` is where in `room` it goes,
+    /// from 0 (left) to 1 (right). What doesn't fit is left out.
+    fn paint_label(
+        &mut self,
+        canvas: &mut Canvas,
+        part: Clip,
+        text: &str,
+        size: f32,
+        room: Clip4,
+        side: f32,
+    ) {
+        let s = self.scale;
+        let n = self.writing(text, size);
+        let writing = &self.writings[n];
+        let (wide, high) = (writing.width + size * 0.9 * s, writing.height());
+        let (w, h) = ((room.2 - room.0) as f32, (room.3 - room.1) as f32);
+        if wide > w {
+            return;
+        }
+        let (x, y) = (room.0 as f32 + (w - wide) * side, room.1 as f32);
+        let r = (h * 0.25).min(9.0 * s);
+        let ink = toolbar::rgb_color(INK);
+        canvas.round_rect(x, y, wide, h, r, toolbar::rgb_color(0xff_ffff), part);
+        canvas.round_ring(x, y, wide, h, r, (size * 0.08).max(1.2) * s, ink, part);
+        let at = (x + size * 0.45 * s, y + (h - high) / 2.0);
+        self.write(canvas, part, n, at, INK);
     }
 
     /// Lays out a line of writing, or finds it as it was laid out before.
@@ -2722,6 +2799,33 @@ mod tests {
         assert_eq!(pins, BTreeSet::from(["b.md".to_string()]));
     }
 
+    /// The button seemed to do nothing: all that said it worked was in the far corner.
+    #[test]
+    fn a_copied_note_says_so_itself() {
+        let mut desk = desk("copied");
+        let middle = |c: Clip4| ((c.0 + c.2) as f32 / 2.0, (c.1 + c.3) as f32 / 2.0);
+        let (x, y) = desk.board.corner(2);
+        let at = middle(desk.board.button_place((x, y), 1));
+        desk.board.point(Some(at));
+        assert_eq!(desk.board.hint(2), Some("Copy"));
+        desk.draw(1);
+        for worked in [true, false] {
+            assert!(matches!(desk.board.click(at, desk.now), Some(Ask::Copy(_))));
+            desk.board.copied(worked, desk.now);
+            assert_eq!(desk.board.copied_here(2), Some(worked));
+            assert_eq!(desk.board.copied_here(1), None);
+            let pitch = desk.board.places.pitch;
+            let drawn = desk.draw(1);
+            let (cx, cy) = (x + pitch / 2, y + pitch / 2);
+            let hit = |c: &Clip4| c.0 < cx && cx < c.2 && c.1 < cy && cy < c.3;
+            assert!(drawn.iter().any(hit), "the note itself changes: {drawn:?}");
+            desk.wait(1500);
+            assert!(!desk.draw(1).is_empty());
+            assert_eq!(desk.board.copied_here(2), None);
+            assert_eq!(desk.board.next(), Next::Idle);
+        }
+    }
+
     #[test]
     fn a_deleted_note_falls_and_is_stuck_back() {
         let mut desk = desk("delete");
@@ -2731,7 +2835,7 @@ mod tests {
         let before = desk.names();
         let cross = middle(desk.board.button_place(desk.board.corner(1), 0));
         desk.board.point(Some(cross));
-        assert_eq!(desk.board.tally(), "Take it down");
+        assert_eq!(desk.board.hint(1), Some("Take down"));
         let ask = desk.board.click(cross, desk.now);
         assert_eq!(ask, Some(Ask::Delete("b.md".into())));
         // The other half of a double click doesn't take down the next note.
@@ -2945,7 +3049,7 @@ mod tests {
         }
         assert_eq!(desk.board.next(), Next::Idle);
         // A message goes away by itself, once.
-        desk.board.copied(true, desk.now);
+        desk.board.say("Pinned", desk.now);
         desk.draw(1);
         assert_eq!(desk.board.next(), Next::At(desk.now + MESSAGE));
         desk.wait(2000);
@@ -2995,7 +3099,10 @@ mod tests {
                         desk.act(ask);
                     }
                     10 => desk.board.show_fallen(!desk.board.fallen_view, desk.now),
-                    _ => desk.board.copied(true, desk.now),
+                    _ => {
+                        desk.press(Press::Copy);
+                        desk.board.copied(dice(3) > 0, desk.now);
+                    }
                 }
                 desk.wait(dice(90) as u64);
                 let turn = (step % 2) as usize;
@@ -3058,6 +3165,17 @@ mod tests {
         desk.board.point(Some((950.0, 300.0)));
         desk.draw(1);
         desk.save(&format!("{folder}/2.png"));
+        let copy = desk.board.button_place(desk.board.corner(1), 1);
+        let copy = ((copy.0 + 8) as f32, (copy.1 + 8) as f32);
+        desk.board.point(Some(copy));
+        desk.draw(1);
+        desk.save(&format!("{folder}/2-hint.png"));
+        desk.board.click(copy, desk.now);
+        desk.board.copied(true, desk.now);
+        desk.wait(150);
+        desk.draw(1);
+        desk.save(&format!("{folder}/2-copied.png"));
+        desk.wait(1500);
         desk.board.point(None);
         for c in "eggs".chars() {
             let at = Instant::now();
