@@ -1489,7 +1489,13 @@ impl Board {
         let zone = 36.0 * self.scale;
         let above = (wall.1 as f32 + zone - held.at.1).clamp(0.0, zone) / zone;
         let below = (held.at.1 - (wall.3 as f32 - zone)).clamp(0.0, zone) / zone;
-        let push = (below - above) * 1400.0 * self.scale;
+        // Slower while the note itself grows with it, so it can be stopped where it should end.
+        let speed = if held.grip == Grip::WHOLE {
+            1400.0
+        } else {
+            400.0
+        };
+        let push = (below - above) * speed * self.scale;
         let ends =
             push < 0.0 && self.scroll <= 0.0 || push > 0.0 && self.scroll >= self.held_scroll(held);
         if ends { 0.0 } else { push }
@@ -4151,6 +4157,25 @@ mod tests {
             desk.wait(1000);
             desk.draw(1);
         }
+    }
+
+    #[test]
+    fn a_note_pulled_past_the_end_of_the_board_grows_slowly() {
+        let mut desk = desk("slowly");
+        desk.size.1 = 500;
+        desk.board.resize(desk.size, 1.0);
+        let at = curl(&desk, "a.md");
+        assert!(desk.board.hold(at, desk.now));
+        desk.board.point(Some((at.0, 5000.0)));
+        desk.wait(16);
+        desk.draw(1);
+        let before = hung(&desk, "a.md").h;
+        for _ in 0..60 {
+            desk.wait(16);
+            desk.draw(1);
+        }
+        let grown = hung(&desk, "a.md").h - before;
+        assert!((300..=420).contains(&grown), "{grown} in a second");
     }
 
     #[test]
