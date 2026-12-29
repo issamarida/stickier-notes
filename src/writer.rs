@@ -126,7 +126,6 @@ impl Writer {
             }
         }
         let mac = cfg!(target_os = "macos");
-        let ends = mods.command && !mac;
         let motion = match key {
             Press::Left if mac && mods.command => Motion::Home,
             Press::Right if mac && mods.command => Motion::End,
@@ -138,8 +137,8 @@ impl Writer {
             Press::Right => Motion::Right,
             Press::Up => Motion::Up,
             Press::Down => Motion::Down,
-            Press::Home if ends => Motion::BufferStart,
-            Press::End if ends => Motion::BufferEnd,
+            Press::Home if mods.command => Motion::BufferStart,
+            Press::End if mods.command => Motion::BufferEnd,
             Press::Home => Motion::Home,
             Press::End => Motion::End,
             Press::PageUp => Motion::PageUp,
