@@ -5,15 +5,20 @@
 //! that KDE Plasma, Hyprland, Sway and COSMIC have. GNOME and X11 don't: there `run` hands back,
 //! and the board opens in a window.
 //!
+//! One surface covers the screen: it darkens it a little and takes the keyboard and the pointer.
+//! The board is a picture on top of it, so its place and size change together with what is drawn
+//! on it, in one step, however fast its edges are pulled.
+//!
 //! Sliding draws nothing. The board is drawn once, and each frame only shows more of it: the
 //! desktop's graphics card does the rest. When nothing moves, this sleeps in `poll`.
 
-use crate::board::{Ask, Board, Next, Press, Spot, pins_path};
+use crate::board::{Ask, Board, Clip4, Next, Press, Spot, pins_path};
 use crate::errands::{Errands, Messenger, News, Then};
 use crate::instance::Lock;
 use crate::keyboard::Keyboard;
 use crate::render::Canvas;
-use crate::{activation, board_window, cli, fonts, ink, kde};
+use crate::span::{Chosen, Edge, Span};
+use crate::{activation, board_window, cli, fonts, ink, kde, layout};
 use memmap2::MmapMut;
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -22,15 +27,16 @@ use std::error::Error;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry,
-    wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::cursor_shape::v1::client::{
@@ -60,7 +66,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 /// How long the board takes to slide down, and back up.
 const DOWN: Duration = Duration::from_millis(180);
 const UP: Duration = Duration::from_millis(130);
-/// The most of the screen it covers.
+/// How long it takes to get back to its own size.
+const SETTLE: Duration = Duration::from_millis(180);
+/// The most of the screen it covers by itself.
 const TALLEST: f32 = 0.72;
 /// How dark the rest of the screen gets, out of 255, and in how many steps.
 const SHADE: u32 = 0x38;
@@ -72,6 +80,11 @@ const FLOATING_GAP: i32 = 8;
 const AWAY: Duration = Duration::from_millis(60);
 /// When to look again if something moves but nothing changed on screen, so no frame will come.
 const SOON: Duration = Duration::from_millis(4);
+/// How far beside the board, in logical pixels, its edges can still be pulled: a click there
+/// was meant for the edge.
+const NEAR: f32 = 8.0;
+/// Two clicks this close together, in time and in pixels, are a double click.
+const DOUBLE: (Duration, f32) = (Duration::from_millis(400), 6.0);
 /// The left mouse button, as Linux numbers it.
 const LEFT: u32 = 0x110;
 
@@ -128,10 +141,10 @@ enum Input {
     KeyUp(u32),
     /// The keyboard came to the board, or left it.
     Focus(bool),
-    /// Where the pointer is on the board, in logical pixels.
+    /// Where the pointer is on the screen under the panel, in logical pixels.
     Point(Option<(f64, f64)>),
-    /// The button that went down or up, and whether that was on the board.
-    Button(u32, bool, bool),
+    /// The button that went down or up.
+    Button(u32, bool),
     Wheel(f64),
     /// Two fingers on a touchpad, in logical pixels.
     Drag(f64),
@@ -144,6 +157,7 @@ enum Input {
 struct Desk {
     connection: Connection,
     compositor: wl_compositor::WlCompositor,
+    parts: wl_subcompositor::WlSubcompositor,
     shm: wl_shm::WlShm,
     shell: ZwlrLayerShellV1,
     viewporter: WpViewporter,
@@ -159,10 +173,13 @@ struct Desk {
     text_input: Option<ZwpTextInputV3>,
     keys: Keyboard,
     inputs: Vec<Input>,
-    board: Option<wl_surface::WlSurface>,
-    /// The size of the screen without its panels, and of the board, in logical pixels.
+    /// The size of the screen without its panels, in logical pixels.
     screen: Option<(u32, u32)>,
-    room: Option<(u32, u32)>,
+    /// Where the search is written, in logical pixels, for the list of words an input method
+    /// shows.
+    writing_at: (i32, i32),
+    /// An input method listens.
+    writes: bool,
     /// Pixels in 120 logical pixels.
     scale: u32,
     /// The desktop is ready for the next frame.
@@ -172,7 +189,6 @@ struct Desk {
     /// Counts what the person did, to prove to the desktop that they did.
     serial: u32,
     pointer_serial: u32,
-    pointer_on_board: bool,
     /// Wheel turns and finger movement since the last whole pointer event.
     turned: f64,
     dragged: f64,
@@ -194,6 +210,7 @@ impl Desk {
         let on = queue.handle();
         let desk = Self {
             compositor: globals.bind(&on, 4..=6, ()).ok()?,
+            parts: globals.bind(&on, 1..=1, ()).ok()?,
             shm: globals.bind(&on, 1..=1, ()).ok()?,
             shell: globals.bind(&on, 1..=4, ()).ok()?,
             viewporter: globals.bind(&on, 1..=1, ()).ok()?,
@@ -209,15 +226,14 @@ impl Desk {
             text_input: None,
             keys: Keyboard::new(),
             inputs: Vec::new(),
-            board: None,
             screen: None,
-            room: None,
+            writing_at: (0, 0),
+            writes: false,
             scale: 120,
             ready: false,
             gone: false,
             serial: 0,
             pointer_serial: 0,
-            pointer_on_board: false,
             turned: 0.0,
             dragged: 0.0,
             by_finger: false,
@@ -250,6 +266,22 @@ impl Desk {
             .take(120)
             .find(|h| (h * self.scale).is_multiple_of(120))
             .unwrap_or(height)
+    }
+
+    /// The fewest logical pixels that are a whole number of pixels, and that number.
+    fn step(&self) -> (i32, i32) {
+        let (mut a, mut b) = (self.scale, 120);
+        while b > 0 {
+            (a, b) = (b, a % b);
+        }
+        ((120 / a) as i32, (self.scale / a) as i32)
+    }
+
+    /// Tells the input method where the search is written.
+    fn tell_writing_at(&self, input: &ZwpTextInputV3) {
+        let (x, y) = self.writing_at;
+        input.set_cursor_rectangle(x, y, 2, 44);
+        input.commit();
     }
 
     fn set_shape(&self, shape: Shape) {
@@ -295,36 +327,42 @@ struct Sheet {
     memory: Shared,
     buffer: wl_buffer::WlBuffer,
     /// Whether the desktop is still reading it.
-    busy: Arc<std::sync::atomic::AtomicBool>,
+    busy: Arc<AtomicBool>,
     /// Which frame it holds; 0 is none.
     frame: u64,
+    /// How large the board on it is. The rest is clear.
+    board: (u32, u32),
 }
 
-/// The pictures of the board, all of one size. One will do if the desktop is quick to let go
-/// of it, so the second is only made when needed.
+/// The pictures of the board, all of one size, which may be more than the board needs. One will
+/// do if the desktop is quick to let go of it, so the second is only made when needed.
 struct Sheets {
     size: (u32, u32),
+    /// How many clear pixels there are to the left of the board.
+    margin: u32,
     sheets: Vec<Sheet>,
     frame: u64,
+    /// The desktop shows none of these yet.
+    new: bool,
 }
 
 impl Sheets {
-    /// A picture that may be drawn on, the newest there is: least has to be drawn again.
-    fn free(&mut self, desk: &Desk, on: &QueueHandle<Desk>) -> io::Result<Option<usize>> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let free = |s: &(usize, &Sheet)| !s.1.busy.load(Ordering::Acquire);
-        let newest = self.sheets.iter().enumerate().filter(free);
-        if let Some((i, _)) = newest.max_by_key(|(_, s)| s.frame) {
-            return Ok(Some(i));
+    fn new(size: (u32, u32), margin: u32) -> Self {
+        Self {
+            size,
+            margin,
+            sheets: Vec::new(),
+            frame: 0,
+            new: true,
         }
-        if self.sheets.len() == 2 {
-            return Ok(None);
-        }
+    }
+
+    fn add(&mut self, desk: &Desk, on: &QueueHandle<Desk>) -> io::Result<usize> {
         let (w, h) = self.size;
         let memory = Shared::new(desk, on, w as usize * h as usize * 4)?;
         let busy = Arc::new(AtomicBool::new(false));
         let (w, h) = (w as i32, h as i32);
-        let format = wl_shm::Format::Xrgb8888;
+        let format = wl_shm::Format::Argb8888;
         let buffer = memory
             .pool
             .create_buffer(0, w, h, w * 4, format, on, busy.clone());
@@ -333,8 +371,22 @@ impl Sheets {
             buffer,
             busy,
             frame: 0,
+            board: (0, 0),
         });
-        Ok(Some(self.sheets.len() - 1))
+        Ok(self.sheets.len() - 1)
+    }
+
+    /// A picture that may be drawn on, the newest there is: least has to be drawn again.
+    fn free(&mut self, desk: &Desk, on: &QueueHandle<Desk>) -> io::Result<Option<usize>> {
+        let free = |s: &(usize, &Sheet)| !s.1.busy.load(Ordering::Acquire);
+        let newest = self.sheets.iter().enumerate().filter(free);
+        if let Some((i, _)) = newest.max_by_key(|(_, s)| s.frame) {
+            return Ok(Some(i));
+        }
+        if self.sheets.len() == 2 {
+            return Ok(None);
+        }
+        self.add(desk, on).map(Some)
     }
 
     /// How many frames ago sheet `i` was drawn; 0 means its content is of no use.
@@ -344,12 +396,100 @@ impl Sheets {
             frame => u8::try_from(self.frame + 1 - frame).unwrap_or(0),
         }
     }
+
+    /// Pictures of another size with the same board on them, so it isn't drawn again.
+    fn of_size(
+        &mut self,
+        size: (u32, u32),
+        desk: &Desk,
+        on: &QueueHandle<Desk>,
+    ) -> io::Result<Self> {
+        let mut sheets = Self::new(size, self.margin);
+        let drawn = self.sheets.iter_mut().filter(|s| s.frame > 0);
+        let Some(last) = drawn.max_by_key(|s| s.frame) else {
+            return Ok(sheets);
+        };
+        sheets.frame = self.frame;
+        let i = sheets.add(desk, on)?;
+        let copy = &mut sheets.sheets[i];
+        let room = size.0.saturating_sub(self.margin);
+        copy.board = (last.board.0.min(room), last.board.1.min(size.1));
+        // A board that doesn't fit has to be drawn again in any case.
+        if copy.board == last.board {
+            copy.frame = last.frame;
+        }
+        let (margin, wide) = (self.margin as usize, copy.board.0 as usize);
+        let from = last.memory.pixels().chunks_exact(self.size.0 as usize);
+        let to = copy.memory.pixels().chunks_exact_mut(size.0 as usize);
+        for (to, from) in to.zip(from).take(copy.board.1 as usize) {
+            to[margin..margin + wide].copy_from_slice(&from[margin..margin + wide]);
+        }
+        Ok(sheets)
+    }
 }
 
 impl Drop for Sheets {
     fn drop(&mut self) {
         for sheet in &self.sheets {
             sheet.buffer.destroy();
+        }
+    }
+}
+
+impl Sheet {
+    /// Makes this the picture of a board of size `(w, h)`: clears what a smaller one leaves
+    /// free, and returns where that was.
+    fn make_room(&mut self, (w, h): (u32, u32), margin: u32, stride: u32) -> Vec<Clip4> {
+        let (old_w, old_h) = std::mem::replace(&mut self.board, (w, h));
+        let beside = (w, 0, old_w, old_h);
+        let below = (0, h, old_w.min(w), old_h);
+        let mut cleared = Vec::new();
+        for (x0, y0, x1, y1) in [beside, below] {
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let rows = self.memory.pixels().chunks_exact_mut(stride as usize);
+            for row in rows.take(y1 as usize).skip(y0 as usize) {
+                row[(margin + x0) as usize..(margin + x1) as usize].fill(0);
+            }
+            cleared.push((x0 as i32, y0 as i32, x1 as i32, y1 as i32));
+        }
+        cleared
+    }
+}
+
+/// The part of the screen that the board's picture takes, in logical pixels. Only there do these
+/// and real pixels meet, so nothing is blurred; what is left over around the board is clear.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pane {
+    left: i32,
+    width: i32,
+    height: i32,
+    /// The same size in pixels, and how many of them are clear before the board begins.
+    pixels: (i32, i32),
+    before: i32,
+    /// The part of it the board fills completely: from, to and down to, in logical pixels.
+    solid: (i32, i32, i32),
+}
+
+impl Pane {
+    /// For a board at `span`, where `step` logical pixels are a whole number of pixels.
+    fn new(span: Span, step: (i32, i32)) -> Self {
+        let up = |v: i32| v.div_euclid(step.1) + i32::from(v.rem_euclid(step.1) > 0);
+        let down = |v: i32| v.div_euclid(step.1);
+        let right = span.left + span.width;
+        let (first, last, low) = (down(span.left), up(right), up(span.height));
+        Self {
+            left: first * step.0,
+            width: (last - first) * step.0,
+            height: low * step.0,
+            pixels: ((last - first) * step.1, low * step.1),
+            before: span.left - first * step.1,
+            solid: (
+                (up(span.left) - first) * step.0,
+                (down(right) - first) * step.0,
+                down(span.height) * step.0,
+            ),
         }
     }
 }
@@ -387,15 +527,35 @@ impl Slide {
     }
 }
 
-/// The dark layer over the rest of the screen. It is one pixel, stretched, and catches clicks.
+/// The dark layer over the screen, which holds the board. It is one pixel, stretched, and gets
+/// the keyboard and the pointer.
 struct Shade {
     surface: wl_surface::WlSurface,
     layer: ZwlrLayerSurfaceV1,
+    /// How it gets the keyboard on this desktop.
+    listens: KeyboardInteractivity,
+    fraction: WpFractionalScaleV1,
     viewport: WpViewport,
     buffers: Vec<wl_buffer::WlBuffer>,
     _memory: Shared,
     /// The step and size shown now.
     shown: Option<(usize, (u32, u32))>,
+}
+
+/// An edge of the board being pulled.
+struct Grab {
+    edge: Edge,
+    /// Where the pointer was when it took hold, in pixels, and the board.
+    from: (f32, f32),
+    start: Span,
+}
+
+/// How long the frames of one pull took, for `STICKIER_NOTES_TIMING`.
+#[derive(Default)]
+struct Pulled {
+    last: Option<Instant>,
+    gaps: Vec<Duration>,
+    draws: Vec<Duration>,
 }
 
 struct DropDown {
@@ -408,20 +568,41 @@ struct DropDown {
 
     shade: Shade,
     surface: wl_surface::WlSurface,
-    layer: ZwlrLayerSurfaceV1,
-    /// How the board gets the keyboard on this desktop.
-    listens: KeyboardInteractivity,
+    /// Where the surface is on the shade.
+    part: wl_subsurface::WlSubsurface,
     viewport: WpViewport,
-    fraction: WpFractionalScaleV1,
     sheets: Sheets,
-    /// The board's size in logical pixels, and how much of its height is shown.
-    size: (u32, u32),
-    shown: u32,
+    /// The pictures shown before these, until the desktop has the new ones.
+    outgoing: Option<Sheets>,
+    /// How far the board hangs below the panel, in logical pixels.
+    gap: i32,
+
+    /// The screen this fits, and how large that is in pixels.
+    fits: Option<((u32, u32), u32)>,
+    room: (i32, i32),
+    /// The board's place, and where it is about to be.
+    span: Span,
+    goal: Span,
+    chosen: Chosen,
+    chosen_path: PathBuf,
+    grab: Option<Grab>,
+    /// The pointer is at an edge, or pulls one.
+    at_edge: bool,
+    /// The edge taken hold of last, for double clicks: which, where and when.
+    grabbed: Option<(Edge, (f32, f32), Instant)>,
+    /// On its way to the goal by itself: from where, and since when.
+    settle: Option<(Span, Instant)>,
+    pulled: Pulled,
+
+    /// Where on the screen its picture is, and how much of the height, in logical pixels.
+    pane: Option<(Pane, i32)>,
     slide: Slide,
     /// Something may look different.
     stale: bool,
 
+    /// Where the pointer is on the screen, in pixels, and on the board if it is there.
     pointer: Option<(f32, f32)>,
+    on_board: Option<(f32, f32)>,
     pressed: Option<Spot>,
     cursor: Option<Shape>,
     held: Option<(u32, Instant)>,
@@ -452,39 +633,32 @@ impl DropDown {
         let on_kde = desktop.contains("KDE");
         let kind = if on_kde { "utility" } else { "stickier-notes" };
 
-        let shade = Shade::new(desk, &on, kind)?;
-        let surface = desk.compositor.create_surface(&on, ());
-        let layer =
-            desk.shell
-                .get_layer_surface(&surface, None, Layer::Top, kind.into(), &on, Part::Board);
-        layer.set_anchor(Anchor::Top | Anchor::Left | Anchor::Right);
         // On KDE the board gets the keyboard and lets go of it for another window. Elsewhere
         // only `Exclusive` is sure to bring the keyboard over at once.
-        let listens = if on_kde && layer.version() >= 4 {
+        let listens = if on_kde && desk.shell.version() >= 4 {
             KeyboardInteractivity::OnDemand
         } else {
             KeyboardInteractivity::Exclusive
         };
-        layer.set_keyboard_interactivity(listens);
-        layer.set_size(0, 1);
-        if on_kde && kde::floating_panel_on_top() {
-            layer.set_margin(FLOATING_GAP, 0, 0, 0);
-        }
+        let shade = Shade::new(desk, &on, kind, listens)?;
+        let surface = desk.compositor.create_surface(&on, ());
+        let part = desk.parts.get_subsurface(&surface, &shade.surface, &on, ());
+        // The shade gets the pointer everywhere, so pulling an edge goes on beside the board.
+        let nothing = desk.compositor.create_region(&on, ());
+        surface.set_input_region(Some(&nothing));
+        nothing.destroy();
         let viewport = desk.viewporter.get_viewport(&surface, &on, ());
-        let fraction = desk.scales.get_fractional_scale(&surface, &on, ());
-        surface.commit();
-        desk.board = Some(surface.clone());
-        // The first answers bring the keyboard and the pointer, the sizes and the scale.
+        // The first answers bring the keyboard and the pointer, the size and the scale.
         queue.roundtrip(desk)?;
-        while (desk.screen.is_none() || desk.room.is_none()) && !desk.gone {
+        while desk.screen.is_none() && !desk.gone {
             queue.blocking_dispatch(desk)?;
         }
-        let Some((width, _)) = desk.room.filter(|room| room.0 > 0 && !desk.gone) else {
+        let Some(screen) = desk.screen.filter(|s| s.0 > 0 && s.1 > 0 && !desk.gone) else {
             return Err("the desktop has no place for it".into());
         };
         if let (Some(activation), Some(token)) = (&desk.activation, activation::from_launch()) {
             // Ends the bouncing cursor that says a program is starting.
-            activation.activate(token, &surface);
+            activation.activate(token, &shade.surface);
         }
 
         let (news_in, news) = mpsc::channel();
@@ -495,18 +669,17 @@ impl DropDown {
         };
         let messenger = Messenger::DropDown(bell);
         board_window::listen(lock, &messenger);
-        let mut board = Board::new(
+        let board = Board::new(
             dir.to_path_buf(),
             pins_path(dir),
             fonts::bundled(),
             desk.factor(),
-            (desk.pixels(width), 1),
+            (desk.pixels(screen.0), 1),
             ink::FRAME,
         );
-        let height = desk.height(board.full_height());
-        let size = (desk.pixels(width), desk.pixels(height));
-        board.resize(size, desk.factor());
-        Ok(Self {
+        let chosen_path = layout::state_file(dir, "board");
+        let floating = on_kde && kde::floating_panel_on_top();
+        let mut shown = Self {
             started,
             queue,
             news,
@@ -515,17 +688,23 @@ impl DropDown {
             board,
             shade,
             surface,
-            layer,
-            listens,
+            part,
             viewport,
-            fraction,
-            sheets: Sheets {
-                size,
-                sheets: Vec::new(),
-                frame: 0,
-            },
-            size: (width, height),
-            shown: 0,
+            sheets: Sheets::new((1, 1), 0),
+            outgoing: None,
+            gap: if floating { FLOATING_GAP } else { 0 },
+            fits: None,
+            room: (1, 1),
+            span: Span::default(),
+            goal: Span::default(),
+            chosen: Chosen::load(&chosen_path),
+            chosen_path,
+            grab: None,
+            at_edge: false,
+            grabbed: None,
+            settle: None,
+            pulled: Pulled::default(),
+            pane: None,
             slide: Slide {
                 from: 0.0,
                 at: None,
@@ -533,6 +712,7 @@ impl DropDown {
             },
             stale: true,
             pointer: None,
+            on_board: None,
             pressed: None,
             cursor: None,
             held: None,
@@ -543,7 +723,9 @@ impl DropDown {
             frames: 0,
             last_frame: None,
             gaps: Vec::new(),
-        })
+        };
+        shown.fit(desk);
+        Ok(shown)
     }
 
     /// Runs until the board has slid back up.
@@ -586,12 +768,11 @@ impl DropDown {
 
     /// Takes the board off the screen.
     fn leave(self) -> Errands {
-        self.shade.leave();
         self.viewport.destroy();
-        self.fraction.destroy();
-        self.layer.destroy();
+        self.part.destroy();
         self.surface.destroy();
-        drop(self.sheets);
+        self.shade.leave();
+        drop((self.sheets, self.outgoing));
         let _ = self.queue.flush();
         self.errands
     }
@@ -647,26 +828,73 @@ impl DropDown {
     }
 
     /// Follows the screen's size and scale.
-    fn fit(&mut self, desk: &Desk) {
-        let Some((width, _)) = desk.room.filter(|room| room.0 > 0) else {
+    fn fit(&mut self, desk: &mut Desk) {
+        let Some(screen) = desk.screen.filter(|s| s.0 > 0 && s.1 > 0) else {
             return;
         };
-        let pixels = (desk.pixels(width), desk.pixels(self.size.1));
-        if pixels == self.sheets.size && width == self.size.0 {
+        if self.fits.replace((screen, desk.scale)) == Some((screen, desk.scale)) {
             return;
         }
-        self.board.resize((desk.pixels(width), 1), desk.factor());
-        let height = desk.height(self.board.full_height());
-        let pixels = (desk.pixels(width), desk.pixels(height));
-        self.board.resize(pixels, desk.factor());
-        self.sheets = Sheets {
-            size: pixels,
-            sheets: Vec::new(),
-            frame: 0,
-        };
-        self.size = (width, height);
-        self.shown = 0;
+        let height = screen.1.saturating_sub(self.gap as u32).max(1);
+        self.room = (
+            desk.pixels(screen.0).max(1) as i32,
+            desk.pixels(height).max(1) as i32,
+        );
+        let scale = desk.factor();
+        self.board.cut_for(self.room.0 as u32, scale);
+        self.board.resize((self.room.0 as u32, 1), scale);
+        (self.grab, self.settle) = (None, None);
+        self.span = self.chosen_span(desk);
+        self.goal = self.span;
+        self.board.resize(self.span.size(), scale);
+        self.board.redraw_all();
+        self.sheets = Sheets::new(self.sheet_size(desk), desk.step().1 as u32 - 1);
+        self.pane = None;
         self.stale = true;
+        self.tell_place(desk);
+    }
+
+    /// Where the board goes as chosen; what wasn't chosen it decides by its notes.
+    fn chosen_span(&self, desk: &Desk) -> Span {
+        let width = self.chosen.span(self.room, desk.factor(), 1).width;
+        let own = desk.pixels(desk.height(self.board.full_height(width)));
+        self.chosen.span(self.room, desk.factor(), own as i32)
+    }
+
+    /// How large the board's pictures have to be: as large as it gets while its size changes, so
+    /// they are made only once. That is before a pull begins, when the pointer is at an edge.
+    fn sheet_size(&self, desk: &Desk) -> (u32, u32) {
+        let changes = self.at_edge || self.settle.is_some() || self.span != self.goal;
+        let (w, h) = if changes {
+            self.room
+        } else {
+            (self.span.width, self.span.height)
+        };
+        // Up to one step less one pixel stays clear on each side.
+        let over = desk.step().1 - 1;
+        ((w + 2 * over) as u32, (h + over) as u32)
+    }
+
+    /// Where the board is about to be at `now`.
+    fn next_span(&mut self, now: Instant) -> Span {
+        let Some((from, at)) = self.settle else {
+            return self.goal;
+        };
+        let t = now.saturating_duration_since(at).as_secs_f32() / SETTLE.as_secs_f32();
+        if t >= 1.0 || self.board.calm {
+            self.settle = None;
+            return self.goal;
+        }
+        from.toward(self.goal, 1.0 - (1.0 - t).powi(3))
+    }
+
+    /// Lets the input method know where the search is now.
+    fn tell_place(&self, desk: &mut Desk) {
+        let left = (self.span.left as f32 / desk.factor()) as i32;
+        desk.writing_at = (left + 90, self.gap + 24);
+        if let Some(input) = desk.text_input.as_ref().filter(|_| desk.writes) {
+            desk.tell_writing_at(input);
+        }
     }
 
     /// Shows what changed. Returns when to look again, unless the next frame or something from
@@ -683,6 +911,8 @@ impl DropDown {
         if self.board.calm && self.slide.down {
             self.slide.from = 1.0;
         }
+        // The desktop has shown the last frame, so it is done with the pictures before.
+        self.outgoing = None;
         let next = self.board.next();
         let due = match next {
             Next::Frame => true,
@@ -690,30 +920,51 @@ impl DropDown {
             Next::Idle => false,
         };
         let mut changed = false;
-        if (self.stale || due)
-            && let Some(i) = self.sheets.free(desk, &on)?
+        let resizes = self.settle.is_some() || self.span != self.goal;
+        if (self.stale || due || resizes || self.sheet_size(desk) != self.sheets.size)
+            && let Some(mut i) = self.sheets.free(desk, &on)?
         {
+            let before = Instant::now();
+            let span = self.next_span(now);
+            if span != self.span {
+                self.span = span;
+                self.board.resize(span.size(), desk.factor());
+            }
+            let size = self.sheet_size(desk);
+            if size != self.sheets.size {
+                let sheets = self.sheets.of_size(size, desk, &on)?;
+                self.outgoing = Some(std::mem::replace(&mut self.sheets, sheets));
+                i = self.sheets.free(desk, &on)?.unwrap_or(0);
+                if self.grab.is_none() {
+                    self.tell_place(desk);
+                }
+            }
             changed = self.draw(i);
             self.stale = false;
+            if self.timing && resizes {
+                self.pulled.draws.push(before.elapsed());
+                let last = self.pulled.last.replace(now);
+                self.pulled.gaps.extend(last.map(|last| now - last));
+            }
+        }
+        if self.grab.is_none() && self.settle.is_none() && self.span == self.goal {
+            self.pulled.tell();
         }
 
         let place = self.slide.place(now);
-        let height = self.size.1;
-        let shown = ((height as f32 * place).round() as u32).clamp(1, height);
-        if shown != self.shown {
-            self.shown = shown;
-            let (width, full) = (self.sheets.size.0 as f64, self.sheets.size.1 as f64);
-            let seen = (shown as f64 * full / height as f64).max(1.0);
-            // Its lower end comes first, as if the board hung above the screen.
-            self.viewport.set_source(0.0, full - seen, width, seen);
-            self.viewport
-                .set_destination(self.size.0 as i32, shown as i32);
-            self.layer.set_size(0, shown);
+        let pane = Pane::new(self.span, desk.step());
+        let shown = ((pane.height as f32 * place).round() as i32).clamp(1, pane.height);
+        if self.pane != Some((pane, shown)) {
+            self.pane = Some((pane, shown));
+            self.show(desk, pane, shown);
             changed = true;
         }
-        self.shade.show(desk, place);
+        changed |= self.shade.show(desk, place);
 
-        let moving = !self.slide.over(now) || self.board.next() == Next::Frame;
+        let moving = !self.slide.over(now)
+            || self.settle.is_some()
+            || self.span != self.goal
+            || self.board.next() == Next::Frame;
         if !changed {
             return Ok(match self.board.next() {
                 _ if moving || self.stale => Some(now + SOON),
@@ -721,8 +972,10 @@ impl DropDown {
                 _ => None,
             });
         }
+        // What is new about the board is shown when the shade is, so all of it at once.
         self.surface.frame(&on, ());
         self.surface.commit();
+        self.shade.surface.commit();
         self.queue.flush()?;
         desk.ready = false;
         self.frames += 1;
@@ -731,26 +984,58 @@ impl DropDown {
         Ok(None)
     }
 
+    /// Puts the lower end of the board's picture, `shown` high, at the top of the screen, as if
+    /// it hung above it.
+    fn show(&self, desk: &Desk, pane: Pane, shown: i32) {
+        let (width, full) = (pane.pixels.0 as f64, pane.pixels.1 as f64);
+        let seen = (shown as f64 * full / pane.height as f64).max(1.0);
+        let left = self.sheets.margin as i32 - pane.before;
+        self.viewport
+            .set_source(left as f64, full - seen, width, seen);
+        self.viewport.set_destination(pane.width, shown);
+        self.part.set_position(pane.left, self.gap);
+        // The desktop needn't draw what is behind this.
+        let solid = desk.compositor.create_region(&self.queue.handle(), ());
+        let (from, to, low) = pane.solid;
+        solid.add(from, 0, to - from, shown - (pane.height - low));
+        self.surface.set_opaque_region(Some(&solid));
+        solid.destroy();
+    }
+
     /// Draws the board on sheet `i` and hands that to the desktop, if anything changed.
     fn draw(&mut self, i: usize) -> bool {
         let age = self.sheets.age(i);
-        let (width, height) = self.sheets.size;
+        let (stride, rows) = self.sheets.size;
+        let margin = self.sheets.margin;
+        let new = std::mem::take(&mut self.sheets.new);
         let sheet = &mut self.sheets.sheets[i];
-        let mut canvas = Canvas {
-            pixels: &mut sheet.memory.pixels()[..width as usize * height as usize],
-            width,
-            height,
-        };
+        let mut changed = sheet.make_room(self.span.size(), margin, stride);
+        let pixels = &mut sheet.memory.pixels()[margin as usize..];
+        let mut canvas = Canvas::new(pixels, stride, rows);
+        (canvas.width, canvas.height) = self.span.size();
         let drawn = self.board.draw(&mut canvas, age, Instant::now());
-        if drawn.is_empty() {
+        if drawn.is_empty() && changed.is_empty() && !new {
             return false;
+        }
+        for &(x0, y0, x1, y1) in &drawn {
+            let rows = pixels.chunks_mut(stride as usize);
+            for row in rows.take(y1 as usize).skip(y0 as usize) {
+                for pixel in &mut row[x0 as usize..x1 as usize] {
+                    *pixel |= 0xff00_0000;
+                }
+            }
+        }
+        changed.extend(drawn);
+        if new {
+            changed = vec![(-(margin as i32), 0, stride as i32, rows as i32)];
         }
         self.sheets.frame += 1;
         sheet.frame = self.sheets.frame;
-        sheet.busy.store(true, std::sync::atomic::Ordering::Release);
+        sheet.busy.store(true, Ordering::Release);
         self.surface.attach(Some(&sheet.buffer), 0, 0);
-        for (x0, y0, x1, y1) in drawn {
-            self.surface.damage_buffer(x0, y0, x1 - x0, y1 - y0);
+        for (x0, y0, x1, y1) in changed {
+            let x = x0 + margin as i32;
+            self.surface.damage_buffer(x, y0, x1 - x0, y1 - y0);
         }
         true
     }
@@ -765,7 +1050,8 @@ impl DropDown {
         if !self.timing {
             return;
         }
-        if let Some(at) = self.input_at.take() {
+        // While an edge is pulled there is always something new; `Pulled` counts that.
+        if let Some(at) = self.input_at.take().filter(|_| self.grab.is_none()) {
             eprintln!("input to screen: {:?}", at.elapsed());
         }
         if self.slide.over(now) {
@@ -788,6 +1074,7 @@ impl DropDown {
         if !self.slide.down {
             return;
         }
+        self.let_go(desk);
         let now = Instant::now();
         let from = if self.board.calm {
             0.0
@@ -820,13 +1107,12 @@ impl DropDown {
     /// Lets the keyboard and the pointer through to what is under the board, or not.
     fn reach_through(&self, desk: &Desk, through: bool) {
         let nothing = desk.compositor.create_region(&self.queue.handle(), ());
-        for surface in [&self.surface, &self.shade.surface] {
-            surface.set_input_region(through.then_some(&nothing));
-        }
-        self.layer.set_keyboard_interactivity(if through {
+        let shade = &self.shade;
+        shade.surface.set_input_region(through.then_some(&nothing));
+        shade.layer.set_keyboard_interactivity(if through {
             KeyboardInteractivity::None
         } else {
-            self.listens
+            shade.listens
         });
         self.shade.surface.commit();
         nothing.destroy();
@@ -867,7 +1153,7 @@ impl DropDown {
         };
         let request = activation.get_activation_token(&self.queue.handle(), ());
         request.set_serial(desk.serial, &desk.seat);
-        request.set_surface(&self.surface);
+        request.set_surface(&self.shade.surface);
         request.set_app_id(cli::APP_ID.into());
         request.commit();
         self.queue.roundtrip(desk)?;
@@ -893,7 +1179,14 @@ impl DropDown {
                 let (rate, delay) = desk.repeat;
                 self.held = (rate > 0 && desk.keys.repeats(key))
                     .then(|| (key, now + Duration::from_millis(delay.max(0) as u64)));
-                if let Some(press) = desk.keys.press(key).filter(|_| !desk.composing) {
+                let press = desk.keys.press(key).filter(|_| !desk.composing);
+                if press == Some(Press::Escape)
+                    && let Some(grab) = self.grab.take()
+                {
+                    self.goal = grab.start;
+                    self.settle = Some((self.span, now));
+                    self.point_cursor(desk);
+                } else if let Some(press) = press {
                     if !again_and_again(&press) {
                         self.held = None;
                     }
@@ -911,21 +1204,42 @@ impl DropDown {
                 let scale = desk.factor();
                 self.pointer = at.map(|(x, y)| (x as f32 * scale, y as f32 * scale));
                 if at.is_none() {
+                    // Such as when the screen locks: an edge stays where it was pulled to.
+                    self.let_go(desk);
                     self.pressed = None;
                     self.cursor = None;
+                    self.at_edge = false;
                 }
-                self.board.point(self.pointer);
+                if let (Some(grab), Some(at)) = (&self.grab, self.pointer) {
+                    let by = (at.0 - grab.from.0, at.1 - grab.from.1);
+                    let by = (by.0.round() as i32, by.1.round() as i32);
+                    self.goal = grab.start.pulled(grab.edge, by, self.room, scale);
+                    return Ok(());
+                }
+                self.on_board = self.pointer.and_then(|at| self.place_on_board(desk, at));
+                self.board.point(self.on_board);
                 self.point_cursor(desk);
             }
-            Input::Button(_, true, false) => self.close(desk),
-            Input::Button(LEFT, down, _) => {
-                let Some(at) = self.pointer else {
-                    return Ok(());
-                };
-                let spot = self.board.spot(at);
-                if down {
-                    self.pressed = Some(spot);
-                } else if self.pressed.take() == Some(spot) {
+            Input::Button(button, true) => {
+                let handle = self.handle(desk);
+                match (handle, self.on_board) {
+                    (Some((edge, at)), _) if button == LEFT => self.take_hold(desk, edge, at, now),
+                    (None, None) => self.close(desk),
+                    (None, Some(at)) if button == LEFT => {
+                        self.pressed = Some(self.board.spot(at));
+                    }
+                    _ => {}
+                }
+            }
+            Input::Button(LEFT, false) => {
+                if self.grab.is_some() {
+                    self.let_go(desk);
+                    self.on_board = self.pointer.and_then(|at| self.place_on_board(desk, at));
+                    self.board.point(self.on_board);
+                    self.point_cursor(desk);
+                } else if let (Some(pressed), Some(at)) = (self.pressed.take(), self.on_board)
+                    && pressed == self.board.spot(at)
+                {
                     // A click counts when it is let go where it began.
                     let ask = self.board.click(at, now);
                     self.act(desk, ask)?;
@@ -941,12 +1255,103 @@ impl DropDown {
         Ok(())
     }
 
+    /// The place on the board, in pixels, at `(x, y)` on the screen; `None` beside it.
+    fn place_on_board(&self, desk: &Desk, at: (f32, f32)) -> Option<(f32, f32)> {
+        let (x, y) = self.on_the_picture(desk, at);
+        let (w, h) = (self.span.width as f32, self.span.height as f32);
+        ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some((x, y))
+    }
+
+    /// `(x, y)` on the screen from the board's corner, in pixels.
+    fn on_the_picture(&self, desk: &Desk, (x, y): (f32, f32)) -> (f32, f32) {
+        // While it slides, its top is above the screen.
+        let above = self.pane.map_or(0, |(pane, shown)| pane.height - shown);
+        let down = (above - self.gap) as f32 * desk.factor();
+        (x - self.span.left as f32, y + down)
+    }
+
+    /// The edge the pointer can take hold of, and where the pointer is.
+    fn handle(&self, desk: &Desk) -> Option<(Edge, (f32, f32))> {
+        let pointer = self.pointer?;
+        if !self.slide.over(Instant::now()) {
+            return None;
+        }
+        let near = NEAR * desk.factor();
+        let onto = |v: f32, long: i32| {
+            let last = long as f32 - 1.0;
+            if (-near..long as f32 + near).contains(&v) {
+                v.clamp(0.0, last)
+            } else {
+                v
+            }
+        };
+        let (x, y) = self.on_the_picture(desk, pointer);
+        // Above the board is the panel.
+        let y = if y < 0.0 {
+            y
+        } else {
+            onto(y, self.span.height)
+        };
+        let at = (onto(x, self.span.width), y);
+        self.board.edge(at).map(|edge| (edge, pointer))
+    }
+
+    /// Begins to pull an edge. Twice in a row gives the board its own size back.
+    fn take_hold(&mut self, desk: &Desk, edge: Edge, at: (f32, f32), now: Instant) {
+        self.pressed = None;
+        self.on_board = None;
+        self.board.point(None);
+        let last = self.grabbed.replace((edge, at, now));
+        let twice = last.is_some_and(|(e, p, then)| {
+            let far = (p.0 - at.0).abs().max((p.1 - at.1).abs());
+            e == edge && now - then < DOUBLE.0 && far < DOUBLE.1 * desk.factor()
+        });
+        if twice {
+            self.grabbed = None;
+            self.chosen.forget_span();
+            self.goal = self.chosen_span(desk);
+            self.settle = Some((self.span, now));
+            self.keep_chosen();
+            return;
+        }
+        (self.goal, self.settle) = (self.span, None);
+        self.grab = Some(Grab {
+            edge,
+            from: at,
+            start: self.span,
+        });
+    }
+
+    /// Ends a pull: the board stays like this, also the next time.
+    fn let_go(&mut self, desk: &Desk) {
+        if let Some(grab) = self.grab.take()
+            && self.goal != grab.start
+        {
+            self.chosen.choose(self.goal, self.room, desk.factor());
+            self.keep_chosen();
+        }
+    }
+
+    fn keep_chosen(&self) {
+        let bytes = self.chosen.text().into_bytes();
+        self.board.keep(self.chosen_path.clone(), bytes);
+    }
+
     fn point_cursor(&mut self, desk: &Desk) {
-        let shape = match self.pointer.map(|at| self.board.spot(at)) {
-            None | Some(Spot::Frame | Spot::Wall) => Shape::Default,
+        let edge = self.grab.as_ref().map(|grab| grab.edge);
+        let edge = edge.or_else(|| self.handle(desk).map(|(edge, _)| edge));
+        self.at_edge = edge.is_some();
+        let shape = match (edge, self.on_board.map(|at| self.board.spot(at))) {
+            (Some(edge), _) => match (edge.left, edge.right, edge.bottom) {
+                (true, _, true) => Shape::NeswResize,
+                (_, true, true) => Shape::NwseResize,
+                (_, _, true) => Shape::NsResize,
+                _ => Shape::EwResize,
+            },
+            (_, None | Some(Spot::Frame | Spot::Wall)) => Shape::Default,
             _ => Shape::Pointer,
         };
-        if self.cursor.replace(shape) != Some(shape) {
+        if self.pointer.is_some() && self.cursor.replace(shape) != Some(shape) {
             desk.set_shape(shape);
         }
     }
@@ -974,6 +1379,29 @@ impl DropDown {
     }
 }
 
+impl Pulled {
+    /// Says how a pull went that is over.
+    fn tell(&mut self) {
+        let Self {
+            mut gaps,
+            mut draws,
+            ..
+        } = std::mem::take(self);
+        if gaps.is_empty() {
+            return;
+        }
+        gaps.sort();
+        draws.sort();
+        let middle = |times: &[Duration]| (times[times.len() / 2], times[times.len() - 1]);
+        let ((gap, longest), (draw, slowest)) = (middle(&gaps), middle(&draws));
+        eprintln!(
+            "resize: {} frames, {gap:?} apart, at most {longest:?}; drawing {draw:?}, at most \
+             {slowest:?}",
+            draws.len()
+        );
+    }
+}
+
 /// Whether holding the key down does it again: typing and moving do. The others would act on
 /// one note after another.
 fn again_and_again(press: &Press) -> bool {
@@ -992,13 +1420,20 @@ fn again_and_again(press: &Press) -> bool {
 }
 
 impl Shade {
-    fn new(desk: &Desk, on: &QueueHandle<Desk>, kind: &str) -> io::Result<Self> {
+    fn new(
+        desk: &Desk,
+        on: &QueueHandle<Desk>,
+        kind: &str,
+        listens: KeyboardInteractivity,
+    ) -> io::Result<Self> {
         let surface = desk.compositor.create_surface(on, ());
-        let layer =
-            desk.shell
-                .get_layer_surface(&surface, None, Layer::Top, kind.into(), on, Part::Shade);
+        let layer = desk
+            .shell
+            .get_layer_surface(&surface, None, Layer::Top, kind.into(), on, ());
         layer.set_anchor(Anchor::all());
+        layer.set_keyboard_interactivity(listens);
         let viewport = desk.viewporter.get_viewport(&surface, on, ());
+        let fraction = desk.scales.get_fractional_scale(&surface, on, ());
         surface.commit();
         let mut memory = Shared::new(desk, on, SHADES as usize * 4)?;
         let buffers = (0..SHADES)
@@ -1006,7 +1441,7 @@ impl Shade {
                 // Black, more and more of it.
                 memory.pixels()[step as usize] = (SHADE * (step + 1) / SHADES) << 24;
                 let format = wl_shm::Format::Argb8888;
-                let kept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let kept = Arc::new(AtomicBool::new(false));
                 let at = step as i32 * 4;
                 memory.pool.create_buffer(at, 1, 1, 4, format, on, kept)
             })
@@ -1014,6 +1449,8 @@ impl Shade {
         Ok(Self {
             surface,
             layer,
+            listens,
+            fraction,
             viewport,
             buffers,
             _memory: memory,
@@ -1021,34 +1458,30 @@ impl Shade {
         })
     }
 
-    /// Gets as dark as fits a board that is this far down.
-    fn show(&mut self, desk: &Desk, place: f32) {
-        let Some(size) = desk.screen else { return };
+    /// Gets as dark as fits a board that is this far down. Whether that changed anything.
+    fn show(&mut self, desk: &Desk, place: f32) -> bool {
+        let Some(size) = desk.screen else {
+            return false;
+        };
         let step = ((place * SHADES as f32) as usize).min(self.buffers.len() - 1);
         if self.shown.replace((step, size)) == Some((step, size)) {
-            return;
+            return false;
         }
         self.surface.attach(Some(&self.buffers[step]), 0, 0);
         self.surface.damage_buffer(0, 0, 1, 1);
         self.viewport.set_destination(size.0 as i32, size.1 as i32);
-        self.surface.commit();
+        true
     }
 
     fn leave(self) {
         self.viewport.destroy();
+        self.fraction.destroy();
         self.layer.destroy();
         self.surface.destroy();
         for buffer in &self.buffers {
             buffer.destroy();
         }
     }
-}
-
-/// Which of the two surfaces an event is about.
-#[derive(Clone, Copy, PartialEq)]
-enum Part {
-    Shade,
-    Board,
 }
 
 /// Handlers all take the same arguments; most need only a few of them.
@@ -1074,6 +1507,8 @@ on!(
 );
 delegate_noop!(Desk: wl_compositor::WlCompositor);
 delegate_noop!(Desk: wl_region::WlRegion);
+delegate_noop!(Desk: wl_subcompositor::WlSubcompositor);
+delegate_noop!(Desk: wl_subsurface::WlSubsurface);
 delegate_noop!(Desk: wl_shm_pool::WlShmPool);
 delegate_noop!(Desk: ignore wl_shm::WlShm);
 delegate_noop!(Desk: ignore wl_surface::WlSurface);
@@ -1092,10 +1527,10 @@ on!(wl_callback::WlCallback, (), |desk, _, _event, _, _| {
 
 on!(
     wl_buffer::WlBuffer,
-    Arc<std::sync::atomic::AtomicBool>,
+    Arc<AtomicBool>,
     |_desk, _, event, busy, _| {
         if let wl_buffer::Event::Release = event {
-            busy.store(false, std::sync::atomic::Ordering::Release);
+            busy.store(false, Ordering::Release);
         }
     }
 );
@@ -1107,7 +1542,7 @@ on!(WpFractionalScaleV1, (), |desk, _, event, _, _| {
     }
 });
 
-on!(ZwlrLayerSurfaceV1, Part, |desk, layer, event, part, _| {
+on!(ZwlrLayerSurfaceV1, (), |desk, layer, event, _, _| {
     match event {
         zwlr_layer_surface_v1::Event::Configure {
             serial,
@@ -1115,10 +1550,7 @@ on!(ZwlrLayerSurfaceV1, Part, |desk, layer, event, part, _| {
             height,
         } => {
             layer.ack_configure(serial);
-            match part {
-                Part::Shade => desk.screen = Some((width, height)),
-                Part::Board => desk.room = Some((width, height)),
-            }
+            desk.screen = Some((width, height));
         }
         zwlr_layer_surface_v1::Event::Closed => desk.gone = true,
         _ => {}
@@ -1189,28 +1621,19 @@ on!(wl_pointer::WlPointer, (), |desk, _, event, _, _| {
     match event {
         wl_pointer::Event::Enter {
             serial,
-            surface,
             surface_x,
             surface_y,
+            ..
         } => {
             desk.pointer_serial = serial;
-            desk.pointer_on_board = desk.board.as_ref() == Some(&surface);
-            if desk.pointer_on_board {
-                desk.inputs.push(Input::Point(Some((surface_x, surface_y))));
-            } else {
-                desk.set_shape(Shape::Default);
-            }
+            desk.inputs.push(Input::Point(Some((surface_x, surface_y))));
         }
-        wl_pointer::Event::Leave { .. } => {
-            if std::mem::take(&mut desk.pointer_on_board) {
-                desk.inputs.push(Input::Point(None));
-            }
-        }
+        wl_pointer::Event::Leave { .. } => desk.inputs.push(Input::Point(None)),
         wl_pointer::Event::Motion {
             surface_x,
             surface_y,
             ..
-        } if desk.pointer_on_board => {
+        } => {
             // Only the last place counts.
             if let Some(Input::Point(Some(_))) = desk.inputs.last() {
                 desk.inputs.pop();
@@ -1227,8 +1650,7 @@ on!(wl_pointer::WlPointer, (), |desk, _, event, _, _| {
             if down {
                 desk.serial = serial;
             }
-            desk.inputs
-                .push(Input::Button(button, down, desk.pointer_on_board));
+            desk.inputs.push(Input::Button(button, down));
         }
         wl_pointer::Event::AxisSource {
             axis_source: WEnum::Value(source),
@@ -1264,14 +1686,13 @@ on!(ZwpTextInputV3, (), |desk, input, event, _, _| {
     match event {
         Event::Enter { .. } => {
             input.enable();
-            // Where the search is written, for the list of words an input method shows.
-            input.set_cursor_rectangle(90, 24, 2, 44);
-            input.commit();
+            desk.writes = true;
+            desk.tell_writing_at(input);
         }
         Event::Leave { .. } => {
             input.disable();
             input.commit();
-            desk.composing = false;
+            (desk.composing, desk.writes) = (false, false);
         }
         Event::PreeditString { text, .. } => {
             desk.preedit = text.is_some_and(|text| !text.is_empty());
@@ -1293,3 +1714,39 @@ on!(XdgActivationTokenV1, (), |desk, _, event, _, _| {
         desk.token = Some(token);
     }
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_board_is_never_blurred_or_cut_off() {
+        for scale in [60u32, 120, 132, 150, 160, 180, 210, 240, 121] {
+            let common = (1..=scale)
+                .rev()
+                .find(|v| scale % v == 0 && 120 % v == 0)
+                .unwrap() as i32;
+            let step = (120 / common, scale as i32 / common);
+            for n in 0..2000 {
+                let span = Span {
+                    left: n * 7 % 911,
+                    width: 300 + n * 13 % 1700,
+                    height: 200 + n * 11 % 1300,
+                };
+                let pane = Pane::new(span, step);
+                // Whole pixels, all of the board, and less than a step more.
+                let px = |logical: i32| logical * scale as i32 / 120;
+                assert_eq!(pane.left * scale as i32 % 120, 0);
+                assert_eq!(pane.pixels, (px(pane.width), px(pane.height)));
+                assert_eq!(px(pane.left) + pane.before, span.left);
+                assert!((0..step.1).contains(&pane.before));
+                let after = pane.pixels.0 - pane.before - span.width;
+                assert!((0..step.1).contains(&after), "{span:?} {pane:?}");
+                assert!((0..step.1).contains(&(pane.pixels.1 - span.height)));
+                let (from, to, low) = pane.solid;
+                assert!(px(from) >= pane.before && px(to) <= pane.before + span.width);
+                assert!(px(low) <= span.height);
+            }
+        }
+    }
+}

@@ -47,6 +47,9 @@ and macOS.
 
   ![A deleted note falling into the tray](board-delete.png)
 
+- **Pull any edge or corner of the frame** to make the board as wide and as high as you like. It
+  opens that way the next time. A double click on the frame gives it its own size back, and Escape
+  while you pull undoes the pull. The size is kept on this computer only.
 - The arrow keys go from note to note. Escape clears the search, then closes the board.
 
 The board only runs while it is open. It leaves out all movement if your system is set to show

@@ -61,6 +61,8 @@ const OFFER: Duration = Duration::from_secs(9);
 const MOST_CRUMPLED: usize = 3;
 /// The most threads that draw notes at the same time.
 const ARTISTS: usize = 6;
+/// How many pixels one thread draws at least; for fewer, starting another takes longer.
+const PART: i64 = 200_000;
 /// The most of a note's text that is laid out for its card, in bytes. Far more than fits.
 const EXCERPT: usize = 3000;
 /// The longest text that Ctrl+V turns into a note.
@@ -169,7 +171,7 @@ struct Sheet {
 }
 
 /// What a note is drawn with. Several can draw at the same time.
-struct Artist {
+pub struct Artist {
     fonts: FontSystem,
     swash: SwashCache,
     pen: Pen,
@@ -282,11 +284,7 @@ impl Artist {
         let s = cut.scale;
         let (margin, side, square) = (cut.margin as f32, cut.pitch, cut.card as f32);
         let mut pixels = vec![BOARD; (side * side) as usize];
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: side as u32,
-            height: side as u32,
-        };
+        let mut canvas = Canvas::new(&mut pixels, side as u32, side as u32);
         let full = canvas.full();
         let mut hasher = DefaultHasher::new();
         card.name.hash(&mut hasher);
@@ -410,6 +408,24 @@ struct View {
     slide: Option<(i32, i32, Instant)>,
 }
 
+impl View {
+    /// How far it still is from its place.
+    fn on_the_way(&self, now: Instant) -> (i32, i32) {
+        let Some((dx, dy, at)) = self.slide else {
+            return (0, 0);
+        };
+        let t = now.saturating_duration_since(at).as_secs_f32() / SLIDE.as_secs_f32();
+        let left = (1.0 - t).max(0.0).powi(3);
+        (
+            (dx as f32 * left).round() as i32,
+            (dy as f32 * left).round() as i32,
+        )
+    }
+}
+
+/// For each note, by its name: its place, and where it is shown.
+type Spread = HashMap<String, ((i32, i32), (i32, i32))>;
+
 /// A note on its way down.
 struct Falling {
     pixels: Vec<u32>,
@@ -448,7 +464,7 @@ struct Places {
     left: i32,
 }
 
-type Clip4 = (i32, i32, i32, i32);
+pub type Clip4 = (i32, i32, i32, i32);
 
 fn clip((x0, y0, x1, y1): Clip4) -> Clip {
     Clip { x0, y0, x1, y1 }
@@ -575,6 +591,9 @@ pub struct Board {
     /// Leave out every movement: the system asks for less of it.
     pub calm: bool,
     scale: f32,
+    /// The board's width that its notes are cut for, in logical pixels: as many as fit fill it.
+    /// They keep that size when the board is resized, so nothing on them has to be drawn again.
+    cut_for: f32,
     /// How wide the frame is above the board, in logical pixels.
     top: f32,
     places: Places,
@@ -594,6 +613,8 @@ pub struct Board {
     items: Vec<Item>,
     /// What the last two frames drew again, newest first. `None` stands for everything.
     drawn: [Option<Vec<Clip4>>; 2],
+    /// The parts of the frame that moved since the last frame, because the board was resized.
+    moved: Vec<Clip4>,
 }
 
 impl Board {
@@ -647,6 +668,7 @@ impl Board {
             last_frame: None,
             calm: false,
             scale,
+            cut_for: size.0 as f32 / scale,
             top,
             places: Places::default(),
             artists: vec![Artist::new(font_system)],
@@ -660,6 +682,7 @@ impl Board {
             unfinished: false,
             items: Vec::new(),
             drawn: [None, None],
+            moved: Vec::new(),
         };
         board.replace_shelf(shelf);
         board.read_fallen();
@@ -671,8 +694,23 @@ impl Board {
         (logical * self.scale).round() as i32
     }
 
+    /// Cuts the notes to fill a board `width` pixels wide at `scale`.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn cut_for(&mut self, width: u32, scale: f32) {
+        self.cut_for = width as f32 / scale;
+    }
+
+    /// How wide the space for notes is on a board `w` pixels wide, with one gap too many.
+    fn room(&self, w: i32) -> i32 {
+        let edge = self.px(ink::FRAME) + self.px(ink::LIP);
+        (w - 2 * edge - 2 * self.px(SIDE) + self.px(GAP)).max(1)
+    }
+
+    /// Gives the board another size. The notes stay where they are, at the top left, as long as
+    /// they fit; those that don't glide to their new places.
     pub fn resize(&mut self, (w, h): (u32, u32), scale: f32) {
-        if scale != self.scale {
+        let same_scale = scale == self.scale;
+        if !same_scale {
             self.scale = scale;
             self.frame = Arc::new(Frame::new(scale));
             (self.stickier, self.crumpled) = pictures(scale);
@@ -680,6 +718,10 @@ impl Board {
             self.writings.clear();
             self.forget_sheets();
         }
+        let old = self.places;
+        // When the last frame was drawn; before the first there is nothing to glide from.
+        let shown = self.last_frame.filter(|_| same_scale);
+        let before = shown.map(|now| (self.spread(now), now));
         let (w, h) = (w as i32, h as i32);
         let edge = self.px(ink::FRAME) + self.px(ink::LIP);
         let top = self.px(self.top);
@@ -692,12 +734,14 @@ impl Board {
             ledge.max(inner + 1),
         );
         let gap = self.px(GAP);
-        let room = (wall.2 - wall.0 - 2 * self.px(SIDE) + gap).max(1);
-        let columns = (room / (self.px(MIN_CARD) + gap)).max(1);
-        let card = (room / columns - gap)
+        let full = self.room(self.px(self.cut_for));
+        let columns = (full / (self.px(MIN_CARD) + gap)).max(1);
+        let room = self.room(w);
+        let card = (full / columns - gap)
             .min(self.px(MAX_CARD))
+            .min(room - gap)
             .max(self.px(60.0));
-        if card != self.places.card {
+        if card != old.card {
             self.forget_sheets();
         }
         self.places = Places {
@@ -706,31 +750,65 @@ impl Board {
             top,
             header: (edge, inner, w - edge, wall.1),
             wall,
-            columns: columns as usize,
+            columns: (room / (card + gap)).max(1) as usize,
             card,
             margin: gap / 2,
             pitch: card + gap,
             left: wall.0 + self.px(SIDE) - gap / 2,
         };
-        self.drawn = [None, None];
+        if same_scale && old.w > 0 {
+            // Only the frame's right side and its bottom move along with the edges; the things
+            // on the board are compared one by one anyway.
+            if w != old.w {
+                self.moved.push((w.min(old.w) - edge - 1, 0, w, h));
+            }
+            if h != old.h {
+                let low = self.px(ink::FRONT) + self.px(ink::LEDGE) + 1;
+                self.moved.push((0, h.min(old.h) - low, w, h));
+            }
+        } else {
+            self.redraw_all();
+        }
         self.scroll_to = self.scroll_to.min(self.max_scroll());
         self.scroll = self.scroll.min(self.max_scroll());
         self.arrange();
+        if let Some((before, now)) = before {
+            self.slide_from(&before, now);
+        }
+        if let Some(at) = self.pointer {
+            self.hover = Some(self.spot(at));
+        }
     }
 
-    /// How high the board is, in pixels, when all its notes fit: two rows at least.
+    /// How high the board is, in pixels, when it is `width` pixels wide and all its notes fit:
+    /// two rows at least.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    pub fn full_height(&self) -> u32 {
+    pub fn full_height(&self, width: i32) -> u32 {
         let p = &self.places;
-        let rows = self.shelf.cards.len().div_ceil(p.columns.max(1)).max(2) as i32;
+        let columns = (self.room(width) / p.pitch.max(1)).max(1) as usize;
+        let rows = self.shelf.cards.len().div_ceil(columns).max(2) as i32;
         let around = p.top + self.px(ink::LIP) + self.px(HEADER);
         let below = self.px(LAST_ROW) + self.px(ink::LEDGE) + self.px(ink::FRONT);
         (around + rows * p.pitch + below) as u32
     }
 
+    /// Writes a file about the board in the background. It is written before the board is gone.
+    pub fn keep(&self, path: PathBuf, bytes: Vec<u8>) {
+        self.saver.write(path, bytes);
+    }
+
     /// Draws everything again: the window lost its picture.
     pub fn redraw_all(&mut self) {
         self.drawn = [None, None];
+        self.moved.clear();
+    }
+
+    /// The edge of the frame at a place on the board, to resize it by.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn edge(&self, (x, y): (f32, f32)) -> Option<crate::span::Edge> {
+        let p = &self.places;
+        let (side, front) = (self.px(ink::FRAME), self.px(ink::FRONT));
+        crate::span::Edge::at((x as i32, y as i32), (p.w, p.h), side, front)
     }
 
     fn forget_sheets(&mut self) {
@@ -745,9 +823,35 @@ impl Board {
         self.missing_glyphs && self.wide.is_none()
     }
 
-    pub fn set_fonts(&mut self, font_system: FontSystem) {
-        self.wide = Some(Artist::new(font_system));
+    /// What another thread does with the system's fonts before the board gets them: it draws the
+    /// first notes that need them. That takes 15 ms the first time, while the fonts that have
+    /// their characters are looked up and read, and only 1 ms on the way to the screen.
+    pub fn practice(&self) -> impl FnOnce(FontSystem) -> Artist + Send + 'static {
+        let cut = self.cut();
+        let views = self.views.iter().zip(&self.shelf.cards);
+        let missing = views.filter(|(v, _)| v.sheet.as_ref().is_some_and(|s| s.missing_glyphs));
+        let cards: Vec<Card> = missing.take(4).map(|(_, card)| card.clone()).collect();
+        move |fonts| {
+            let mut artist = Artist::new(fonts);
+            for card in &cards {
+                artist.draw(card, 0, cut);
+            }
+            artist
+        }
+    }
+
+    pub fn set_fonts(&mut self, artist: Artist) {
+        self.wide = Some(artist);
         self.writings.clear();
+    }
+
+    fn cut(&self) -> Cut {
+        Cut {
+            scale: self.scale,
+            card: self.places.card,
+            margin: self.places.margin,
+            pitch: self.places.pitch,
+        }
     }
 
     /// Reads the notes again, keeping the drawings of those that didn't change.
@@ -811,26 +915,31 @@ impl Board {
             .collect();
     }
 
-    /// Where every note is, from the top of the first row.
-    fn spread(&self) -> HashMap<String, (i32, i32)> {
-        let place = |slot| {
-            let (x, y) = self.corner(slot);
-            (x, y + self.scroll.round() as i32)
-        };
+    /// Where every note is, from the top of the first row: its place, and where it is on the
+    /// way there.
+    fn spread(&self, now: Instant) -> Spread {
+        let scroll = self.scroll.round() as i32;
         (0..self.order.len())
-            .map(|slot| (self.card(slot).name.clone(), place(slot)))
+            .map(|slot| {
+                let (x, y) = self.corner(slot);
+                let place = (x, y + scroll);
+                let (dx, dy) = self.views[self.order[slot]].on_the_way(now);
+                let shown = (place.0 + dx, place.1 + dy);
+                (self.card(slot).name.clone(), (place, shown))
+            })
             .collect()
     }
 
-    /// Has every note move from where it was `before` to its new place.
-    fn slide_from(&mut self, before: &HashMap<String, (i32, i32)>, now: Instant) {
+    /// Has every note whose place changed move there from where it was `before`.
+    fn slide_from(&mut self, before: &Spread, now: Instant) {
         if self.calm {
             return;
         }
-        let after = self.spread();
+        let after = self.spread(now);
         for (card, view) in self.shelf.cards.iter().zip(&mut self.views) {
-            if let (Some(from), Some(to)) = (before.get(&card.name), after.get(&card.name))
-                && from != to
+            if let (Some((old, from)), Some((to, _))) =
+                (before.get(&card.name), after.get(&card.name))
+                && old != to
             {
                 view.slide = Some((from.0 - to.0, from.1 - to.1, now));
             }
@@ -842,7 +951,7 @@ impl Board {
         if self.fallen_view {
             return None;
         }
-        let before = self.spread();
+        let before = self.spread(now);
         let (x, y) = self.corner(slot);
         let i = self.order[slot];
         let card = self.shelf.cards.remove(i);
@@ -900,7 +1009,7 @@ impl Board {
                 self.undo_waits = false;
                 self.offer = None;
                 self.falling.clear();
-                let before = self.spread();
+                let before = self.spread(now);
                 self.reload(now);
                 self.slide_from(&before, now);
                 self.say("Couldn't take it down", now);
@@ -923,7 +1032,7 @@ impl Board {
         self.undo.retain(|note| note.path != from);
         self.offer = None;
         self.falling.clear();
-        let before = self.spread();
+        let before = self.spread(now);
         let path = match result {
             Ok(path) => path,
             Err(err) => {
@@ -1187,7 +1296,7 @@ impl Board {
         if self.fallen_view {
             return;
         }
-        let before = self.spread();
+        let before = self.spread(now);
         let name = self.card(slot).name.clone();
         let pinned = !self.pins.remove(&name);
         if pinned {
@@ -1238,7 +1347,7 @@ impl Board {
                 return self.say("Couldn't save the note", now);
             }
         }
-        let before = self.spread();
+        let before = self.spread(now);
         // A search would hide what was just stuck up.
         self.query.clear();
         self.fallen_view = false;
@@ -1507,25 +1616,27 @@ impl Board {
             }
         }
         self.items = items;
+        changed.append(&mut self.moved);
         let whole = (0, 0, self.places.w, self.places.h);
-        let changed = if first { vec![whole] } else { join(changed) };
+        // The board may have been larger before.
+        let on_board = |places: Vec<Clip4>| places.into_iter().filter_map(|p| both(p, whole));
+        let changed = if first {
+            vec![whole]
+        } else {
+            join(on_board(changed).collect())
+        };
         let mut again = changed.clone();
         if all {
             again = vec![whole];
         } else if age == 2 {
-            again.extend(self.drawn[0].iter().flatten());
+            again.extend(on_board(self.drawn[0].clone().unwrap_or_default()));
             again = join(again);
         }
         // Nothing to draw means nothing to show: the picture on screen stays the last one.
         if !again.is_empty() {
             self.drawn = [Some(changed), self.drawn[0].take()];
         }
-        for &place in &again {
-            if !all {
-                self.frame.draw(canvas, clip(place), self.places.top);
-            }
-            self.paint(canvas, place);
-        }
+        self.paint(canvas, &apart(&again), !all);
         again
     }
 
@@ -1539,6 +1650,10 @@ impl Board {
         }
         let Places { wall, pitch, .. } = self.places;
         let mut jobs = Vec::new();
+        // Notes that come into view while something moves: no more in a frame than are drawn
+        // at the same time, so no frame is late. The others follow in the next.
+        let first = self.drawn == [None, None];
+        let (mut new, mut later) = (0, false);
         for slot in 0..self.order.len() {
             let (_, y) = self.corner(slot);
             let i = self.order[slot];
@@ -1552,6 +1667,11 @@ impl Board {
             }
             let query = if view.lit { self.query.as_str() } else { "" };
             if view.sheet.as_ref().is_none_or(|s| s.marked != query) {
+                new += usize::from(view.sheet.is_none());
+                if new > ARTISTS && !first && view.sheet.is_none() {
+                    later = true;
+                    continue;
+                }
                 jobs.push(Job {
                     i,
                     card: &self.shelf.cards[i],
@@ -1560,21 +1680,17 @@ impl Board {
                 });
             }
         }
-        let cut = Cut {
-            scale: self.scale,
-            card: self.places.card,
-            margin: self.places.margin,
-            pitch,
-        };
+        let cut = self.cut();
         let work = |artist: &mut Artist, jobs: &mut [Job]| {
             for job in jobs {
                 job.sheet = Some(artist.ready(job.card, job.sheet.take(), job.query, cut));
             }
         };
         // Starting threads takes about as long as drawing a quarter of a note.
-        let new = jobs.iter().filter(|j| j.sheet.is_none()).count();
+        let new = new.min(jobs.len());
         let cores = thread::available_parallelism().map_or(1, |n| n.get());
-        let hands = new.div_ceil(2).min(cores).clamp(1, ARTISTS);
+        let hands = if first { new.div_ceil(2) } else { new };
+        let hands = hands.min(cores).clamp(1, ARTISTS);
         if hands == 1 {
             work(&mut self.artists[0], &mut jobs);
         } else {
@@ -1610,7 +1726,7 @@ impl Board {
             }
             self.views[i].sheet = Some(sheet);
         }
-        self.unfinished = false;
+        self.unfinished = later;
         let Some(wide) = &mut self.wide else { return };
         // The first emoji of a kind takes a while: never so many at once that a frame is late.
         let started = Instant::now();
@@ -1646,16 +1762,7 @@ impl Board {
             h.finish()
         };
         let p = &self.places;
-        let mut items = vec![Item {
-            place: p.header,
-            look: look(&|h| {
-                self.query.hash(h);
-                self.tally().hash(h);
-                (self.hover == Some(Spot::Close)).hash(h);
-                self.wide.is_some().hash(h);
-            }),
-            thing: Thing::Header,
-        }];
+        let mut items = Vec::new();
         let mut free_from = p.wall.1;
         for slot in 0..self.order.len() {
             let i = self.order[slot];
@@ -1670,12 +1777,8 @@ impl Board {
                 );
             }
             let view = &self.views[i];
-            if let Some((dx, dy, at)) = view.slide {
-                let t = now.saturating_duration_since(at).as_secs_f32() / SLIDE.as_secs_f32();
-                let left = (1.0 - t).max(0.0).powi(3);
-                x += (dx as f32 * left).round() as i32;
-                y += (dy as f32 * left).round() as i32;
-            }
+            let (dx, dy) = view.on_the_way(now);
+            (x, y) = (x + dx, y + dy);
             let mut landed = 0;
             if let Some(at) = view.stuck {
                 let t = now.saturating_duration_since(at).as_secs_f32() / STICK.as_secs_f32();
@@ -1706,6 +1809,16 @@ impl Board {
                 thing: Thing::Note { slot, x, y, lit },
             });
         }
+        items.push(Item {
+            place: p.header,
+            look: look(&|h| {
+                self.query.hash(h);
+                self.tally().hash(h);
+                (self.hover == Some(Spot::Close)).hash(h);
+                self.wide.is_some().hash(h);
+            }),
+            thing: Thing::Header,
+        });
         if self.shelf.cards.is_empty() {
             items.push(Item {
                 place: p.wall,
@@ -1996,36 +2109,116 @@ impl Board {
         }
     }
 
-    /// Draws one place again: the bare board, then all that lies over it.
-    fn paint(&mut self, canvas: &mut Canvas, place: Clip4) {
-        for n in 0..self.items.len() {
-            let Some(part) = both(self.items[n].place, place) else {
+    /// Draws these places again, of which no two share a pixel: the bare board, if that isn't
+    /// there yet, then all that lies over it.
+    fn paint(&mut self, canvas: &mut Canvas, places: &[Clip4], mut bare: bool) {
+        let mut n = 0;
+        while n < self.items.len() {
+            let rest = &self.items[n..];
+            let plain = rest.iter().take_while(|item| self.is_plain(item)).count();
+            if bare || plain > 0 {
+                self.paint_plain(canvas, places, n..n + plain, bare);
+                bare = false;
+                n += plain;
                 continue;
-            };
-            let part = clip(part);
-            match self.items[n].thing {
-                Thing::Header => self.paint_header(canvas, part),
-                Thing::Note { slot, x, y, lit } => self.paint_note(canvas, part, slot, (x, y), lit),
-                Thing::Stickier { x, y } => {
-                    self.stickier.draw_chalk(canvas, part, (x, y), CHALK);
+            }
+            for &place in places {
+                if let Some(part) = both(self.items[n].place, place) {
+                    self.paint_item(canvas, clip(part), n);
                 }
-                Thing::Bar => self.paint_bar(canvas, part),
-                Thing::Empty => self.paint_empty(canvas, part),
-                Thing::Tray => self.frame.draw_tray(&mut self.artists[0].pen, canvas, part),
-                Thing::Crumpled { x, y, color } => self.crumpled.draw(canvas, part, (x, y), color),
-                Thing::Fallen => self.paint_fallen(canvas, part),
-                Thing::Offer => self.paint_offer(canvas, part),
-                Thing::Falling(n) => {
-                    let note = &self.falling[n];
-                    let now = self.last_frame.unwrap_or(note.at);
-                    match self.fall_of(note, now) {
-                        (fall, false) => {
-                            ink::limp_note(canvas, part, &note.pixels, note.side, fall)
-                        }
-                        (fall, true) => {
-                            let at = (fall.x as i32, fall.y as i32);
-                            self.crumpled.draw(canvas, part, at, note.color);
-                        }
+            }
+            n += 1;
+        }
+    }
+
+    /// Whether this is a note with nothing drawn on it: only its picture has to be copied.
+    fn is_plain(&self, item: &Item) -> bool {
+        let Thing::Note { slot, .. } = item.thing else {
+            return false;
+        };
+        let view = &self.views[self.order[slot]];
+        let bare = view.stuck.is_none() && view.sheet.as_ref().is_some_and(|s| s.rings.is_empty());
+        let marked = self.current == Some(slot) || self.searching() && view.lit;
+        bare && !marked && !self.hover_on(slot) && self.copied_here(slot).is_none()
+    }
+
+    /// Draws plain notes, and the board under them if it is `bare`. That is most of what there
+    /// is to draw, so several threads share a large part.
+    fn paint_plain(&self, canvas: &mut Canvas, places: &[Clip4], notes: Range<usize>, bare: bool) {
+        let top = places.iter().map(|p| p.1).min().unwrap_or(0).max(0);
+        let end = places.iter().map(|p| p.3).max().unwrap_or(0);
+        let end = end.min(canvas.height as i32);
+        if top >= end {
+            return;
+        }
+        let size = (canvas.width, canvas.height);
+        let stride = canvas.stride;
+        let work = |pixels: &mut [u32], from: i32, to: i32| {
+            for &(x0, y0, x1, y1) in places {
+                let Some(place) = both((x0, y0, x1, y1), (0, from, size.0 as i32, to)) else {
+                    continue;
+                };
+                if bare {
+                    let top = self.places.top;
+                    let part = clip(place);
+                    self.frame.draw_rows(pixels, stride, from, size, part, top);
+                }
+                for item in &self.items[notes.clone()] {
+                    let (Some(part), Thing::Note { slot, x, y, lit }) =
+                        (both(item.place, place), &item.thing)
+                    else {
+                        continue;
+                    };
+                    let view = &self.views[self.order[*slot]];
+                    let Some(sheet) = &view.sheet else { continue };
+                    let picture = (&sheet.pixels[..], self.places.pitch);
+                    let onto = (&mut *pixels, stride, from);
+                    copy_note(onto, part, (*x, *y), picture, *lit, view.slide.is_some());
+                }
+            }
+        };
+        let area = |p: &Clip4| (p.2 - p.0) as i64 * (p.3 - p.1) as i64;
+        let much = places.iter().map(area).sum::<i64>() / PART;
+        let cores = thread::available_parallelism().map_or(1, |n| n.get() as i64);
+        let hands = much.min(cores).clamp(1, ARTISTS as i64) as i32;
+        let long = (end - top + hands - 1) / hands;
+        let stop = canvas.pixels.len().min((end * stride as i32) as usize);
+        let pixels = &mut canvas.pixels[(top * stride as i32) as usize..stop];
+        thread::scope(|scope| {
+            let mut bands = pixels.chunks_mut((long * stride as i32) as usize).zip(0..);
+            let mine = bands.next();
+            for (band, n) in bands {
+                let from = top + n * long;
+                let work = &work;
+                scope.spawn(move || work(band, from, (from + long).min(end)));
+            }
+            if let Some((band, _)) = mine {
+                work(band, top, (top + long).min(end));
+            }
+        });
+    }
+
+    fn paint_item(&mut self, canvas: &mut Canvas, part: Clip, n: usize) {
+        match self.items[n].thing {
+            Thing::Header => self.paint_header(canvas, part),
+            Thing::Note { slot, x, y, lit } => self.paint_note(canvas, part, slot, (x, y), lit),
+            Thing::Stickier { x, y } => {
+                self.stickier.draw_chalk(canvas, part, (x, y), CHALK);
+            }
+            Thing::Bar => self.paint_bar(canvas, part),
+            Thing::Empty => self.paint_empty(canvas, part),
+            Thing::Tray => self.frame.draw_tray(&mut self.artists[0].pen, canvas, part),
+            Thing::Crumpled { x, y, color } => self.crumpled.draw(canvas, part, (x, y), color),
+            Thing::Fallen => self.paint_fallen(canvas, part),
+            Thing::Offer => self.paint_offer(canvas, part),
+            Thing::Falling(n) => {
+                let note = &self.falling[n];
+                let now = self.last_frame.unwrap_or(note.at);
+                match self.fall_of(note, now) {
+                    (fall, false) => ink::limp_note(canvas, part, &note.pixels, note.side, fall),
+                    (fall, true) => {
+                        let at = (fall.x as i32, fall.y as i32);
+                        self.crumpled.draw(canvas, part, at, note.color);
                     }
                 }
             }
@@ -2067,11 +2260,17 @@ impl Board {
         let first_button = buttons.iter().map(|(_, place, _)| place.0).min();
         let view = &self.views[i];
         let Some(sheet) = &view.sheet else { return };
-        if view.slide.is_some() {
-            copy_over(canvas, part, (x, y), &sheet.pixels, p.pitch, lit);
-        } else {
-            copy_faded(canvas, part, (x, y), &sheet.pixels, p.pitch, lit);
-        }
+        let onto = (&mut *canvas.pixels, canvas.stride, 0);
+        let picture = (&sheet.pixels[..], p.pitch);
+        let over = view.slide.is_some();
+        copy_note(
+            onto,
+            (part.x0, part.y0, part.x1, part.y1),
+            (x, y),
+            picture,
+            lit,
+            over,
+        );
         let pen = &mut self.artists[0].pen;
         for &[rx, ry, w, h] in &sheet.rings {
             let ring = [x as f32 + rx, y as f32 + ry, w, h];
@@ -2451,75 +2650,79 @@ fn line_start(text: &str, at: usize) -> usize {
     near
 }
 
-/// Copies a square drawing onto the canvas, mixed with the board: `lit` is 256 for the drawing
-/// as it is, 0 for the bare board.
-fn copy_faded(
-    canvas: &mut Canvas,
-    part: Clip,
+/// Draws the part of a note's `picture`, with this side, that is within `part`, which is on the
+/// board. Its corner is at `(x, y)`, and `lit` how much it stands out of the dark, out of 256.
+/// The pixels start at the board's row `from`. A note that passes `over` others leaves the board
+/// around it as it is.
+fn copy_note(
+    (pixels, stride, from): (&mut [u32], u32, i32),
+    part: Clip4,
     (x, y): (i32, i32),
-    from: &[u32],
-    side: i32,
+    (picture, side): (&[u32], i32),
     lit: u32,
+    over: bool,
 ) {
-    let x0 = part.x0.max(x).max(0);
-    let x1 = part.x1.min(x + side).min(canvas.width as i32);
-    let y0 = part.y0.max(y).max(0);
-    let y1 = part.y1.min(y + side).min(canvas.height as i32);
-    if x0 >= x1 {
+    let Some((x0, y0, x1, y1)) = both(part, (x, y, x + side, y + side)) else {
         return;
-    }
+    };
     let n = (x1 - x0) as usize;
     let rest = 256 - lit.min(256);
     let lit = (256 - rest) as u16;
     let bare = (BOARD & 0xff) as u16 * rest as u16 + 0x80;
+    let faded = |px: u32| {
+        let part = |shift: u32| (((px >> shift & 0xff) as u16 * lit + bare) >> 8) as u32;
+        part(16) << 16 | part(8) << 8 | part(0)
+    };
     for row in y0..y1 {
-        let from = &from[((row - y) * side + x0 - x) as usize..][..n];
-        let to = &mut canvas.pixels[(row * canvas.width as i32 + x0) as usize..][..n];
-        if rest == 0 {
-            to.copy_from_slice(from);
-        } else {
-            // Channel by channel in 16 bits, which every processor does for many at once. The
-            // board is grey, so all its channels are the same.
-            // SAFETY: four bytes are as good as one u32, and bytes have no alignment to break.
-            let (from, to_bytes) = unsafe { (from.align_to::<u8>().1, to.align_to_mut::<u8>().1) };
-            for (to, &from) in to_bytes.iter_mut().zip(from) {
-                *to = ((from as u16 * lit + bare) >> 8) as u8;
+        let line = &picture[((row - y) * side + x0 - x) as usize..][..n];
+        let to = &mut pixels[((row - from) * stride as i32 + x0) as usize..][..n];
+        // Written so that the processor does many pixels at once.
+        match (over, rest) {
+            (false, 0) => to.copy_from_slice(line),
+            (true, 0) => {
+                for (to, &from) in to.iter_mut().zip(line) {
+                    *to = if from == BOARD { *to } else { from };
+                }
             }
-            to.iter_mut().for_each(|px| *px &= 0xff_ffff);
+            (false, _) => {
+                for (to, &from) in to.iter_mut().zip(line) {
+                    *to = faded(from);
+                }
+            }
+            (true, _) => {
+                for (to, &from) in to.iter_mut().zip(line) {
+                    *to = if from == BOARD { *to } else { faded(from) };
+                }
+            }
         }
     }
 }
 
-/// Like `copy_faded`, for a note that passes over others: the board around it stays clear.
-fn copy_over(
-    canvas: &mut Canvas,
-    part: Clip,
-    (x, y): (i32, i32),
-    from: &[u32],
-    side: i32,
-    lit: u32,
-) {
-    let x0 = part.x0.max(x).max(0);
-    let x1 = part.x1.min(x + side).min(canvas.width as i32);
-    let y0 = part.y0.max(y).max(0);
-    let y1 = part.y1.min(y + side).min(canvas.height as i32);
-    if x0 >= x1 {
-        return;
-    }
-    let dim = lit.min(256) as f32 / 256.0;
-    for row in y0..y1 {
-        let from = &from[((row - y) * side + x0 - x) as usize..][..(x1 - x0) as usize];
-        let to = &mut canvas.pixels[(row * canvas.width as i32 + x0) as usize..];
-        for (to, &from) in to.iter_mut().zip(from) {
-            if from != BOARD {
-                *to = if lit >= 256 {
-                    from
-                } else {
-                    ink::mix(BOARD, from, dim)
+/// The same pixels in places that don't overlap, so nothing see-through is drawn twice.
+fn apart(places: &[Clip4]) -> Vec<Clip4> {
+    let mut done: Vec<Clip4> = Vec::with_capacity(places.len());
+    for &place in places {
+        let mut left = vec![place];
+        for &other in &done {
+            let mut pieces = Vec::with_capacity(left.len());
+            for (x0, y0, x1, y1) in left {
+                let Some((a, b, c, d)) = both((x0, y0, x1, y1), other) else {
+                    pieces.push((x0, y0, x1, y1));
+                    continue;
                 };
+                let around = [
+                    (x0, y0, x1, b),
+                    (x0, b, a, d),
+                    (c, b, x1, d),
+                    (x0, d, x1, y1),
+                ];
+                pieces.extend(around.into_iter().filter(|p| p.0 < p.2 && p.1 < p.3));
             }
+            left = pieces;
         }
+        done.append(&mut left);
     }
+    done
 }
 
 /// Fewer places to draw: two whose box is no larger than both together become that box, since
@@ -2561,6 +2764,7 @@ mod tests {
         now: Instant,
         pixels: Vec<u32>,
         size: (u32, u32),
+        stride: u32,
     }
 
     impl Desk {
@@ -2584,15 +2788,15 @@ mod tests {
                 now: Instant::now(),
                 pixels: vec![0; (size.0 * size.1) as usize],
                 size,
+                stride: size.0,
             }
         }
 
         fn draw(&mut self, age: u8) -> Vec<Clip4> {
-            let mut canvas = Canvas {
-                pixels: &mut self.pixels,
-                width: self.size.0,
-                height: self.size.1,
-            };
+            // A smaller board is drawn in the corner of the picture the first one had.
+            let height = (self.pixels.len() / self.stride as usize) as u32;
+            let mut canvas = Canvas::new(&mut self.pixels, self.stride, height);
+            (canvas.width, canvas.height) = self.size;
             self.board.draw(&mut canvas, age, self.now)
         }
 
@@ -3079,9 +3283,9 @@ mod tests {
             };
             // Two buffers in turn, as a window system gives them.
             let mut buffers = [desk.pixels.clone(), desk.pixels.clone()];
-            for step in 0..100u32 {
+            for step in 0..160u32 {
                 let at = (dice(SIZE.0) as f32, dice(SIZE.1) as f32);
-                match dice(12) {
+                match dice(15) {
                     0 => drop(desk.press(text(["e", "g", " ", "o"][dice(4) as usize]))),
                     1 => drop(desk.press(Press::Backspace)),
                     2 => desk.board.point(Some(at)),
@@ -3099,6 +3303,17 @@ mod tests {
                         desk.act(ask);
                     }
                     10 => desk.board.show_fallen(!desk.board.fallen_view, desk.now),
+                    11..=13 => {
+                        // Pulled a little, or all at once.
+                        let near = |v: u32, by: u32, most: u32| (v + by).clamp(330, most + 30) - 30;
+                        desk.size = if dice(3) > 0 {
+                            let (w, h) = desk.size;
+                            (near(w, dice(60), SIZE.0), near(h, dice(60), SIZE.1))
+                        } else {
+                            (300 + dice(SIZE.0 - 299), 200 + dice(SIZE.1 - 199))
+                        };
+                        desk.board.resize(desk.size, scale);
+                    }
                     _ => {
                         desk.press(Press::Copy);
                         desk.board.copied(dice(3) > 0, desk.now);
@@ -3109,16 +3324,18 @@ mod tests {
                 desk.pixels = std::mem::take(&mut buffers[turn]);
                 let drawn = desk.draw(if step < 2 { 0 } else { 2 });
                 let mut whole = vec![0; desk.pixels.len()];
-                let mut canvas = Canvas {
-                    pixels: &mut whole,
-                    width: SIZE.0,
-                    height: SIZE.1,
-                };
-                let all = (0, 0, SIZE.0 as i32, SIZE.1 as i32);
+                let mut canvas = Canvas::new(&mut whole, SIZE.0, SIZE.1);
+                (canvas.width, canvas.height) = desk.size;
+                let all = (0, 0, desk.size.0 as i32, desk.size.1 as i32);
                 let top = desk.board.places.top;
                 desk.board.frame.draw(&mut canvas, clip(all), top);
-                desk.board.paint(&mut canvas, all);
-                let wrong = (0..whole.len()).find(|&i| whole[i] != desk.pixels[i]);
+                desk.board.paint(&mut canvas, &[all], false);
+                let on_board = |i: &usize| {
+                    let (x, y) = (i % SIZE.0 as usize, i / SIZE.0 as usize);
+                    x < desk.size.0 as usize && y < desk.size.1 as usize
+                };
+                let mut there = (0..whole.len()).filter(on_board);
+                let wrong = there.find(|&i| whole[i] != desk.pixels[i]);
                 let wrong = wrong.map(|i| (i % SIZE.0 as usize, i / SIZE.0 as usize));
                 assert_eq!(wrong, None, "step {step}, scale {scale}, drew {drawn:?}");
                 // A frame that drew nothing isn't shown, so the buffers don't change places.
@@ -3131,12 +3348,91 @@ mod tests {
     }
 
     #[test]
+    fn places_to_draw_are_taken_apart_without_losing_any() {
+        let mut seed = 3u32;
+        let mut dice = |n: i32| {
+            seed = ink::scatter(seed as i32, 2, 8);
+            (seed % n as u32) as i32
+        };
+        for _ in 0..300 {
+            let places: Vec<Clip4> = (0..1 + dice(7))
+                .map(|_| {
+                    let (x, y) = (dice(30), dice(30));
+                    (x, y, x + 1 + dice(20), y + 1 + dice(20))
+                })
+                .collect();
+            let mut times = [0i32; 50 * 50];
+            for (x0, y0, x1, y1) in apart(&places) {
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        times[(y * 50 + x) as usize] += 1;
+                    }
+                }
+            }
+            for (at, &drawn) in (0..).zip(&times) {
+                let (x, y) = (at % 50, at / 50);
+                let wanted = |p: &Clip4| x >= p.0 && x < p.2 && y >= p.1 && y < p.3;
+                assert_eq!(drawn, i32::from(places.iter().any(wanted)), "{places:?}");
+            }
+        }
+    }
+
+    /// Pulling an edge must not move the notes about, nor draw them again.
+    #[test]
+    fn notes_stay_where_they_are_while_the_board_is_resized() {
+        let mut desk = desk("resize");
+        let serials = |desk: &Desk| -> Vec<u64> {
+            let sheets = desk.board.views.iter().flat_map(|v| &v.sheet);
+            sheets.map(|s| s.serial).collect()
+        };
+        desk.size = (1060, 700);
+        desk.board.resize(desk.size, 1.0);
+        desk.wait(300);
+        desk.draw(1);
+        let (before, first) = (serials(&desk), desk.board.corner(5));
+        for (w, h) in [(1059, 699), (1000, 690), (1030, 650), (1060, 700)] {
+            desk.size = (w, h);
+            desk.board.resize(desk.size, 1.0);
+            assert_eq!(desk.board.corner(5), first);
+            assert_eq!(desk.board.next(), Next::Idle, "nothing glides");
+            let drawn = desk.draw(1);
+            let size = |c: &Clip4| (c.2 - c.0) as i64 * (c.3 - c.1) as i64;
+            let area: i64 = drawn.iter().map(size).sum();
+            assert!(area < (w * h) as i64 / 2, "{w}x{h} drew {drawn:?}");
+        }
+        assert_eq!(serials(&desk), before);
+        // One column less: the notes glide from where they were to their new places, and turning
+        // back halfway goes on from there.
+        let shown = |desk: &Desk| {
+            let i = desk.board.order[3];
+            let (x, y) = desk.board.corner(3);
+            let (dx, dy) = desk.board.views[i].on_the_way(desk.now);
+            (x + dx, y + dy)
+        };
+        let at = shown(&desk);
+        desk.board.resize((700, 700), 1.0);
+        assert_eq!(desk.board.places.columns, 2);
+        assert_eq!(shown(&desk), at);
+        desk.wait(60);
+        desk.size = (700, 700);
+        desk.draw(1);
+        let halfway = shown(&desk);
+        assert_ne!(halfway, at);
+        desk.board.resize((1060, 700), 1.0);
+        assert_eq!(shown(&desk), halfway);
+        desk.size = (1060, 700);
+        desk.wait(300);
+        desk.draw(1);
+        assert_eq!(shown(&desk), at);
+    }
+
+    #[test]
     fn any_size_can_be_drawn() {
         let mut desk = desk("sizes");
         desk.press(text("eggs"));
         for size in [(1, 1), (60, 40), (200, 2000), (420, 380), (3000, 90)] {
             for scale in [0.5, 1.0, 3.0] {
-                desk.size = size;
+                (desk.size, desk.stride) = (size, size.0);
                 desk.pixels = vec![0; (size.0 * size.1) as usize];
                 desk.board.resize(size, scale);
                 desk.draw(0);
@@ -3150,6 +3446,41 @@ mod tests {
 
     /// Draws the board to files, to look at, and says how long everything takes:
     /// `BOARD_PNG=<folder> cargo test --release -- --ignored --nocapture draw_to_files`
+    /// How long a frame takes while the edges are pulled, on a large screen.
+    /// `cargo test --release -- --ignored --nocapture resizing_times`
+    #[test]
+    #[ignore = "measures"]
+    fn resizing_times() {
+        const SCREEN: (u32, u32) = (2560, 1500);
+        for count in [12, 500] {
+            let names: Vec<String> = (0..count).map(|i| format!("{i}.md")).collect();
+            let notes = names.iter().zip(NOTES.iter().cycle());
+            let notes: Vec<(&str, &str)> = notes.map(|(n, note)| (n.as_str(), note.1)).collect();
+            for (what, wide, high) in [("side", 1, 0), ("bottom", 0, 1), ("corner", 1, 1)] {
+                let mut desk = Desk::new("times", &notes, SCREEN, 1.25);
+                desk.draw(0);
+                let mut times = Vec::new();
+                for step in 0..480 {
+                    // There and back, quickly, on a screen that shows 240 pictures a second.
+                    let far = (step as f32 / 240.0 * std::f32::consts::TAU).cos() * 0.5 + 0.5;
+                    let cut =
+                        |full: u32, on: u32| full - on * ((1.0 - far) * full as f32 * 0.6) as u32;
+                    desk.size = (cut(SCREEN.0, wide), cut(SCREEN.1, high));
+                    desk.wait(4);
+                    let at = Instant::now();
+                    desk.board.resize(desk.size, 1.25);
+                    desk.draw(1);
+                    times.push(at.elapsed());
+                }
+                times.sort();
+                println!(
+                    "{count} notes, {what}: median {:?}, 95 % under {:?}, slowest {:?}",
+                    times[240], times[456], times[479]
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "writes pictures to look at"]
     fn draw_to_files() {

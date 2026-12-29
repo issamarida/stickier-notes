@@ -8,7 +8,8 @@ use crate::board::{Ask, Board, Next, Press, Spot, pins_path, with_command};
 use crate::errands::{Errands, Messenger, News, Then};
 use crate::instance::{self, Instance, Lock, Request};
 use crate::render::Canvas;
-use crate::{fonts, ink, storage};
+use crate::span::Chosen;
+use crate::{fonts, ink, layout, storage};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -23,7 +24,7 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 const SIZE: (f64, f64) = (1180.0, 760.0);
 const MIN_SIZE: (f64, f64) = (420.0, 380.0);
 /// How wide the edge is that resizes the window, in logical pixels.
-const EDGE: f64 = 6.0;
+const EDGE: f64 = 12.0;
 /// The frame is wider at the top on macOS, for the window's buttons.
 const TOP: f32 = if cfg!(target_os = "macos") {
     28.0
@@ -51,6 +52,8 @@ struct Shown {
     pressed: Option<Spot>,
     focused: bool,
     input_at: Option<Instant>,
+    /// The size it opened with, in logical pixels.
+    opened: LogicalSize<f64>,
 }
 
 /// Shows the board until it is closed, and returns the exit code. When a board is open already,
@@ -102,6 +105,7 @@ fn window(started: Instant, measure: bool, dir: PathBuf, lock: Option<Lock>) -> 
         first_frame_done: false,
     };
     let result = event_loop.run_app(&mut app);
+    app.keep_size();
     app.shown = None;
     app.errands.finish(lock);
     match result {
@@ -128,8 +132,17 @@ impl App {
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next());
         let fits = monitor.map(|m| m.size().to_logical::<f64>(m.scale_factor()));
-        let size = fits.filter(|s| s.width > MIN_SIZE.0).map_or(SIZE, |s| {
-            (SIZE.0.min(s.width * 0.94), SIZE.1.min(s.height * 0.86))
+        let chosen = Chosen::load(&layout::state_file(&self.dir, "board")).window;
+        let chosen = chosen.map(|(w, h)| (w as f64, h as f64));
+        let (w, h) = chosen.unwrap_or(SIZE);
+        let size = fits.filter(|s| s.width > MIN_SIZE.0).map_or((w, h), |s| {
+            // Large, but clearly a window, unless someone made it larger than that.
+            let most = if chosen.is_some() {
+                (1.0, 1.0)
+            } else {
+                (0.94, 0.86)
+            };
+            (w.min(s.width * most.0), h.min(s.height * most.1))
         });
         let attributes = Window::default_attributes()
             .with_title("Stickier Notes board")
@@ -161,11 +174,12 @@ impl App {
         let context = softbuffer::Context::new(window.clone()).expect("no drawing context");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("no surface");
         let size = window.inner_size();
+        let scale = window.scale_factor();
         let board = Board::new(
             self.dir.clone(),
             pins_path(&self.dir),
             fonts::bundled(),
-            window.scale_factor() as f32,
+            scale as f32,
             (size.width, size.height),
             TOP,
         );
@@ -178,7 +192,25 @@ impl App {
             pressed: None,
             focused: false,
             input_at: None,
+            opened: size.to_logical(scale),
         })
+    }
+
+    /// Remembers how large someone made the window.
+    fn keep_size(&self) {
+        let Some(shown) = &self.shown else { return };
+        let window = &shown.window;
+        let size: LogicalSize<f64> = window.inner_size().to_logical(window.scale_factor());
+        let same = (size.width - shown.opened.width).abs() < 2.0
+            && (size.height - shown.opened.height).abs() < 2.0;
+        // A window the desktop fills the screen with has no size of its own.
+        if same || window.is_maximized() || window.fullscreen().is_some() || size.width < 1.0 {
+            return;
+        }
+        let path = layout::state_file(&self.dir, "board");
+        let mut chosen = Chosen::load(&path);
+        chosen.window = Some((size.width as f32, size.height as f32));
+        shown.board.keep(path, chosen.text().into_bytes());
     }
 
     /// Does what the board asked for.
@@ -204,11 +236,7 @@ impl App {
         let age = frame.age();
         let started = Instant::now();
         let drawn = shown.board.draw(
-            &mut Canvas {
-                pixels: &mut frame,
-                width: size.width,
-                height: size.height,
-            },
+            &mut Canvas::new(&mut frame, size.width, size.height),
             age,
             started,
         );

@@ -5,10 +5,13 @@
 
 use cosmic_text::Color;
 
+/// A picture to draw on, which may be a part of a larger one.
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u32],
     pub width: u32,
     pub height: u32,
+    /// How many pixels further the next row starts.
+    pub stride: u32,
 }
 
 /// A rectangle that drawing is limited to.
@@ -24,7 +27,16 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }
 
-impl Canvas<'_> {
+impl<'a> Canvas<'a> {
+    pub fn new(pixels: &'a mut [u32], width: u32, height: u32) -> Self {
+        Self {
+            pixels,
+            width,
+            height,
+            stride: width,
+        }
+    }
+
     pub fn full(&self) -> Clip {
         Clip {
             x0: 0,
@@ -35,7 +47,9 @@ impl Canvas<'_> {
     }
 
     pub fn fill(&mut self, color: u32) {
-        self.pixels.fill(color);
+        let full = self.full();
+        let color = Color::rgb((color >> 16) as u8, (color >> 8) as u8, color as u8);
+        self.blend_rect(0, 0, self.width, self.height, color, full);
     }
 
     /// Paints `color` over the rectangle, blending by its alpha, within `clip`.
@@ -52,7 +66,7 @@ impl Canvas<'_> {
             return;
         }
         let src = rgb(color.r(), color.g(), color.b());
-        let stride = self.width as usize;
+        let stride = self.stride as usize;
         for row in y0..y1 {
             let line = &mut self.pixels[row as usize * stride..][x0 as usize..x1 as usize];
             if alpha == 255 {
@@ -95,7 +109,7 @@ impl Canvas<'_> {
         let (cx, cy) = (x + w / 2.0, y + h / 2.0);
         let (hx, hy) = (w / 2.0 - r, h / 2.0 - r);
         let src = rgb(color.r(), color.g(), color.b());
-        let stride = self.width as usize;
+        let stride = self.stride as usize;
         for row in y0.max(0)..y1 {
             for col in x0.max(0)..x1 {
                 // Signed distance from the pixel's centre to the shape's edge.
@@ -132,11 +146,7 @@ mod tests {
     #[test]
     fn opaque_and_half_transparent_rectangles() {
         let mut pixels = vec![rgb(255, 255, 255); 4 * 4];
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: 4,
-            height: 4,
-        };
+        let mut canvas = Canvas::new(&mut pixels, 4, 4);
         let clip = canvas.full();
         canvas.blend_rect(0, 0, 2, 2, Color::rgba(0, 0, 0, 255), clip);
         canvas.blend_rect(2, 2, 9, 9, Color::rgba(0, 0, 0, 128), clip);
@@ -148,11 +158,7 @@ mod tests {
     #[test]
     fn a_circle_fills_its_middle_and_not_its_corners() {
         let mut pixels = vec![rgb(255, 255, 255); 20 * 20];
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: 20,
-            height: 20,
-        };
+        let mut canvas = Canvas::new(&mut pixels, 20, 20);
         let clip = canvas.full();
         canvas.round_rect(0.0, 0.0, 20.0, 20.0, 10.0, Color::rgb(0, 0, 0), clip);
         assert_eq!(pixels[10 * 20 + 10], rgb(0, 0, 0));
@@ -160,13 +166,28 @@ mod tests {
     }
 
     #[test]
+    fn drawing_on_a_part_leaves_the_rest_alone() {
+        let mut pixels = vec![7; 10 * 6];
+        // Three by two pixels, from (4, 3).
+        let mut canvas = Canvas {
+            pixels: &mut pixels[34..],
+            width: 3,
+            height: 2,
+            stride: 10,
+        };
+        canvas.fill(1);
+        let clip = canvas.full();
+        canvas.blend_rect(-9, -9, 99, 99, Color::rgb(0, 0, 2), clip);
+        for (i, &p) in pixels.iter().enumerate() {
+            let inside = (4..7).contains(&(i % 10)) && (3..5).contains(&(i / 10));
+            assert_eq!(p, if inside { 2 } else { 7 }, "at {i}");
+        }
+    }
+
+    #[test]
     fn drawing_outside_the_clip_does_nothing() {
         let mut pixels = vec![0; 4 * 4];
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: 4,
-            height: 4,
-        };
+        let mut canvas = Canvas::new(&mut pixels, 4, 4);
         let clip = Clip {
             x0: 0,
             y0: 2,

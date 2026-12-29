@@ -2,11 +2,10 @@
 //! back, the clipboard, and the slow things that run beside it. The window (`board_window`) and
 //! the board that drops down (`drop_down`) share this.
 
-use crate::board::{Ask, Board};
+use crate::board::{Artist, Ask, Board};
 use crate::instance::{self, Call, Request};
 use crate::trash::{self, Fallen};
 use crate::{cli, fonts, motion, storage};
-use cosmic_text::FontSystem;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -16,7 +15,7 @@ use winit::event_loop::EventLoopProxy;
 
 /// What happened beside the board.
 pub enum News {
-    SystemFonts(Box<FontSystem>),
+    SystemFonts(Box<Artist>),
     LessMotion,
     /// The board was asked for again.
     Show(Sender<bool>),
@@ -161,8 +160,9 @@ impl Errands {
     pub fn fetch_fonts(&mut self, board: &Board) {
         if board.wants_system_fonts() && !std::mem::replace(&mut self.fonts_asked, true) {
             let messenger = self.messenger.clone();
+            let practice = board.practice();
             fonts::load_system_in_background(move |fonts| {
-                messenger.tell(News::SystemFonts(Box::new(fonts)));
+                messenger.tell(News::SystemFonts(Box::new(practice(fonts))));
             });
         }
     }
