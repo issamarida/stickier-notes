@@ -4,7 +4,7 @@
 //! It is a separate, short-lived process, so nothing of it stays in memory while it is closed.
 //! Notes open in the app: the board asks the running copy, or starts one.
 
-use crate::board::{Ask, Board, Next, Press, Spot, pins_path, with_command};
+use crate::board::{Ask, Board, Cursor, Kept, Next, Press, Spot, with_command};
 use crate::errands::{Errands, Messenger, News, Then};
 use crate::instance::{self, Instance, Lock, Request};
 use crate::render::Canvas;
@@ -105,6 +105,9 @@ fn window(started: Instant, measure: bool, dir: PathBuf, lock: Option<Lock>) -> 
         first_frame_done: false,
     };
     let result = event_loop.run_app(&mut app);
+    if let Some(shown) = &mut app.shown {
+        shown.board.let_go(Instant::now());
+    }
     app.keep_size();
     app.shown = None;
     app.errands.finish(lock);
@@ -177,7 +180,7 @@ impl App {
         let scale = window.scale_factor();
         let board = Board::new(
             self.dir.clone(),
-            pins_path(&self.dir),
+            Kept::of(&self.dir),
             fonts::bundled(),
             scale as f32,
             (size.width, size.height),
@@ -319,6 +322,14 @@ impl App {
                 return;
             }
             shown.pressed = Some(spot);
+            shown.board.hold(at, now);
+            return;
+        }
+        if shown.board.let_go(now) {
+            shown.pressed = None;
+            shown.board.point(Some(at));
+            shown.window.set_cursor(shown.cursor());
+            shown.window.request_redraw();
             return;
         }
         // A click counts when it is let go where it began.
@@ -358,12 +369,20 @@ impl Shown {
     }
 
     fn cursor(&self) -> CursorIcon {
-        if let Some(edge) = self.edge() {
+        if let Some(edge) = self.edge().filter(|_| !self.board.holds()) {
             return edge.into();
         }
-        match self.board.spot((self.mouse.x as f32, self.mouse.y as f32)) {
-            Spot::Frame | Spot::Wall => CursorIcon::Default,
-            _ => CursorIcon::Pointer,
+        match self
+            .board
+            .cursor((self.mouse.x as f32, self.mouse.y as f32))
+        {
+            Cursor::Arrow => CursorIcon::Default,
+            Cursor::Hand => CursorIcon::Pointer,
+            Cursor::Grab => CursorIcon::Grabbing,
+            Cursor::Side => CursorIcon::EwResize,
+            Cursor::Down => CursorIcon::NsResize,
+            Cursor::Falling => CursorIcon::NwseResize,
+            Cursor::Rising => CursorIcon::NeswResize,
         }
     }
 }
@@ -460,6 +479,7 @@ impl ApplicationHandler<News> for App {
             }
             WindowEvent::CursorLeft { .. } => {
                 shown.pressed = None;
+                shown.board.let_go(now);
                 shown.board.point(None);
                 shown.window.request_redraw();
             }

@@ -60,10 +60,15 @@ pub struct Pen {
 impl Pen {
     /// Starts a drawing that stays within this box.
     pub fn start(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
-        self.x = x0.floor() as i32 - 1;
-        self.y = y0.floor() as i32 - 1;
-        self.w = (x1.ceil() as i32 + 1 - self.x).max(1) as usize;
-        self.h = (y1.ceil() as i32 + 1 - self.y).max(1) as usize;
+        let (x0, y0) = (x0.floor() as i32 - 1, y0.floor() as i32 - 1);
+        self.start_box(x0, y0, x1.ceil() as i32 + 1, y1.ceil() as i32 + 1);
+    }
+
+    /// Starts a drawing of which only what is in this box is wanted.
+    fn start_box(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        (self.x, self.y) = (x0, y0);
+        self.w = (x1 - x0).max(1) as usize;
+        self.h = (y1 - y0).max(1) as usize;
         self.cover.clear();
         self.cover.resize((self.w + 2) * self.h, 0.0);
     }
@@ -119,12 +124,37 @@ impl Pen {
     /// Adds one edge to the running sums (the method of the font-rs rasterizer): each row holds
     /// the change in cover from the pixel before.
     fn edge(&mut self, a: Point, b: Point) {
-        let inside = |p: Point| {
-            (
-                (p.0 - self.x as f32).clamp(0.0, self.w as f32),
-                (p.1 - self.y as f32).clamp(0.0, self.h as f32),
-            )
+        let (w, h) = (self.w as f32, self.h as f32);
+        let from = |p: Point| (p.0 - self.x as f32, p.1 - self.y as f32);
+        let (mut a, mut b) = (from(a), from(b));
+        // What is above or below the box doesn't matter to it.
+        let at_y = |y: f32| (a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1), y);
+        let cut = |p: Point| match p.1 {
+            y if y < 0.0 => at_y(0.0),
+            y if y > h => at_y(h),
+            _ => p,
         };
+        if a.1 == b.1 || a.1.max(b.1) <= 0.0 || a.1.min(b.1) >= h {
+            return;
+        }
+        (a, b) = (cut(a), cut(b));
+        // What is left of it covers whole rows, as if it were at its left side.
+        let mut last = a;
+        let sides = if a.0 < b.0 { [0.0, w] } else { [w, 0.0] };
+        for x in sides {
+            if (a.0 < x) != (b.0 < x) && a.0 != x && b.0 != x {
+                let at = (x, a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0));
+                self.piece(last, at);
+                last = at;
+            }
+        }
+        self.piece(last, b);
+    }
+
+    /// Adds a part of an edge that doesn't cross the sides of the box.
+    fn piece(&mut self, a: Point, b: Point) {
+        let (w, h) = (self.w as f32, self.h as f32);
+        let inside = |p: Point| (p.0.clamp(0.0, w), p.1.clamp(0.0, h));
         let (a, b) = (inside(a), inside(b));
         if a.1 == b.1 {
             return;
@@ -399,9 +429,10 @@ pub struct Paper {
 pub const STRIP: f32 = 24.0;
 
 impl Paper {
-    pub fn new(x: f32, y: f32, side: f32, scale: f32, color: u32, seed: u32) -> Self {
+    /// The paper of a note of size `(w, h)` with its corner at `(x, y)`.
+    pub fn new((x, y): Point, (w, h): Point, scale: f32, color: u32, seed: u32) -> Self {
         let off = |i| wobble(i, seed) * 2.6 * scale;
-        let (r, b) = (x + side, y + side);
+        let (r, b) = (x + w, y + h);
         let tl = (x + 2.0 * scale + off(0), y + off(1));
         let tr = (r - 1.0 * scale + off(2), y + off(3) * 0.7);
         let br = (r + off(4) * 0.6, b + off(5) * 0.5);
@@ -409,14 +440,8 @@ impl Paper {
         let between = |a: Point, b: Point, t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
         // The bottom-right corner curls up: the paper ends on a slant from `low` to `high`, and
         // the corner itself is folded over to `tip`.
-        let low = (
-            br.0 - 46.0 * scale,
-            br.1 + (bl.1 - br.1) * 46.0 * scale / side,
-        );
-        let high = (
-            br.0 + (tr.0 - br.0) * 42.0 * scale / side,
-            br.1 - 42.0 * scale,
-        );
+        let low = (br.0 - 46.0 * scale, br.1 + (bl.1 - br.1) * 46.0 * scale / w);
+        let high = (br.0 + (tr.0 - br.0) * 42.0 * scale / h, br.1 - 42.0 * scale);
         let tip = (br.0 - 31.0 * scale, br.1 - 35.0 * scale);
         let bow = |a: Point, b: Point, i| {
             let m = between(a, b, 0.5);
@@ -427,13 +452,13 @@ impl Paper {
         curve(&mut outline, tr, bow(tr, br, 10), br, 8);
         curve(&mut outline, br, bow(br, bl, 12), bl, 8);
         curve(&mut outline, bl, bow(bl, tl, 14), tl, 8);
-        let down = STRIP * scale / side;
+        let down = STRIP * scale / h;
         let strip = vec![
             tl,
             bow(tl, tr, 8),
             tr,
-            between(tr, br, down + off(16) / side),
-            between(tl, bl, down + off(17) / side),
+            between(tr, br, down + off(16) / h),
+            between(tl, bl, down + off(17) / h),
         ];
         let mut shade = Vec::with_capacity(12);
         let fold = between(low, high, 0.5);
@@ -457,10 +482,50 @@ impl Paper {
         }
     }
 
-    /// The sheet with its glued strip. The note's text goes on top of this.
-    pub fn draw(&self, pen: &mut Pen, canvas: &mut Canvas, clip: Clip) {
-        let s = self.scale;
-        pen.fill(canvas, clip, &self.outline, self.color);
+    /// The sheet on the bare board. The note's text goes on top of this.
+    pub fn draw(&self, pen: &mut Pen, canvas: &mut Canvas) {
+        let Clip { x1: w, y1: h, .. } = canvas.full();
+        let sides = self.outline.as_chunks::<9>().0;
+        let most = |side: usize, pick: fn(&Point) -> f32| {
+            sides[side].iter().map(pick).fold(f32::MIN, f32::max).ceil() as i32 + 1
+        };
+        let least = |side: usize, pick: fn(&Point) -> f32| {
+            sides[side].iter().map(pick).fold(f32::MAX, f32::min) as i32 - 1
+        };
+        // Everything well within the outline is plain paper. Only the rest needs care.
+        let x0 = most(3, |p| p.0).clamp(0, w);
+        let x1 = least(1, |p| p.0).clamp(x0, w);
+        let y0 = most(0, |p| p.1).clamp(0, h);
+        let y1 = least(2, |p| p.1).clamp(y0, h);
+        let rows = canvas.pixels.chunks_mut(canvas.stride as usize);
+        for (y, row) in rows.enumerate().take(h as usize) {
+            let row = &mut row[..w as usize];
+            if (y0..y1).contains(&(y as i32)) {
+                row[..x0 as usize].fill(BOARD);
+                row[x0 as usize..x1 as usize].fill(self.color);
+                row[x1 as usize..].fill(BOARD);
+            } else {
+                row.fill(BOARD);
+            }
+        }
+        for (x0, y0, x1, y1) in [
+            (0, 0, w, y0),
+            (0, y1, w, h),
+            (0, y0, x0, y1),
+            (x1, y0, w, y1),
+        ] {
+            if x0 < x1 && y0 < y1 {
+                pen.start_box(x0, y0, x1, y1);
+                pen.shape(&self.outline);
+                pen.paint_flat(canvas, Clip { x0, y0, x1, y1 }, self.color);
+            }
+        }
+        self.draw_strip(pen, canvas);
+    }
+
+    /// The strip of glue along the top.
+    fn draw_strip(&self, pen: &mut Pen, canvas: &mut Canvas) {
+        let (s, clip) = (self.scale, canvas.full());
         pen.fill(canvas, clip, &self.strip, mix(self.color, INK, 0.10));
         let look = Hatch {
             color: mix(self.color, INK, 0.72),
@@ -690,10 +755,10 @@ pub struct Fall {
 }
 
 impl Fall {
-    /// The box that a drawing `side` pixels wide stays within.
-    pub fn place(&self, side: i32) -> (i32, i32, i32, i32) {
+    /// The box that a drawing of this size stays within.
+    pub fn place(&self, (w, h): (i32, i32)) -> (i32, i32, i32, i32) {
         let (sin, cos) = self.turn.sin_cos();
-        let reach = side as f32 / 2.0 * self.size * (sin.abs() + cos.abs() + 0.3 * self.limp);
+        let reach = w.max(h) as f32 / 2.0 * self.size * (sin.abs() + cos.abs() + 0.3 * self.limp);
         (
             (self.x - reach) as i32 - 1,
             (self.y - reach) as i32 - 1,
@@ -703,10 +768,10 @@ impl Fall {
     }
 }
 
-/// Draws a finished drawing of a note, `side` pixels wide and high, as it falls. What is board
+/// Draws a finished drawing of a note, `w` pixels wide and `h` high, as it falls. What is board
 /// in the drawing stays clear.
-pub fn limp_note(canvas: &mut Canvas, clip: Clip, pixels: &[u32], side: i32, fall: Fall) {
-    let (x0, y0, x1, y1) = fall.place(side);
+pub fn limp_note(canvas: &mut Canvas, clip: Clip, pixels: &[u32], (w, h): (i32, i32), fall: Fall) {
+    let (x0, y0, x1, y1) = fall.place((w, h));
     let (x0, y0) = (x0.max(clip.x0).max(0), y0.max(clip.y0).max(0));
     let (x1, y1) = (
         x1.min(clip.x1).min(canvas.width as i32),
@@ -716,14 +781,15 @@ pub fn limp_note(canvas: &mut Canvas, clip: Clip, pixels: &[u32], side: i32, fal
         return;
     }
     let (sin, cos) = fall.turn.sin_cos();
-    let (half, last) = (side as f32 / 2.0, (side - 1) as f32);
+    let (across_half, down_half) = (w as f32 / 2.0, h as f32 / 2.0);
+    let (right, bottom) = ((w - 1) as f32, (h - 1) as f32);
     // The folds, by how far to the right: how much lower the paper hangs, and how dark it is.
-    let wave = std::f32::consts::TAU * 1.1 / side as f32;
-    let folds: Vec<(f32, f32)> = (0..side)
+    let wave = std::f32::consts::TAU * 1.1 / w as f32;
+    let folds: Vec<(f32, f32)> = (0..w)
         .map(|u| {
             let (rise, slope) = (u as f32 * wave + 0.7).sin_cos();
             (
-                rise * fall.limp * side as f32 * 0.09,
+                rise * fall.limp * h as f32 * 0.09,
                 slope.max(0.0) * fall.limp * 70.0,
             )
         })
@@ -733,27 +799,27 @@ pub fn limp_note(canvas: &mut Canvas, clip: Clip, pixels: &[u32], side: i32, fal
         let row = &mut canvas.pixels[(y * canvas.stride as i32) as usize..];
         let row = &mut row[x0 as usize..x1 as usize];
         let (dx, dy) = (x0 as f32 + 0.5 - fall.x, y as f32 + 0.5 - fall.y);
-        let left = dx * across + dy * down + half - 0.5;
-        let top = dy * across - dx * down + half - 0.5;
+        let left = dx * across + dy * down + across_half - 0.5;
+        let top = dy * across - dx * down + down_half - 0.5;
         for (i, px) in row.iter_mut().enumerate() {
             let u = left + i as f32 * across;
-            if !(0.0..last).contains(&u) {
+            if !(0.0..right).contains(&u) {
                 continue;
             }
             let v = top - i as f32 * down;
             // The lower a part is, the more it hangs in folds.
-            let low = (v / side as f32).clamp(0.0, 1.0);
+            let low = (v / h as f32).clamp(0.0, 1.0);
             let (rise, dark) = folds[u as usize];
             let v = v + rise * low * low;
-            if !(0.0..last).contains(&v) {
+            if !(0.0..bottom).contains(&v) {
                 continue;
             }
-            let at = (v as i32 * side + u as i32) as usize;
+            let at = (v as i32 * w + u as i32) as usize;
             let four = [
                 pixels[at],
                 pixels[at + 1],
-                pixels[at + side as usize],
-                pixels[at + side as usize + 1],
+                pixels[at + w as usize],
+                pixels[at + w as usize + 1],
             ];
             // The folds that turn away are a little darker.
             let shade = 256 - (dark * low) as u32;
@@ -1134,6 +1200,38 @@ mod tests {
         assert_eq!(pixels, other);
     }
 
+    #[test]
+    fn paper_is_the_same_drawn_fast() {
+        let mut pen = Pen::default();
+        for (n, scale) in [1.0, 1.25, 1.5, 2.0]
+            .into_iter()
+            .cycle()
+            .take(24)
+            .enumerate()
+        {
+            let at = 14.0 * scale;
+            let size = (
+                [150.0, 233.0, 900.0][n % 3] * scale,
+                (120.0 + 31.0 * n as f32) * scale,
+            );
+            let (w, h) = ((size.0 + 2.0 * at) as usize, (size.1 + 2.0 * at) as usize);
+            let paper = Paper::new((at, at), size, scale, 0xff_f39e, n as u32);
+            let mut slow = vec![BOARD; w * h];
+            let mut c = canvas(&mut slow, w as u32);
+            let full = c.full();
+            pen.fill(&mut c, full, &paper.outline, paper.color);
+            paper.draw_strip(&mut pen, &mut c);
+            // Whatever was there before.
+            let mut fast = vec![0x12_3456; w * h];
+            paper.draw(&mut pen, &mut canvas(&mut fast, w as u32));
+            for (i, (a, b)) in slow.iter().zip(&fast).enumerate() {
+                let off = |shift: u32| ((a >> shift) & 0xff).abs_diff((b >> shift) & 0xff);
+                let off = off(0).max(off(8)).max(off(16));
+                assert!(off <= 4, "{n}: {},{} {a:x} {b:x}", i % w, i / w);
+            }
+        }
+    }
+
     /// The rows that are drawn at once must look as if drawn pixel by pixel.
     #[test]
     fn the_empty_board_is_the_same_drawn_fast() {
@@ -1170,8 +1268,7 @@ mod tests {
             y1: 20,
         };
         let mut pen = Pen::default();
-        let paper = Paper::new(-60.0, -30.0, 90.0, 1.0, 0xfff39e, 4);
-        paper.draw(&mut pen, &mut c, clip);
+        let paper = Paper::new((-60.0, -30.0), (90.0, 90.0), 1.0, 0xfff39e, 4);
         paper.finish(&mut pen, &mut c, clip);
         pin(&mut pen, &mut c, clip, (2.0, 1.0), 2.0);
         pen.chalk_box(&mut c, clip, [-9.0, -9.0, 90.0, 90.0], 1.0, CHALK);

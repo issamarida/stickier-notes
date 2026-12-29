@@ -27,6 +27,7 @@ mod span;
 mod storage;
 mod toolbar;
 mod trash;
+mod wall;
 mod widget;
 
 use closing::{CloseStep, Closing, QuitStep};

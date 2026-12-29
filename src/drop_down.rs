@@ -12,7 +12,7 @@
 //! Sliding draws nothing. The board is drawn once, and each frame only shows more of it: the
 //! desktop's graphics card does the rest. When nothing moves, this sleeps in `poll`.
 
-use crate::board::{Ask, Board, Clip4, Next, Press, Spot, pins_path};
+use crate::board::{Ask, Board, Clip4, Cursor, Kept, Next, Press, Spot};
 use crate::errands::{Errands, Messenger, News, Then};
 use crate::instance::Lock;
 use crate::keyboard::Keyboard;
@@ -261,10 +261,11 @@ impl Desk {
         let (_, screen) = self.screen.unwrap_or((0, 800));
         let most = ((screen as f32 * TALLEST) as u32).max(1);
         let height = (wanted * 120).div_ceil(self.scale).clamp(1, most);
-        (1..=height)
-            .rev()
-            .take(120)
-            .find(|h| (h * self.scale).is_multiple_of(120))
+        // Rather a little higher: a little too low, and it would have to scroll.
+        let whole = |h: &u32| (h * self.scale).is_multiple_of(120);
+        (height..=most.min(height + 120))
+            .find(whole)
+            .or_else(|| (1..=height).rev().take(120).find(whole))
             .unwrap_or(height)
     }
 
@@ -671,7 +672,7 @@ impl DropDown {
         board_window::listen(lock, &messenger);
         let board = Board::new(
             dir.to_path_buf(),
-            pins_path(dir),
+            Kept::of(dir),
             fonts::bundled(),
             desk.factor(),
             (desk.pixels(screen.0), 1),
@@ -941,13 +942,14 @@ impl DropDown {
             }
             changed = self.draw(i);
             self.stale = false;
-            if self.timing && resizes {
+            if self.timing && (resizes || self.board.holds()) {
                 self.pulled.draws.push(before.elapsed());
                 let last = self.pulled.last.replace(now);
                 self.pulled.gaps.extend(last.map(|last| now - last));
             }
         }
-        if self.grab.is_none() && self.settle.is_none() && self.span == self.goal {
+        let held = self.grab.is_some() || self.board.holds();
+        if !held && self.settle.is_none() && self.span == self.goal {
             self.pulled.tell();
         }
 
@@ -1050,8 +1052,9 @@ impl DropDown {
         if !self.timing {
             return;
         }
-        // While an edge is pulled there is always something new; `Pulled` counts that.
-        if let Some(at) = self.input_at.take().filter(|_| self.grab.is_none()) {
+        // While something is pulled there is always something new; `Pulled` counts that.
+        let held = self.grab.is_some() || self.board.holds();
+        if let Some(at) = self.input_at.take().filter(|_| !held) {
             eprintln!("input to screen: {:?}", at.elapsed());
         }
         if self.slide.over(now) {
@@ -1074,8 +1077,9 @@ impl DropDown {
         if !self.slide.down {
             return;
         }
-        self.let_go(desk);
         let now = Instant::now();
+        self.let_go(desk);
+        self.board.let_go(now);
         let from = if self.board.calm {
             0.0
         } else {
@@ -1206,6 +1210,7 @@ impl DropDown {
                 if at.is_none() {
                     // Such as when the screen locks: an edge stays where it was pulled to.
                     self.let_go(desk);
+                    self.board.let_go(now);
                     self.pressed = None;
                     self.cursor = None;
                     self.at_edge = false;
@@ -1217,7 +1222,10 @@ impl DropDown {
                     return Ok(());
                 }
                 self.on_board = self.pointer.and_then(|at| self.place_on_board(desk, at));
-                self.board.point(self.on_board);
+                // A note in someone's hand follows it past the edges of the board too.
+                let beside = self.pointer.filter(|_| self.board.holds());
+                let beside = beside.map(|at| self.on_the_picture(desk, at));
+                self.board.point(self.on_board.or(beside));
                 self.point_cursor(desk);
             }
             Input::Button(button, true) => {
@@ -1227,13 +1235,15 @@ impl DropDown {
                     (None, None) => self.close(desk),
                     (None, Some(at)) if button == LEFT => {
                         self.pressed = Some(self.board.spot(at));
+                        self.board.hold(at, now);
                     }
                     _ => {}
                 }
             }
             Input::Button(LEFT, false) => {
-                if self.grab.is_some() {
+                if self.board.let_go(now) || self.grab.is_some() {
                     self.let_go(desk);
+                    self.pressed = None;
                     self.on_board = self.pointer.and_then(|at| self.place_on_board(desk, at));
                     self.board.point(self.on_board);
                     self.point_cursor(desk);
@@ -1339,17 +1349,24 @@ impl DropDown {
 
     fn point_cursor(&mut self, desk: &Desk) {
         let edge = self.grab.as_ref().map(|grab| grab.edge);
-        let edge = edge.or_else(|| self.handle(desk).map(|(edge, _)| edge));
+        let free = !self.board.holds();
+        let edge = edge.or_else(|| self.handle(desk).filter(|_| free).map(|(edge, _)| edge));
         self.at_edge = edge.is_some();
-        let shape = match (edge, self.on_board.map(|at| self.board.spot(at))) {
+        let at = self.on_board.or(self.pointer.filter(|_| !free));
+        let shape = match (edge, at.map(|at| self.board.cursor(at))) {
             (Some(edge), _) => match (edge.left, edge.right, edge.bottom) {
                 (true, _, true) => Shape::NeswResize,
                 (_, true, true) => Shape::NwseResize,
                 (_, _, true) => Shape::NsResize,
                 _ => Shape::EwResize,
             },
-            (_, None | Some(Spot::Frame | Spot::Wall)) => Shape::Default,
-            _ => Shape::Pointer,
+            (_, None | Some(Cursor::Arrow)) => Shape::Default,
+            (_, Some(Cursor::Hand)) => Shape::Pointer,
+            (_, Some(Cursor::Grab)) => Shape::Grabbing,
+            (_, Some(Cursor::Side)) => Shape::EwResize,
+            (_, Some(Cursor::Down)) => Shape::NsResize,
+            (_, Some(Cursor::Falling)) => Shape::NwseResize,
+            (_, Some(Cursor::Rising)) => Shape::NeswResize,
         };
         if self.pointer.is_some() && self.cursor.replace(shape) != Some(shape) {
             desk.set_shape(shape);

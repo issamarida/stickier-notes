@@ -50,6 +50,10 @@ and macOS.
 - **Pull any edge or corner of the frame** to make the board as wide and as high as you like. It
   opens that way the next time. A double click on the frame gives it its own size back, and Escape
   while you pull undoes the pull. The size is kept on this computer only.
+- **Pull a note by its curled corner**, or by any edge, to make it as large or as small as you
+  like. Drag a note by its paper to put it somewhere else. It stays where you leave it, and the
+  others make room. Two clicks on an edge put it back in line, and Escape while you pull undoes
+  the pull. Sizes and places are kept on this computer only, not in the notes' files.
 - The arrow keys go from note to note. Escape clears the search, then closes the board.
 
 The board only runs while it is open. It leaves out all movement if your system is set to show
