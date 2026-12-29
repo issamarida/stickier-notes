@@ -571,7 +571,9 @@ impl App {
             return;
         }
         self.saver.track(nw.path.clone(), expect);
-        nw.note = Note::new(&mut self.font_system, metrics(nw.scale), &text);
+        nw.note = nw
+            .note
+            .reopened(&mut self.font_system, metrics(nw.scale), &text);
         nw.saved_revision = nw.note.revision();
         nw.resize_text_area();
         nw.window.request_redraw();
