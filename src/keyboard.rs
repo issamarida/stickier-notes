@@ -2,7 +2,7 @@
 //! which only says which key was pressed. The system's libxkbcommon knows the person's layout,
 //! dead keys and compose sequences. winit loads the same library for the note windows.
 
-use crate::board::{Press, with_command};
+use crate::board::{Mods, Press, with_command};
 use memmap2::MmapOptions;
 use std::ffi::{CString, OsStr, c_char};
 use std::fs::File;
@@ -107,6 +107,16 @@ impl Keyboard {
         }
     }
 
+    /// What is held down right now.
+    pub fn mods(&self) -> Mods {
+        let ctrl = self.holds(xkb::XKB_MOD_NAME_CTRL);
+        Mods {
+            shift: self.holds(xkb::XKB_MOD_NAME_SHIFT),
+            command: ctrl,
+            word: ctrl || self.holds(xkb::XKB_MOD_NAME_ALT),
+        }
+    }
+
     /// Whether holding the key down does it again and again.
     pub fn repeats(&self, key: u32) -> bool {
         match (self.lib, self.keymap) {
@@ -123,15 +133,14 @@ impl Keyboard {
         let (lib, state) = (self.lib?, self.state?);
         // SAFETY: `state` is live; an unknown key code gives no symbol.
         let symbol = unsafe { (lib.xkb_state_key_get_one_sym)(state.as_ptr(), key + 8) };
-        let ctrl = self.holds(xkb::XKB_MOD_NAME_CTRL);
-        let alt = self.holds(xkb::XKB_MOD_NAME_ALT);
-        if let Some(press) = named(symbol, ctrl || alt, self.holds(xkb::XKB_MOD_NAME_SHIFT)) {
+        let mods = self.mods();
+        if let Some(press) = named(symbol, mods.word) {
             return Some(press);
         }
-        if ctrl {
-            return with_command(letter(symbol, key)?);
+        if mods.command {
+            return with_command(letter(symbol, key)?, mods.shift);
         }
-        if alt || self.holds(xkb::XKB_MOD_NAME_LOGO) {
+        if mods.word || self.holds(xkb::XKB_MOD_NAME_LOGO) {
             return None;
         }
         let text = match self.compose(symbol) {
@@ -241,16 +250,14 @@ fn read(write: impl FnOnce(*mut c_char, usize) -> i32) -> String {
     String::from_utf8_lossy(&text[..long]).into_owned()
 }
 
-fn named(symbol: u32, word: bool, shift: bool) -> Option<Press> {
+fn named(symbol: u32, word: bool) -> Option<Press> {
     Some(match symbol {
         sym::BackSpace if word => Press::BackWord,
         sym::BackSpace => Press::Backspace,
         sym::Delete | sym::KP_Delete => Press::Delete,
         sym::Return | sym::KP_Enter => Press::Enter,
         sym::Escape => Press::Escape,
-        sym::ISO_Left_Tab => Press::Left,
-        sym::Tab if shift => Press::Left,
-        sym::Tab | sym::KP_Tab => Press::Right,
+        sym::Tab | sym::KP_Tab | sym::ISO_Left_Tab => Press::Tab,
         sym::Left | sym::KP_Left => Press::Left,
         sym::Right | sym::KP_Right => Press::Right,
         sym::Up | sym::KP_Up => Press::Up,
@@ -335,12 +342,19 @@ mod tests {
         assert_eq!(keys.press(42), None, "Shift alone");
         keys.set_modifiers(SHIFT, 0, 0, 0);
         assert_eq!(keys.press(30), text("A"));
-        assert_eq!(keys.press(15), Some(Press::Left), "Shift+Tab");
+        assert_eq!(keys.press(15), Some(Press::Tab));
+        assert!(keys.mods().shift && !keys.mods().command, "Shift+Tab");
         keys.set_modifiers(CTRL, 0, 0, 0);
         assert_eq!(keys.press(46), Some(Press::Copy));
         assert_eq!(keys.press(14), Some(Press::BackWord));
         assert_eq!(keys.press(17), Some(Press::Close));
-        assert_eq!(keys.press(30), None, "Ctrl+A does nothing");
+        assert_eq!(keys.press(30), Some(Press::SelectAll));
+        assert_eq!(keys.press(45), Some(Press::Cut));
+        assert_eq!(keys.press(37), None, "Ctrl+K does nothing");
+        assert!(keys.mods().command && keys.mods().word);
+        keys.set_modifiers(CTRL | SHIFT, 0, 0, 0);
+        assert_eq!(keys.press(44), Some(Press::Redo));
+        assert_eq!(keys.press(45), Some(Press::Strike));
         keys.set_modifiers(LOGO, 0, 0, 0);
         assert_eq!(keys.press(30), None);
         assert!(keys.repeats(30) && !keys.repeats(42));

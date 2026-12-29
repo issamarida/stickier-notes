@@ -54,6 +54,12 @@ impl Card {
             doc,
         }
     }
+
+    /// Gives the note another text.
+    pub fn rewrite(&mut self, doc: Doc) {
+        self.folded = fold(&doc.text);
+        self.doc = doc;
+    }
 }
 
 /// Every note in the notes folder `dir`, and how many files couldn't be read.

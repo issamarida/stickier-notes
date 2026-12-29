@@ -14,18 +14,21 @@ use crate::layout;
 use crate::note::Note;
 use crate::render::{Canvas, Clip};
 use crate::shelf::{self, Card, Shelf};
-use crate::storage::{self, Expect, Saver, Written};
+use crate::storage::{self, Expect, SaveResult, Saver, Written};
 use crate::toolbar;
 use crate::trash::{self, Fallen};
 use crate::wall::{self, Grip, Limits, Put, Puts, Rect, Wall};
+use crate::writer::Writer;
 use cosmic_text::{Attrs, Buffer, Color, Edit, Family, FontSystem, Metrics, Shaping, SwashCache};
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
+
+mod writing;
 
 const CHALK_FONT: &str = "Kalam";
 const STICK_BACK: &str = "Stick it back";
@@ -84,8 +87,6 @@ const LONGEST_PASTE: usize = 1 << 20;
 pub enum Ask {
     /// Open this note in its own window.
     Open(PathBuf),
-    /// Open a new, empty note.
-    New,
     Copy(String),
     /// Read the clipboard and hand its text to `stick`.
     Paste,
@@ -104,6 +105,7 @@ pub enum Press {
     BackWord,
     Enter,
     Escape,
+    Tab,
     Left,
     Right,
     Up,
@@ -119,10 +121,28 @@ pub enum Press {
     Undo,
     New,
     Close,
+    // Only while writing.
+    Cut,
+    Redo,
+    SelectAll,
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+}
+
+/// What is held down along with a key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub shift: bool,
+    /// Ctrl, or ⌘ on macOS.
+    pub command: bool,
+    /// Jumps by word: Ctrl, or Option on macOS.
+    pub word: bool,
 }
 
 /// What Ctrl (⌘ on macOS) does with this letter.
-pub fn with_command(letter: char) -> Option<Press> {
+pub fn with_command(letter: char, shift: bool) -> Option<Press> {
     Some(match letter {
         // The key that opened the board also closes it.
         'w' | 'q' | 'o' => Press::Close,
@@ -130,7 +150,15 @@ pub fn with_command(letter: char) -> Option<Press> {
         'v' => Press::Paste,
         'n' => Press::New,
         'p' => Press::Pin,
+        'z' if shift => Press::Redo,
         'z' => Press::Undo,
+        'y' if !cfg!(target_os = "macos") => Press::Redo,
+        'x' if shift => Press::Strike,
+        'x' => Press::Cut,
+        'a' => Press::SelectAll,
+        'b' => Press::Bold,
+        'i' => Press::Italic,
+        'u' => Press::Underline,
         _ => return None,
     })
 }
@@ -141,11 +169,15 @@ pub enum Spot {
     /// The frame or the empty top of the board: a window is moved by it.
     Frame,
     Close,
+    /// The plus that makes a new note.
+    New,
     /// A note, by its place in the order shown.
     Note(usize),
     PinButton(usize),
     CopyButton(usize),
     DeleteButton(usize),
+    /// Opens the note in a window of its own.
+    OpenButton(usize),
     /// "Stick it back", on the tray.
     StickBack,
     /// The number of deleted notes on the tray: shows them, or the board again.
@@ -176,7 +208,8 @@ struct Sheet {
     missing_glyphs: bool,
     /// It was drawn with the system's fonts.
     wide: bool,
-    note: Note,
+    /// The laid out text, unless someone writes on it: then the writer has it.
+    note: Option<Note>,
     /// Where in the note's text the part that was laid out starts.
     from: usize,
     /// The search the rings belong to, and the rings, from the picture's corner.
@@ -254,7 +287,10 @@ impl Sheet {
         let room = cut.text_room().1;
         let mut boxes = Vec::new();
         let from = self.from;
-        self.note.editor().with_buffer(|buffer| {
+        let Some(note) = &mut self.note else {
+            return boxes;
+        };
+        note.editor().with_buffer(|buffer| {
             let mut starts = Vec::with_capacity(buffer.lines.len());
             let mut at = from;
             for line in &buffer.lines {
@@ -292,10 +328,16 @@ impl Artist {
         let mut sheet = match sheet {
             Some(sheet) if sheet.from == 0 && sheet.cut == cut => sheet,
             // Its paper has another size, but the text is laid out already.
-            Some(sheet) if sheet.from == 0 && sheet.cut.scale == cut.scale => {
-                let wide = sheet.wide;
-                let mut sheet =
-                    self.draw_note(card, 0, cut, sheet.note, sheet.excerpt, sheet.pixels);
+            Some(Sheet {
+                note: Some(note),
+                from: 0,
+                cut: before,
+                excerpt,
+                pixels,
+                wide,
+                ..
+            }) if before.scale == cut.scale => {
+                let mut sheet = self.draw_note(card, 0, cut, note, excerpt, pixels);
                 if sheet.short {
                     sheet = self.draw(card, 0, cut);
                 }
@@ -338,6 +380,59 @@ impl Artist {
         self.draw_note(card, from, cut, note, excerpt, Vec::new())
     }
 
+    /// Draws the empty sheet of `card` in `color` on the bare board.
+    fn lay_paper(&mut self, card: &Card, color: u32, cut: Cut, pixels: &mut Vec<u32>) -> Paper {
+        pixels.resize((cut.size.0 * cut.size.1) as usize, BOARD);
+        let mut canvas = Canvas::new(pixels, cut.size.0 as u32, cut.size.1 as u32);
+        let mut hasher = DefaultHasher::new();
+        card.name.hash(&mut hasher);
+        let paper = Paper::new(
+            (cut.margin as f32, cut.margin as f32),
+            (cut.paper.0 as f32, cut.paper.1 as f32),
+            cut.scale,
+            color,
+            hasher.finish() as u32,
+        );
+        paper.draw(&mut self.pen, &mut canvas);
+        paper
+    }
+
+    /// Draws what goes over the text of `card`, its pin only if there is room for that.
+    fn finish_paper(
+        &mut self,
+        card: &Card,
+        cut: Cut,
+        paper: &Paper,
+        canvas: &mut Canvas,
+        room: bool,
+    ) {
+        let (s, margin, full) = (cut.scale, cut.margin as f32, canvas.full());
+        paper.finish(&mut self.pen, canvas, full);
+        if card.pinned && room {
+            let at = (margin + cut.paper.0 as f32 / 2.0, margin + 2.0 * s);
+            ink::pin(&mut self.pen, canvas, full, at, s);
+        }
+        if let Some(days) = card.days_left {
+            // A label on the strip.
+            let text = match days {
+                1 => "1 day left".to_string(),
+                days => format!("{days} days left"),
+            };
+            let mut line = Writing::new(&mut self.fonts, &text, CHALK_FONT, 14.0 * s);
+            let (x, y) = (margin + 9.0 * s, margin + 3.0 * s);
+            let (w, h) = (line.width + 12.0 * s, (ink::STRIP - 5.0) * s);
+            let ink = toolbar::rgb_color(INK);
+            canvas.round_rect(x, y, w, h, 4.0 * s, toolbar::rgb_color(0xff_ffff), full);
+            canvas.round_ring(x, y, w, h, 4.0 * s, 1.2 * s, ink, full);
+            let left = (x + 6.0 * s) as i32;
+            let top = (y + (h - line.height()) / 2.0).round() as i32;
+            let (fonts, swash) = (&mut self.fonts, &mut self.swash);
+            line.buffer.draw(fonts, swash, ink, |x, y, w, h, c| {
+                canvas.blend_rect(left + x, top + y, w, h, c, full);
+            });
+        }
+    }
+
     /// Draws `card` with its text as `note`, which holds `excerpt` bytes from byte `from` on.
     fn draw_note(
         &mut self,
@@ -348,23 +443,11 @@ impl Artist {
         excerpt: usize,
         mut pixels: Vec<u32>,
     ) -> Sheet {
-        let s = cut.scale;
-        let margin = cut.margin as f32;
-        let paper_size = (cut.paper.0 as f32, cut.paper.1 as f32);
-        pixels.resize((cut.size.0 * cut.size.1) as usize, BOARD);
+        let color = card.doc.color.unwrap_or(toolbar::DEFAULT_NOTE);
+        let paper = self.lay_paper(card, color, cut, &mut pixels);
         let mut canvas = Canvas::new(&mut pixels, cut.size.0 as u32, cut.size.1 as u32);
         let full = canvas.full();
-        let mut hasher = DefaultHasher::new();
-        card.name.hash(&mut hasher);
-        let color = card.doc.color.unwrap_or(toolbar::DEFAULT_NOTE);
-        let paper = Paper::new(
-            (margin, margin),
-            paper_size,
-            s,
-            color,
-            hasher.finish() as u32,
-        );
-        paper.draw(&mut self.pen, &mut canvas);
+        let s = cut.scale;
 
         let height = cut.text_room().1;
         cut.fit(&mut note, &mut self.fonts);
@@ -416,7 +499,7 @@ impl Artist {
         });
         if more {
             // Three dots: there is more in the note than fits.
-            let y = margin + paper_size.1 - 10.0 * s;
+            let y = (cut.margin + cut.paper.1) as f32 - 10.0 * s;
             for n in 0..3 {
                 let r = 1.7 * s;
                 let x = left as f32 + n as f32 * 8.0 * s;
@@ -424,30 +507,7 @@ impl Artist {
                 canvas.round_rect(x, y - r, 2.0 * r, 2.0 * r, r, ink, full);
             }
         }
-        paper.finish(&mut self.pen, &mut canvas, full);
-        if card.pinned {
-            let at = (margin + paper_size.0 / 2.0, margin + 2.0 * s);
-            ink::pin(&mut self.pen, &mut canvas, full, at, s);
-        }
-        if let Some(days) = card.days_left {
-            // A label on the strip.
-            let text = match days {
-                1 => "1 day left".to_string(),
-                days => format!("{days} days left"),
-            };
-            let mut line = Writing::new(&mut self.fonts, &text, CHALK_FONT, 14.0 * s);
-            let (x, y) = (margin + 9.0 * s, margin + 3.0 * s);
-            let (w, h) = (line.width + 12.0 * s, (ink::STRIP - 5.0) * s);
-            let ink = toolbar::rgb_color(INK);
-            canvas.round_rect(x, y, w, h, 4.0 * s, toolbar::rgb_color(0xff_ffff), full);
-            canvas.round_ring(x, y, w, h, 4.0 * s, 1.2 * s, ink, full);
-            let left = (x + 6.0 * s) as i32;
-            let top = (y + (h - line.height()) / 2.0).round() as i32;
-            let (fonts, swash) = (&mut self.fonts, &mut self.swash);
-            line.buffer.draw(fonts, swash, ink, |x, y, w, h, c| {
-                canvas.blend_rect(left + x, top + y, w, h, c, full);
-            });
-        }
+        self.finish_paper(card, cut, &paper, &mut canvas, true);
         Sheet {
             pixels,
             cut,
@@ -456,7 +516,7 @@ impl Artist {
             serial: 0,
             missing_glyphs: missing,
             wide: false,
-            note,
+            note: Some(note),
             from,
             marked: String::new(),
             rings: Vec::new(),
@@ -626,6 +686,9 @@ impl Writing {
     }
 }
 
+/// What the save thread calls when it has news.
+type Wake = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+
 pub struct Board {
     dir: PathBuf,
     kept: Kept,
@@ -654,6 +717,24 @@ pub struct Board {
     hover: Option<Spot>,
     pointer: Option<(f32, f32)>,
     message: Option<(String, Instant)>,
+    /// The note that is written on, and those written on before whose text isn't saved yet.
+    writer: Option<Writer>,
+    waiting: Vec<Writer>,
+    /// What the save thread did, and what it wakes the board with.
+    saves: Arc<Mutex<Vec<SaveResult>>>,
+    wake: Wake,
+    /// Something about the note that is written on that has to be seen.
+    notice: Option<String>,
+    /// When closing was refused because something couldn't be saved.
+    refused: Option<Instant>,
+    /// The button is down on text or a tool, so that is no click.
+    taken: bool,
+    /// Where the cursor in the text is, from the corner of the note's picture, and whether the
+    /// board has to scroll there.
+    caret: Option<Clip4>,
+    to_caret: bool,
+    /// The last click on the bare board, for double clicks.
+    wall_click: Option<(Instant, (f32, f32))>,
     /// How copying went: said on the note itself, by its name, where the eyes are.
     copied: Option<(String, bool, Instant)>,
     /// Shows the deleted notes instead of the board.
@@ -745,6 +826,8 @@ struct Held {
 pub enum Cursor {
     Arrow,
     Hand,
+    /// Over text that is written on.
+    Text,
     /// Holds a note.
     Grab,
     /// Pulls sideways, up and down, or at a corner.
@@ -786,12 +869,32 @@ impl Board {
             let frame = frame.join().expect("the frame's pictures");
             (shelf, frame, others.join().expect("the pictures"))
         });
+        let saves = Arc::new(Mutex::new(Vec::new()));
+        let heard = saves.clone();
+        let wake = Wake::default();
+        let bell = wake.clone();
+        let saver = Saver::spawn(move |result| {
+            locked(&heard).push(result);
+            if let Some(wake) = &*locked(&bell) {
+                wake();
+            }
+        });
         let mut board = Self {
             dir,
             kept,
             pins,
             puts,
-            saver: Saver::spawn(|_| {}),
+            saver,
+            writer: None,
+            waiting: Vec::new(),
+            saves,
+            wake,
+            notice: None,
+            refused: None,
+            taken: false,
+            caret: None,
+            to_caret: false,
+            wall_click: None,
             views: Vec::new(),
             order: Vec::new(),
             hung: Vec::new(),
@@ -874,6 +977,7 @@ impl Board {
             (self.stickier, self.crumpled) = pictures(scale);
             self.stickier_large = None;
             self.writings.clear();
+            self.rescale_writers();
             self.forget_sheets();
         }
         let old = self.places;
@@ -1004,6 +1108,9 @@ impl Board {
 
     pub fn set_fonts(&mut self, artist: Artist) {
         self.wide = Some(artist);
+        if let Some(writer) = &mut self.writer {
+            writer.stale = true;
+        }
         self.writings.clear();
     }
 
@@ -1027,6 +1134,7 @@ impl Board {
             Shelf::load(&self.dir, &self.pins)
         };
         shelf.cards.retain(|c| !self.leaving.contains(&c.name));
+        self.keep_written(&mut shelf);
         self.replace_shelf(shelf);
         self.read_fallen();
         self.find(now);
@@ -1122,6 +1230,11 @@ impl Board {
 
     /// Takes the note in `slot` off the board. It falls into the tray while its file is moved.
     fn take_down(&mut self, slot: usize, now: Instant) -> Option<Ask> {
+        let slot = if self.fallen_view {
+            slot
+        } else {
+            self.settled(slot, now)?
+        };
         if self.fallen_view {
             return None;
         }
@@ -1242,6 +1355,7 @@ impl Board {
 
     /// Shows the deleted notes, or the board again.
     fn show_fallen(&mut self, fallen: bool, now: Instant) {
+        self.stop_writing(now);
         self.fallen_view = fallen;
         self.query.clear();
         self.message = None;
@@ -1367,6 +1481,10 @@ impl Board {
     /// Whether that is a note at all.
     pub fn hold(&mut self, at: (f32, f32), now: Instant) -> bool {
         self.let_go(now);
+        if self.press_written(at, now) {
+            self.taken = true;
+            return true;
+        }
         let Some((slot, grip)) = self.grip(at) else {
             return false;
         };
@@ -1423,9 +1541,14 @@ impl Board {
         true
     }
 
+    /// How many notes are shown.
+    pub fn count(&self) -> usize {
+        self.shelf.cards.len()
+    }
+
     /// Whether a note is in someone's hand.
     pub fn holds(&self) -> bool {
-        self.held.is_some()
+        self.held.is_some() || self.taken
     }
 
     /// The hand moved to `at`.
@@ -1520,6 +1643,12 @@ impl Board {
     /// Lets go of the note. Whether it was moved or resized, or taken by an edge: that is no
     /// click.
     pub fn let_go(&mut self, now: Instant) -> bool {
+        if std::mem::take(&mut self.taken) {
+            if let Some(writer) = &mut self.writer {
+                writer.selecting = false;
+            }
+            return true;
+        }
         self.follow(Duration::ZERO, now);
         let Some(held) = self.held.take() else {
             return false;
@@ -1605,6 +1734,9 @@ impl Board {
         if let Some(held) = self.held.as_ref().filter(|held| held.moves) {
             return Cursor::of(held.grip);
         }
+        if let Some(cursor) = self.text_cursor(at) {
+            return cursor;
+        }
         match self.grip(at) {
             Some((_, grip)) if grip != Grip::WHOLE => Cursor::of(grip),
             _ => match self.spot(at) {
@@ -1646,7 +1778,14 @@ impl Board {
         self.message = Some((text.to_string(), now));
     }
 
+    /// Does what `key` does by itself.
+    #[cfg(test)]
     pub fn press(&mut self, key: Press, now: Instant) -> Option<Ask> {
+        self.stroke(key, Mods::default(), now)
+    }
+
+    /// Does what `key` does, with `mods` held down.
+    pub fn stroke(&mut self, key: Press, mods: Mods, now: Instant) -> Option<Ask> {
         if self.held.as_ref().is_some_and(|held| held.moves) {
             // One thing at a time; Escape undoes this one.
             if key == Press::Escape {
@@ -1654,10 +1793,18 @@ impl Board {
             }
             return None;
         }
+        if let Some(answer) = self.write_key(&key, mods, now) {
+            return answer;
+        }
         match key {
             Press::Text(text) => {
                 let text: String = text.chars().filter(|c| !c.is_control()).collect();
                 if text.is_empty() || (self.query.is_empty() && text.trim().is_empty()) {
+                    return None;
+                }
+                if self.shelf.cards.is_empty() && !self.fallen_view {
+                    // Nothing to search in: it is the first note.
+                    self.new_note(&text, None, now);
                     return None;
                 }
                 // Nobody searches for more than this; a stuck key can't grow it forever.
@@ -1692,10 +1839,17 @@ impl Board {
                 self.query.clear();
                 self.query_changed(now);
             }
-            Press::Enter => {
-                let slot = self.current?;
-                return self.open(slot, now);
-            }
+            Press::Enter => match self.current {
+                Some(slot) if mods.command => return self.pop_out(slot, now),
+                Some(slot) => return self.open(slot, None, now),
+                // What wasn't found is written down.
+                None if self.searching() && self.found() == 0 && !self.fallen_view => {
+                    let text = self.query.trim().to_string();
+                    self.new_note(&text, None, now);
+                }
+                None => {}
+            },
+            Press::Tab => self.step(if mods.shift { -1 } else { 1 }),
             Press::Left => self.step(-1),
             Press::Right => self.step(1),
             Press::Up => self.climb(-1, 0),
@@ -1724,8 +1878,15 @@ impl Board {
                 return self.take_down(slot, now);
             }
             Press::Undo => return self.undo(),
-            Press::New => return Some(Ask::New),
+            Press::New => self.new_note("", None, now),
             Press::Close => return Some(Ask::Close),
+            Press::Cut
+            | Press::Redo
+            | Press::SelectAll
+            | Press::Bold
+            | Press::Italic
+            | Press::Underline
+            | Press::Strike => {}
         }
         None
     }
@@ -1745,14 +1906,15 @@ impl Board {
         }
     }
 
-    fn open(&mut self, slot: usize, now: Instant) -> Option<Ask> {
+    /// Begins to write on the note in `slot`, where it was clicked, or sticks a deleted one back.
+    fn open(&mut self, slot: usize, at: Option<(f32, f32)>, now: Instant) -> Option<Ask> {
         let path = self.card(slot).path.clone();
-        if path.is_file() {
-            return Some(if self.fallen_view {
-                Ask::Restore(path)
-            } else {
-                Ask::Open(path)
-            });
+        if path.is_file() || !self.fallen_view && self.is_written(&self.card(slot).name) {
+            if self.fallen_view {
+                return Some(Ask::Restore(path));
+            }
+            self.write_on(slot, at, now);
+            return None;
         }
         // Deleted or renamed since the board was opened.
         self.reload(now);
@@ -1764,13 +1926,16 @@ impl Board {
     /// it went.
     fn copy(&mut self, slot: usize, now: Instant) -> Ask {
         let card = self.card(slot);
-        let (name, text) = (card.name.clone(), card.doc.text.clone());
+        let (name, text) = (card.name.clone(), self.text_of(card));
         self.copied = Some((name, false, now));
         Ask::Copy(text)
     }
 
     /// Says how a copy went, on the note that was copied.
     pub fn copied(&mut self, worked: bool, now: Instant) {
+        if let Some(writer) = &mut self.writer {
+            writer.copied(worked, now);
+        }
         let Some((name, went, at)) = &mut self.copied else {
             return;
         };
@@ -1825,6 +1990,13 @@ impl Board {
 
     /// Makes a note of `text` (what was copied) and sticks it on the board.
     pub fn stick(&mut self, text: Option<String>, now: Instant) {
+        if let Some(writer) = &mut self.writer {
+            if let Some(text) = text {
+                writer.change(now, |note| note.paste(&text));
+                self.to_caret = true;
+            }
+            return;
+        }
         let text = match text {
             Some(text) if !text.trim().is_empty() => text,
             _ => return self.say("Nothing to stick up", now),
@@ -1968,11 +2140,21 @@ impl Board {
         (right - side, top, right, top + side)
     }
 
+    /// The plus left of the close cross.
+    fn plus_place(&self) -> Clip4 {
+        let c = self.close_place();
+        let by = c.2 - c.0 + self.px(4.0);
+        (c.0 - by, c.1, c.2 - by, c.3)
+    }
+
     pub fn spot(&self, (x, y): (f32, f32)) -> Spot {
         let (x, y) = (x as i32, y as i32);
         let within = |c: Clip4| x >= c.0 && x < c.2 && y >= c.1 && y < c.3;
         if within(self.close_place()) {
             return Spot::Close;
+        }
+        if within(self.plus_place()) {
+            return Spot::New;
         }
         if self.tray.offer.is_some_and(|(_, button)| within(button)) {
             return Spot::StickBack;
@@ -1993,15 +2175,29 @@ impl Board {
         let Some(slot) = (0..self.order.len()).find(on) else {
             return Spot::Wall;
         };
-        let button = |n| within(self.button_of(slot, n));
-        match (self.fallen_view, button(0), button(1), button(2)) {
-            (true, true, ..) => Spot::CopyButton(slot),
-            (true, ..) => Spot::Note(slot),
-            (_, true, ..) => Spot::DeleteButton(slot),
-            (_, _, true, _) => Spot::CopyButton(slot),
-            (_, _, _, true) => Spot::PinButton(slot),
-            _ => Spot::Note(slot),
+        let buttons = self.buttons(slot);
+        let button = buttons
+            .into_iter()
+            .zip(0..)
+            .find(|&(_, n)| within(self.button_of(slot, n)));
+        button.map_or(Spot::Note(slot), |(spot, _)| spot)
+    }
+
+    /// The buttons of the note in `slot`, from the right: those there is room for.
+    fn buttons(&self, slot: usize) -> Vec<Spot> {
+        if self.fallen_view {
+            return vec![Spot::CopyButton(slot)];
         }
+        let left = self.tools_end(slot);
+        let room = self.cut(slot).paper.0 - self.px(5.0) - left;
+        let mut buttons = vec![
+            Spot::DeleteButton(slot),
+            Spot::CopyButton(slot),
+            Spot::PinButton(slot),
+            Spot::OpenButton(slot),
+        ];
+        buttons.truncate((room / self.px(BUTTON).max(1)).max(0) as usize);
+        buttons
     }
 
     /// The pointer moved to `at`, or left.
@@ -2012,7 +2208,13 @@ impl Board {
             return;
         }
         self.pointer = at;
+        if self.point_written(at, Instant::now()) {
+            return;
+        }
         self.hover = at.map(|at| self.spot(at));
+        if self.writer.is_some() {
+            return;
+        }
         match self.hover.and_then(on_note) {
             Some(slot) => self.current = Some(slot),
             _ if !self.searching() => self.current = None,
@@ -2023,7 +2225,12 @@ impl Board {
     pub fn click(&mut self, at: (f32, f32), now: Instant) -> Option<Ask> {
         match self.spot(at) {
             Spot::Close => Some(Ask::Close),
-            Spot::Note(slot) => self.open(slot, now),
+            Spot::New => {
+                self.new_note("", None, now);
+                None
+            }
+            Spot::Note(slot) => self.open(slot, Some(at), now),
+            Spot::OpenButton(slot) => self.pop_out(slot, now),
             Spot::CopyButton(slot) => Some(self.copy(slot, now)),
             Spot::PinButton(slot) => {
                 self.toggle_pin(slot, now);
@@ -2037,7 +2244,9 @@ impl Board {
                     return None;
                 }
                 let ask = self.take_down(slot, now);
-                self.current = None;
+                if self.writer.is_none() {
+                    self.current = None;
+                }
                 ask
             }
             Spot::StickBack => self.undo(),
@@ -2045,7 +2254,14 @@ impl Board {
                 self.show_fallen(!self.fallen_view, now);
                 None
             }
-            Spot::Frame | Spot::Wall => None,
+            Spot::Wall => {
+                self.click_wall(at, now);
+                None
+            }
+            Spot::Frame => {
+                self.stop_writing(now);
+                None
+            }
         }
     }
 
@@ -2063,7 +2279,14 @@ impl Board {
         let message = self.message.as_ref().map(|(_, at)| *at + MESSAGE);
         let copied = self.copied.as_ref().map(|(_, _, at)| *at + COPIED);
         let offer = self.offer.as_ref().map(|(_, at)| *at + OFFER);
-        match message.into_iter().chain(copied).chain(offer).min() {
+        let saves = self.next_save();
+        match message
+            .into_iter()
+            .chain(copied)
+            .chain(offer)
+            .chain(saves)
+            .min()
+        {
             Some(at) => Next::At(at),
             None => Next::Idle,
         }
@@ -2087,6 +2310,7 @@ impl Board {
             view.slide.take_if(|(_, _, at)| over(*at, SLIDE));
         }
         self.follow(passed.max(Duration::from_millis(4)), now);
+        self.tend(now);
         self.falling.retain(|f| !over(f.at, FALL));
         self.offer.take_if(|(_, at)| over(*at, OFFER));
         self.copied.take_if(|(_, _, at)| over(*at, COPIED));
@@ -2178,7 +2402,7 @@ impl Board {
                 && !sheet.wide
                 && sheet.excerpt < excerpt
             {
-                (sheet.note, sheet.excerpt) = (note, excerpt);
+                (sheet.note, sheet.excerpt) = (Some(note), excerpt);
             }
         }
         let held = self.held.as_ref();
@@ -2231,6 +2455,7 @@ impl Board {
         // at the same time, so no frame is late. The others follow in the next.
         let first = self.drawn == [None, None];
         let (mut new, mut later) = (0, false);
+        let written = self.written();
         for slot in 0..self.order.len() {
             let (_, y) = self.corner(slot);
             let (i, cut) = (self.order[slot], self.cut(slot));
@@ -2240,7 +2465,7 @@ impl Board {
                 view.sheet = None;
                 continue;
             }
-            if y + high <= wall.1 || y >= wall.3 {
+            if y + high <= wall.1 || y >= wall.3 || written == Some(slot) {
                 continue;
             }
             let query = if view.lit { self.query.as_str() } else { "" };
@@ -2317,6 +2542,7 @@ impl Board {
             self.views[i].sheet = Some(sheet);
         }
         self.unfinished = later;
+        self.draw_writer();
         let Some(wide) = &mut self.wide else { return };
         // The first emoji of a kind takes a while: never so many at once that a frame is late.
         let started = Instant::now();
@@ -2388,6 +2614,7 @@ impl Board {
                         Some(Spot::PinButton(s)) if s == slot => 1,
                         Some(Spot::CopyButton(s)) if s == slot => 2,
                         Some(Spot::DeleteButton(s)) if s == slot => 3,
+                        Some(Spot::OpenButton(s)) if s == slot => 4,
                         _ => 0,
                     };
                     (button, self.hover_on(slot), self.copied_here(slot)).hash(h);
@@ -2401,6 +2628,7 @@ impl Board {
                 self.query.hash(h);
                 self.tally().hash(h);
                 (self.hover == Some(Spot::Close)).hash(h);
+                (self.hover == Some(Spot::New)).hash(h);
                 self.wide.is_some().hash(h);
             }),
             thing: Thing::Header,
@@ -2672,6 +2900,7 @@ impl Board {
             Spot::PinButton(s) if s == slot => "Pin in front",
             Spot::CopyButton(s) if s == slot => "Copy",
             Spot::DeleteButton(s) if s == slot => "Take down",
+            Spot::OpenButton(s) if s == slot => "Own window",
             Spot::Note(s) if s == slot && self.fallen_view => STICK_BACK,
             _ => return None,
         })
@@ -2679,17 +2908,25 @@ impl Board {
 
     /// What the top right corner says.
     fn tally(&self) -> String {
+        if let Some(trouble) = self.trouble() {
+            return trouble;
+        }
         if let Some((text, _)) = &self.message {
             return text.clone();
         }
-        let all = self.shelf.cards.len();
+        if self.hover == Some(Spot::New) {
+            return "New note".to_string();
+        }
+        let all = self.count();
         let notes = match (self.fallen_view, all) {
             (true, 1) => "fallen note",
             (true, _) => "fallen notes",
             (_, 1) => "note",
             _ => "notes",
         };
-        if self.searching() {
+        if self.searching() && self.found() == 0 && !self.fallen_view {
+            "Not found. Enter makes it a note".to_string()
+        } else if self.searching() {
             format!("{} of {all} {notes}", self.found())
         } else if self.shelf.unreadable > 0 {
             format!("{all} {notes}, {} unreadable", self.shelf.unreadable)
@@ -2835,25 +3072,25 @@ impl Board {
         let p = self.places;
         let current = self.current == Some(slot);
         let searching = self.searching();
-        let mut buttons = vec![
-            (3, Spot::DeleteButton(slot)),
-            (2, Spot::CopyButton(slot)),
-            (1, Spot::PinButton(slot)),
-        ];
-        if self.fallen_view {
-            buttons = vec![(2, Spot::CopyButton(slot))];
-        }
-        let buttons: Vec<(i32, Clip4, bool)> = buttons
+        let buttons: Vec<(i32, Clip4, bool)> = self
+            .buttons(slot)
             .into_iter()
             .zip(0..)
-            .map(|((kind, spot), n)| {
+            .map(|(spot, n)| {
+                let kind = match spot {
+                    Spot::OpenButton(_) => 4,
+                    Spot::DeleteButton(_) => 3,
+                    Spot::CopyButton(_) => 2,
+                    _ => 1,
+                };
                 let place = self.button_place((x, y), slot, n);
                 (kind, place, self.hover == Some(spot))
             })
             .collect();
         let show_buttons = self.hover_on(slot);
         let copied = self.copied_here(slot);
-        let hint = self.hint(slot).filter(|_| copied.is_none());
+        let tools = self.tools_end(slot) > 0;
+        let hint = self.hint(slot).filter(|_| copied.is_none() && !tools);
         let first_button = buttons.iter().map(|(_, place, _)| place.0).min();
         let view = &self.views[i];
         let Some(sheet) = &view.sheet else { return };
@@ -2886,7 +3123,8 @@ impl Board {
         } else if searching && view.lit {
             pen.chalk_box(canvas, part, around, s, CHALK);
         }
-        if self.shelf.cards[i].pinned && (current || view.lit && searching) {
+        let pinned = self.shelf.cards[i].pinned && !tools;
+        if pinned && (current || view.lit && searching) {
             // The pin goes through the paper, over the chalk.
             let at = (
                 (x + p.margin) as f32 + paper.0 as f32 / 2.0,
@@ -2958,6 +3196,16 @@ impl Board {
                         let line = [(cx - arm, cy - d * arm), (cx + arm, cy + d * arm)];
                         pen.ink_line(canvas, part, &line, 2.4 * s, INK);
                     }
+                } else if kind == 4 {
+                    // An arrow out of a corner.
+                    let (a, b) = ((cx - 4.5 * s, cy + 4.5 * s), (cx + 4.5 * s, cy - 4.5 * s));
+                    pen.ink_line(canvas, part, &[a, b], 1.8 * s, INK);
+                    let head = [
+                        (cx - 1.5 * s, cy - 5.0 * s),
+                        (cx + 5.0 * s, cy - 5.0 * s),
+                        (cx + 5.0 * s, cy + 1.5 * s),
+                    ];
+                    pen.ink_line(canvas, part, &head, 1.8 * s, INK);
                 } else if kind == 1 {
                     // A small pin, on a slant.
                     let line = [(cx + 1.0 * s, cy + 0.5 * s), (cx - 4.5 * s, cy + 6.0 * s)];
@@ -3111,6 +3359,22 @@ impl Board {
                 .chalk_line(canvas, part, &cross, width * s, color);
         }
 
+        // The plus.
+        let c = self.plus_place();
+        let (mx, my) = ((c.0 + c.2) as f32 / 2.0, (c.1 + c.3) as f32 / 2.0);
+        let hovered = self.hover == Some(Spot::New);
+        let (arm, width) = if hovered { (10.0, 3.2) } else { (9.0, 2.4) };
+        let color = if hovered { YELLOW_CHALK } else { CHALK };
+        let (across, down) = (
+            [(mx - arm * s, my + 0.6 * s), (mx + arm * s, my - 0.6 * s)],
+            [(mx + 0.6 * s, my - arm * s), (mx - 0.6 * s, my + arm * s)],
+        );
+        for line in [across, down] {
+            self.artists[0]
+                .pen
+                .chalk_line(canvas, part, &line, width * s, color);
+        }
+
         let tally = self.tally();
         let mut right = c.0 as f32 - 14.0 * s;
         if !tally.is_empty() {
@@ -3191,9 +3455,9 @@ impl Board {
         picture.draw_chalk(canvas, part, at, CHALK);
         self.stickier_large = Some(picture);
         let keys = if cfg!(target_os = "macos") {
-            "⌘N makes a note. ⌘V sticks up what you copied."
+            "Just type. ⌘V sticks up what you copied."
         } else {
-            "Ctrl+N makes a note. Ctrl+V sticks up what you copied."
+            "Just type. Ctrl+V sticks up what you copied."
         };
         let mut y = top + tall + 14.0 * s;
         for (text, size) in [("Nothing on the board yet!", 28.0), (keys, 18.0)] {
@@ -3205,6 +3469,10 @@ impl Board {
     }
 }
 
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Stickier and a crumpled note, as large as the board shows them.
 fn pictures(scale: f32) -> (Picture, Picture) {
     (STICKIER.sized(132.0 * scale), CRUMPLED.sized(37.0 * scale))
@@ -3214,6 +3482,7 @@ fn pictures(scale: f32) -> (Picture, Picture) {
 fn on_note(spot: Spot) -> Option<usize> {
     match spot {
         Spot::Note(slot)
+        | Spot::OpenButton(slot)
         | Spot::PinButton(slot)
         | Spot::CopyButton(slot)
         | Spot::DeleteButton(slot) => Some(slot),
@@ -3349,19 +3618,24 @@ mod tests {
     use super::*;
     use std::fs;
 
-    const SIZE: (u32, u32) = (1100, 700);
+    pub(super) const SIZE: (u32, u32) = (1100, 700);
 
-    struct Desk {
-        dir: PathBuf,
-        board: Board,
-        now: Instant,
-        pixels: Vec<u32>,
-        size: (u32, u32),
+    pub(super) struct Desk {
+        pub(super) dir: PathBuf,
+        pub(super) board: Board,
+        pub(super) now: Instant,
+        pub(super) pixels: Vec<u32>,
+        pub(super) size: (u32, u32),
         stride: u32,
     }
 
     impl Desk {
-        fn new(name: &str, notes: &[(&str, &str)], size: (u32, u32), scale: f32) -> Self {
+        pub(super) fn new(
+            name: &str,
+            notes: &[(&str, &str)],
+            size: (u32, u32),
+            scale: f32,
+        ) -> Self {
             let dir = std::env::temp_dir().join(format!("board-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("widgets")).unwrap();
@@ -3388,7 +3662,7 @@ mod tests {
             }
         }
 
-        fn draw(&mut self, age: u8) -> Vec<Clip4> {
+        pub(super) fn draw(&mut self, age: u8) -> Vec<Clip4> {
             // A smaller board is drawn in the corner of the picture the first one had.
             let height = (self.pixels.len() / self.stride as usize) as u32;
             let mut canvas = Canvas::new(&mut self.pixels, self.stride, height);
@@ -3397,7 +3671,7 @@ mod tests {
         }
 
         /// Does what the window does with the board's wishes about files.
-        fn act(&mut self, ask: Option<Ask>) {
+        pub(super) fn act(&mut self, ask: Option<Ask>) {
             let more = match ask {
                 Some(Ask::Delete(name)) => {
                     let result = trash::delete(&self.dir, &name);
@@ -3415,23 +3689,33 @@ mod tests {
             }
         }
 
-        fn delete(&mut self, name: &str) {
+        pub(super) fn delete(&mut self, name: &str) {
             let slot = self.board.place_of(name).unwrap();
             let ask = self.board.take_down(slot, self.now);
             self.act(ask);
         }
 
-        fn names(&self) -> Vec<String> {
+        pub(super) fn names(&self) -> Vec<String> {
             let cards = &self.board.shelf.cards;
             cards.iter().map(|c| c.name.clone()).collect()
         }
 
-        fn wait(&mut self, millis: u64) {
+        pub(super) fn wait(&mut self, millis: u64) {
             self.now += Duration::from_millis(millis);
         }
 
-        fn press(&mut self, key: Press) -> Option<Ask> {
+        pub(super) fn press(&mut self, key: Press) -> Option<Ask> {
             self.board.press(key, self.now)
+        }
+
+        /// Presses the button and lets go of it, as the window does.
+        pub(super) fn click(&mut self, at: (f32, f32)) -> Option<Ask> {
+            self.board.point(Some(at));
+            self.board.hold(at, self.now);
+            if self.board.let_go(self.now) {
+                return None;
+            }
+            self.board.click(at, self.now)
         }
 
         fn save(&self, path: &str) {
@@ -3454,7 +3738,7 @@ mod tests {
         }
     }
 
-    const NOTES: [(&str, &str); 12] = [
+    pub(super) const NOTES: [(&str, &str); 12] = [
         (
             "a.md",
             "---\ncolor: \"#fff39e\"\n---\n<span style=\"font-size: 20px\">**Today**</span>\n- reply to Lina\n- ~~back up photos~~\n- water the ==basil==\n",
@@ -3496,13 +3780,13 @@ mod tests {
         ("l.md", "Done is better than perfect.\n"),
     ];
 
-    fn desk(name: &str) -> Desk {
+    pub(super) fn desk(name: &str) -> Desk {
         let mut desk = Desk::new(name, &NOTES, SIZE, 1.0);
         desk.draw(0);
         desk
     }
 
-    fn text(t: &str) -> Press {
+    pub(super) fn text(t: &str) -> Press {
         Press::Text(t.into())
     }
 
@@ -3513,12 +3797,21 @@ mod tests {
             desk.press(text(c));
         }
         assert_eq!(desk.board.tally(), "2 of 12 notes");
-        let asked = desk.press(Press::Enter);
-        assert_eq!(asked, Some(Ask::Open(desk.dir.join("c.md"))));
+        let open = |desk: &mut Desk, name: &str| {
+            assert_eq!(desk.press(Press::Enter), None);
+            assert!(desk.board.writes() && desk.board.is_written(name), "{name}");
+            desk.press(Press::Escape);
+            let command = Mods {
+                command: true,
+                ..Mods::default()
+            };
+            let asked = desk.board.stroke(Press::Enter, command, desk.now);
+            assert_eq!(asked, Some(Ask::Open(desk.dir.join(name))));
+        };
+        open(&mut desk, "c.md");
         // The arrow keys go from one found note to the next.
         desk.press(Press::Right);
-        let asked = desk.press(Press::Enter);
-        assert_eq!(asked, Some(Ask::Open(desk.dir.join("j.md"))));
+        open(&mut desk, "j.md");
         // Escape clears the search first, then closes.
         assert_eq!(desk.press(Press::Escape), None);
         assert_eq!(desk.board.tally(), "12 notes");
@@ -3529,8 +3822,8 @@ mod tests {
     fn a_search_without_a_match_opens_and_copies_nothing() {
         let mut desk = desk("nothing");
         desk.press(text("xylophone"));
-        assert_eq!(desk.board.tally(), "0 of 12 notes");
-        for key in [Press::Enter, Press::Copy, Press::Pin, Press::Down] {
+        assert_eq!(desk.board.tally(), "Not found. Enter makes it a note");
+        for key in [Press::Copy, Press::Pin, Press::Down, Press::Delete] {
             assert_eq!(desk.press(key), None);
         }
         desk.draw(1);
@@ -3575,7 +3868,11 @@ mod tests {
         let (x, y) = desk.board.corner(1);
         let at = ((x + 100) as f32, (y + 100) as f32);
         assert_eq!(desk.board.spot(at), Spot::Note(1));
-        let asked = desk.board.click(at, now);
+        assert_eq!(desk.board.click(at, now), None);
+        assert!(desk.board.is_written("b.md"));
+        desk.press(Press::Escape);
+        let window = middle(desk.board.button_of(1, 3));
+        let asked = desk.board.click(window, now);
         assert_eq!(asked, Some(Ask::Open(desk.dir.join("b.md"))));
         let copy = middle(desk.board.button_of(1, 1));
         let Some(Ask::Copy(copied)) = desk.board.click(copy, now) else {
@@ -3876,9 +4173,20 @@ mod tests {
             };
             // Two buffers in turn, as a window system gives them.
             let mut buffers = [desk.pixels.clone(), desk.pixels.clone()];
-            for step in 0..160u32 {
+            for step in 0..240u32 {
                 let at = (dice(SIZE.0) as f32, dice(SIZE.1) as f32);
-                match dice(20) {
+                match dice(26) {
+                    // Writes somewhere, or uses the tools there.
+                    20 | 21 => {
+                        let ask = desk.click(at);
+                        if !matches!(ask, Some(Ask::Close)) {
+                            desk.act(ask);
+                        }
+                    }
+                    22 => drop(desk.press(Press::New)),
+                    23 => drop(desk.press(text("new words "))),
+                    24 => drop(desk.press(Press::SelectAll)),
+                    25 => drop(desk.press(Press::Enter)),
                     0 => drop(desk.press(text(["e", "g", " ", "o"][dice(4) as usize]))),
                     1 => drop(desk.press(Press::Backspace)),
                     2 => desk.board.point(Some(at)),
@@ -3977,7 +4285,7 @@ mod tests {
     }
 
     /// Pulls the note `name` by its curled corner, in small steps.
-    fn pull(desk: &mut Desk, name: &str, by: (i32, i32)) {
+    pub(super) fn pull(desk: &mut Desk, name: &str, by: (i32, i32)) {
         let at = curl(desk, name);
         assert!(desk.board.hold(at, desk.now));
         for step in 1..=10 {
@@ -3992,7 +4300,7 @@ mod tests {
         desk.board.hung.iter().filter(|place| place.y == 0).count()
     }
 
-    fn curl(desk: &Desk, name: &str) -> (f32, f32) {
+    pub(super) fn curl(desk: &Desk, name: &str) -> (f32, f32) {
         let slot = desk.board.place_of(name).unwrap();
         let ((x, y), cut) = (desk.board.corner(slot), desk.board.cut(slot));
         (
@@ -4001,7 +4309,7 @@ mod tests {
         )
     }
 
-    fn hung(desk: &Desk, name: &str) -> Rect {
+    pub(super) fn hung(desk: &Desk, name: &str) -> Rect {
         desk.board.hung[desk.board.place_of(name).unwrap()]
     }
 

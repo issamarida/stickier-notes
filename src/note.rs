@@ -219,6 +219,12 @@ impl Note {
         });
     }
 
+    /// Whether there is nothing to read in it.
+    pub fn is_empty(&self) -> bool {
+        self.editor
+            .with_buffer(|b| b.lines.iter().all(|line| line.text().trim().is_empty()))
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }

@@ -4,7 +4,7 @@
 //! It is a separate, short-lived process, so nothing of it stays in memory while it is closed.
 //! Notes open in the app: the board asks the running copy, or starts one.
 
-use crate::board::{Ask, Board, Cursor, Kept, Next, Press, Spot, with_command};
+use crate::board::{Ask, Board, Cursor, Kept, Mods, Next, Press, Spot, with_command};
 use crate::errands::{Errands, Messenger, News, Then};
 use crate::instance::{self, Instance, Lock, Request};
 use crate::render::Canvas;
@@ -52,6 +52,8 @@ struct Shown {
     pressed: Option<Spot>,
     focused: bool,
     input_at: Option<Instant>,
+    /// Where the input method was told someone writes, in pixels.
+    writing_at: Option<(i32, i32)>,
     /// The size it opened with, in logical pixels.
     opened: LogicalSize<f64>,
 }
@@ -107,6 +109,8 @@ fn window(started: Instant, measure: bool, dir: PathBuf, lock: Option<Lock>) -> 
     let result = event_loop.run_app(&mut app);
     if let Some(shown) = &mut app.shown {
         shown.board.let_go(Instant::now());
+        // If the desktop ended it, what was written isn't saved yet.
+        shown.board.finish(Instant::now());
     }
     app.keep_size();
     app.shown = None;
@@ -186,6 +190,7 @@ impl App {
             (size.width, size.height),
             TOP,
         );
+        self.errands.listen_to(&board);
         window.request_redraw();
         Some(Shown {
             window,
@@ -195,6 +200,7 @@ impl App {
             pressed: None,
             focused: false,
             input_at: None,
+            writing_at: None,
             opened: size.to_logical(scale),
         })
     }
@@ -220,7 +226,7 @@ impl App {
     fn act(&mut self, event_loop: &ActiveEventLoop, ask: Option<Ask>) {
         let Some(shown) = &mut self.shown else { return };
         if let Then::Close = self.errands.run(&mut shown.board, ask, None) {
-            event_loop.exit();
+            shown.close(event_loop);
         }
     }
 
@@ -288,20 +294,25 @@ impl App {
         };
         let Some(shown) = &mut self.shown else { return };
         let now = Instant::now();
-        let ask = if command && let Key::Character(_) = &event.logical_key {
-            // Of these, only typing repeats while it is held down.
-            match crate::shortcut_letter(&event).and_then(with_command) {
-                Some(press) if !event.repeat => shown.board.press(press, now),
-                _ => return,
-            }
+        let press = if command && let Key::Character(_) = &event.logical_key {
+            crate::shortcut_letter(&event).and_then(|c| with_command(c, mods.shift_key()))
         } else {
-            match press_for(&event, command, command || mods.alt_key(), mods.shift_key()) {
-                // Held down, these would act on one note after another.
-                Some(Press::Enter | Press::Escape | Press::Delete) if event.repeat => return,
-                Some(press) => shown.board.press(press, now),
-                None => return,
-            }
+            press_for(&event, command, command || mods.alt_key())
         };
+        let Some(press) = press.filter(|p| !event.repeat || shown.board.repeats(p)) else {
+            return;
+        };
+        let held = Mods {
+            shift: mods.shift_key(),
+            command,
+            // The key that jumps by word: Option on macOS, Ctrl elsewhere.
+            word: if cfg!(target_os = "macos") {
+                mods.alt_key()
+            } else {
+                command
+            },
+        };
+        let ask = shown.board.stroke(press, held, now);
         shown.input_at = Some(now);
         shown.window.request_redraw();
         self.act(event_loop, ask);
@@ -344,6 +355,28 @@ impl App {
 }
 
 impl Shown {
+    /// Closes the board, unless something written on it can't be saved: then it says so.
+    fn close(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        self.board.let_go(now);
+        if self.board.finish(now) {
+            event_loop.exit();
+        }
+        self.window.request_redraw();
+    }
+
+    /// Tells the input method where someone writes.
+    fn tell_place(&mut self) {
+        let scale = self.window.scale_factor();
+        let search = ((90.0 * scale) as i32, (24.0 * scale) as i32);
+        let at = self.board.writing_at().unwrap_or(search);
+        if self.writing_at.replace(at) != Some(at) {
+            let size = LogicalSize::new(2.0, 24.0);
+            self.window
+                .set_ime_cursor_area(PhysicalPosition::new(at.0, at.1), size);
+        }
+    }
+
     /// The window edge under the pointer, if any.
     fn edge(&self) -> Option<ResizeDirection> {
         if cfg!(target_os = "macos") {
@@ -378,6 +411,7 @@ impl Shown {
         {
             Cursor::Arrow => CursorIcon::Default,
             Cursor::Hand => CursorIcon::Pointer,
+            Cursor::Text => CursorIcon::Text,
             Cursor::Grab => CursorIcon::Grabbing,
             Cursor::Side => CursorIcon::EwResize,
             Cursor::Down => CursorIcon::NsResize,
@@ -388,7 +422,7 @@ impl Shown {
 }
 
 /// What a key means to the board, apart from the Ctrl and Cmd shortcuts.
-fn press_for(event: &KeyEvent, command: bool, word: bool, shift: bool) -> Option<Press> {
+fn press_for(event: &KeyEvent, command: bool, word: bool) -> Option<Press> {
     Some(match &event.logical_key {
         Key::Named(named) => match named {
             // A Mac's own key for deleting a file; Option+Backspace deletes a word there.
@@ -400,8 +434,7 @@ fn press_for(event: &KeyEvent, command: bool, word: bool, shift: bool) -> Option
             NamedKey::Escape => Press::Escape,
             NamedKey::ArrowLeft => Press::Left,
             NamedKey::ArrowRight => Press::Right,
-            NamedKey::Tab if shift => Press::Left,
-            NamedKey::Tab => Press::Right,
+            NamedKey::Tab => Press::Tab,
             NamedKey::ArrowUp => Press::Up,
             NamedKey::ArrowDown => Press::Down,
             NamedKey::PageUp => Press::PageUp,
@@ -435,7 +468,7 @@ impl ApplicationHandler<News> for App {
         let Some(shown) = &mut self.shown else { return };
         let now = Instant::now();
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => shown.close(event_loop),
             WindowEvent::Resized(size) => {
                 let scale = shown.window.scale_factor() as f32;
                 if size.width > 0 && size.height > 0 {
@@ -464,7 +497,8 @@ impl ApplicationHandler<News> for App {
                 Ime::Preedit(text, _) => self.composing = !text.is_empty(),
                 Ime::Commit(text) => {
                     self.composing = false;
-                    shown.board.press(Press::Text(text), now);
+                    let none = Mods::default();
+                    shown.board.stroke(Press::Text(text), none, now);
                     shown.window.request_redraw();
                 }
                 Ime::Enabled | Ime::Disabled => self.composing = false,
@@ -492,10 +526,10 @@ impl ApplicationHandler<News> for App {
                 match delta {
                     MouseScrollDelta::LineDelta(_, y) => {
                         let step = shown.board.wheel_step();
-                        shown.board.scroll_by(-y * step, true);
+                        shown.board.wheel(-y * step, true);
                     }
                     MouseScrollDelta::PixelDelta(p) => {
-                        shown.board.scroll_by(-p.y as f32, false);
+                        shown.board.wheel(-p.y as f32, false);
                     }
                 }
                 shown.input_at = Some(now);
@@ -515,13 +549,13 @@ impl ApplicationHandler<News> for App {
         let Some(shown) = &mut self.shown else { return };
         match self.errands.hear(&mut shown.board, news) {
             Then::Nothing => {}
-            Then::Close => event_loop.exit(),
+            Then::Close => shown.close(event_loop),
             Then::Show(answer) => {
                 if answer.send(true).is_err() {
                     return;
                 }
                 if shown.focused {
-                    event_loop.exit();
+                    shown.close(event_loop);
                     return;
                 }
                 shown.window.set_minimized(false);
@@ -536,7 +570,9 @@ impl ApplicationHandler<News> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(shown) = &self.shown else { return };
+        let Some(shown) = &mut self.shown else { return };
+        shown.board.tend(Instant::now());
+        shown.tell_place();
         event_loop.set_control_flow(match shown.board.next() {
             Next::Frame => {
                 shown.window.request_redraw();
