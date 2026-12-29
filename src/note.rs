@@ -126,15 +126,12 @@ fn intern(styles: &mut Vec<Style>, style: Style) -> usize {
 }
 
 impl Note {
-    /// Opens a note from the Markdown in its file.
+    /// Opens a note from the Markdown in its file, at its top.
     pub fn new(font_system: &mut FontSystem, metrics: Metrics, markdown: &str) -> Self {
-        let mut note = Self::show(font_system, metrics, &format::parse(markdown));
-        note.editor
-            .action(font_system, Action::Motion(Motion::BufferEnd));
-        note
+        Self::show(font_system, metrics, &format::parse(markdown))
     }
 
-    /// A note to look at, from its top.
+    /// Opens a note, at its top.
     pub fn show(font_system: &mut FontSystem, metrics: Metrics, doc: &Doc) -> Self {
         let mut buffer = Buffer::new(font_system, metrics);
         buffer.set_wrap(Wrap::WordOrGlyph);
@@ -151,6 +148,29 @@ impl Note {
         };
         note.load(doc);
         note
+    }
+
+    /// The same note after its file was changed elsewhere: the cursor and the lines on screen
+    /// stay where they were, as far as the new text goes.
+    pub fn reopened(&self, font_system: &mut FontSystem, metrics: Metrics, markdown: &str) -> Self {
+        let mut new = Self::new(font_system, metrics, markdown);
+        let old = self.editor.cursor();
+        let scroll = self.editor.with_buffer(|b| b.scroll());
+        let cursor = new.editor.with_buffer_mut(|buffer| {
+            let last = buffer.lines.len().saturating_sub(1);
+            if scroll.line <= last {
+                buffer.set_scroll(scroll);
+            }
+            let line = old.line.min(last);
+            let text = buffer.lines.get(line).map_or("", |l| l.text());
+            let mut index = old.index.min(text.len());
+            while !text.is_char_boundary(index) {
+                index -= 1;
+            }
+            Cursor::new(line, index)
+        });
+        new.editor.set_cursor(cursor);
+        new
     }
 
     /// Replaces the text and formatting with `doc`'s.
@@ -869,11 +889,55 @@ pub(crate) mod tests {
         crate::fonts::bundled()
     }
 
+    /// An open note with the cursor at its end.
     fn note(fs: &mut FontSystem, text: &str) -> Note {
+        let mut note = opened(fs, text);
+        note.move_cursor(fs, Motion::BufferEnd, false);
+        note
+    }
+
+    fn opened(fs: &mut FontSystem, text: &str) -> Note {
         let mut note = Note::new(fs, Metrics::new(16.0, 22.0), text);
         note.editor()
             .with_buffer_mut(|b| b.set_size(Some(300.0), Some(300.0)));
         note
+    }
+
+    #[test]
+    fn a_long_note_opens_at_its_top() {
+        let fs = &mut font_system();
+        let text: Vec<String> = (0..80).map(|i| format!("line {i}")).collect();
+        let mut n = opened(fs, &text.join("\n"));
+        n.editor().shape_as_needed(fs, true);
+        assert_eq!(n.lines_shown().map(|(first, _)| first), Some(0));
+        let cursor = n.editor().cursor();
+        assert_eq!((cursor.line, cursor.index), (0, 0));
+    }
+
+    #[test]
+    fn a_note_changed_elsewhere_stays_where_it_was_read() {
+        let fs = &mut font_system();
+        let text: Vec<String> = (0..80).map(|i| format!("line {i}")).collect();
+        let mut n = opened(fs, &text.join("\n"));
+        n.editor().set_cursor(Cursor::new(40, 3));
+        n.editor().shape_as_needed(fs, true);
+        let shown = n.lines_shown();
+        assert!(shown.is_some_and(|(first, _)| first > 20), "{shown:?}");
+        let now = text.join("\n") + "\nand one more";
+        let mut new = n.reopened(fs, Metrics::new(16.0, 22.0), &now);
+        new.editor()
+            .with_buffer_mut(|b| b.set_size(Some(300.0), Some(300.0)));
+        new.editor().shape_as_needed(fs, false);
+        assert_eq!(new.lines_shown(), shown);
+        let cursor = new.editor().cursor();
+        assert_eq!((cursor.line, cursor.index), (40, 3));
+        // What is left may be shorter than where the cursor was, or cut a letter in two.
+        for now in ["", "é", "ab\né"] {
+            n.editor().set_cursor(Cursor::new(1, 1));
+            let mut new = n.reopened(fs, Metrics::new(16.0, 22.0), now);
+            new.type_text(fs, "x");
+            assert_eq!(new.text().chars().count(), now.chars().count() + 1);
+        }
     }
 
     fn type_str(note: &mut Note, fs: &mut FontSystem, s: &str) {
